@@ -8,6 +8,7 @@
 #include "lib/loom/file_snapshot.h"
 #include "iree/vm/buffer.h"
 #include "iree/vm/bytecode/module.h"
+#include "iree/vm/error.h"
 #include "iree/vm/sync.h"
 #include "loom/runtime/program/input.h"
 #include "loom/runtime/program/json.h"
@@ -38,6 +39,18 @@ bool Fail(std::string message, std::string *error) {
   if (error)
     *error = std::move(message);
   return false;
+}
+
+static iree_status_t Invoke(iree_vm_invocation_t *invocation,
+                            iree_vm_function_t function,
+                            iree_vm_variant_span_t arguments,
+                            iree_vm_variant_span_t results) {
+  iree_vm_error_t *raised = nullptr;
+  iree_status_t status =
+      iree_vm_invoke(invocation, function, arguments, results, &raised);
+  if (iree_status_is_ok(status) && raised)
+    status = iree_vm_error_consume_status(raised);
+  return status;
 }
 
 bool RuntimeOk(iree_status_t status, std::string *error) {
@@ -853,10 +866,10 @@ bool PreparedTemplate::Render(std::string_view environment_json,
   iree_vm_variant_t argument =
       iree_vm_buffer_variant_from_ptr_move(&impl_->types, &input);
   iree_vm_variant_t result = {0};
-  status = iree_vm_invoke(loom_runtime_program_invocation(impl_->program),
-                          impl_->entries[entry_],
-                          iree_vm_variant_span_from_ptr(&argument, 1),
-                          iree_vm_variant_span_from_ptr(&result, 1));
+  status = Invoke(loom_runtime_program_invocation(impl_->program),
+                  impl_->entries[entry_],
+                  iree_vm_variant_span_from_ptr(&argument, 1),
+                  iree_vm_variant_span_from_ptr(&result, 1));
   std::string rendered;
   if (iree_status_is_ok(status)) {
     iree_vm_buffer_t *buffer = nullptr;
@@ -900,10 +913,10 @@ bool PreparedTemplate::SelectFormat(std::string_view environment_json,
   iree_vm_variant_t argument =
       iree_vm_buffer_variant_from_ptr_move(&impl_->types, &input);
   iree_vm_variant_t results[2] = {};
-  auto status = iree_vm_invoke(loom_runtime_program_invocation(impl_->program),
-                               impl_->entries[entry_],
-                               iree_vm_variant_span_from_ptr(&argument, 1),
-                               iree_vm_variant_span_from_array(results));
+  auto status = Invoke(loom_runtime_program_invocation(impl_->program),
+                       impl_->entries[entry_],
+                       iree_vm_variant_span_from_ptr(&argument, 1),
+                       iree_vm_variant_span_from_array(results));
   int64_t selected_format = 0, selected_startup = 0;
   if (iree_status_is_ok(status))
     status = iree_vm_i64_from_variant(results[0], &selected_format);
@@ -961,10 +974,10 @@ bool PreparedTemplate::SelectAdaptation(
   arguments[2] = iree_vm_variant_from_i64(message_index);
   arguments[4] = iree_vm_variant_from_i64(call_index);
   arguments[5] = iree_vm_variant_from_i32(has_call ? 1 : 0);
-  auto status = iree_vm_invoke(loom_runtime_program_invocation(impl_->program),
-                               impl_->entries[entry_],
-                               iree_vm_variant_span_from_array(arguments),
-                               iree_vm_variant_span_from_array(results));
+  auto status = Invoke(loom_runtime_program_invocation(impl_->program),
+                       impl_->entries[entry_],
+                       iree_vm_variant_span_from_array(arguments),
+                       iree_vm_variant_span_from_array(results));
   int64_t selected_mask = 0, selected_mode = 0;
   if (iree_status_is_ok(status))
     status = iree_vm_i64_from_variant(results[0], &selected_mask);
