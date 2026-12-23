@@ -131,6 +131,12 @@ const auto &RegisteredPlatforms() {
     rdna4.products.push_back(resources::kPortableRecurrent);
     rdna4.tuning.early_bindings.push_back(
         {"llm.platform.projection.opaque_mma"});
+    auto gfx908 = PortableDensePlatform("amdgpu:gfx908", "amdgpu",
+                                        resources::kGfx908Targets);
+    gfx908.isa = {.wave64 = true};
+    gfx908.capabilities.required_isa = {.wave64 = true};
+    gfx908.capabilities.grouped_experts = resources::kPortableExperts;
+    gfx908.products.push_back(resources::kPortableRecurrent);
     auto spirv = PortableDensePlatform("spirv:vulkan1.3", "spirv",
                                        resources::kSpirvTargets);
     spirv.isa.wave64 = true;
@@ -166,8 +172,9 @@ const auto &RegisteredPlatforms() {
         spirv_cooperative.capabilities.grouped_experts;
     return std::array{std::move(generic),         std::move(desktop),
                       std::move(tuned),           std::move(rdna4),
-                      std::move(spirv),           std::move(cooperative),
-                      std::move(mla_cooperative), std::move(spirv_cooperative),
+                      std::move(gfx908),          std::move(spirv),
+                      std::move(cooperative),     std::move(mla_cooperative),
+                      std::move(spirv_cooperative),
                       std::move(cooperative_all)};
   }();
   return profiles;
@@ -259,6 +266,7 @@ PlatformResolution ResolvePlatform(std::string_view requested,
         "different live AMD GPU targets detected; select --platform explicitly"};
   // KFD reports AMD GPU target IDs. Explicit selectors use the full registry.
   const auto *profile = target == 110501 ? SelectPlatform("amdgpu:gfx1151")
+                        : target == 90008  ? SelectPlatform("amdgpu:gfx908")
                         : target / 10000 == 11
                             ? SelectPlatform("amdgpu:gfx11-generic")
                             : nullptr;

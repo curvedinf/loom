@@ -106,6 +106,7 @@ _PRODUCTS = {
     "//lib/platforms/amdgpu/gfx11:targets": "kGfx11Targets",
     "//lib/platforms/amdgpu/gfx11:targets_gfx1100": "kGfx1100Targets",
     "//lib/platforms/amdgpu/gfx12:targets_gfx1201": "kGfx1201Targets",
+    "//lib/platforms/amdgpu/gfx908:targets_gfx908": "kGfx908Targets",
     "//lib/platforms/amdgpu/gfx12:wmma_abi": "kWmmaGfx12",
     "//lib/platforms/portable:dense": "kPortableDense",
     "//lib/platforms/spirv:targets": "kSpirvTargets",
