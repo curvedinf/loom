@@ -30,11 +30,12 @@ kernel.def @llm.mistral5.gdp.recurrent(%heads: index, %vd: index, %spans: index)
     %width_word = index.cast %kd : index to i32
     %width = scalar.uitofp %width_word : i32 to f32
     %scale = scalar.rsqrtf<afn> %width : f32
+    // Key, value and beta use the GGUF converter's update-major order.
     %q = buffer.view %query[%origin] : buffer -> view<[%tokens]x[%heads]x[%kd]xf32>
-    %k = buffer.view %key[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]x[%kd]xf32>
-    %v = buffer.view %value[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]x[%vd]xf32>
+    %k = buffer.view %key[%origin] : buffer -> view<[%tokens]x[%updates]x[%heads]x[%kd]xf32>
+    %v = buffer.view %value[%origin] : buffer -> view<[%tokens]x[%updates]x[%heads]x[%vd]xf32>
     %decay = buffer.view %decays[%origin] : buffer -> view<[%tokens]x[%heads]xf32>
-    %beta = buffer.view %betas[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]xf32>
+    %beta = buffer.view %betas[%origin] : buffer -> view<[%tokens]x[%updates]x[%heads]xf32>
     %out = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%heads]x[%vd]xf32>
     %head_base = index.mul %head, %vd : index
     %state_column = index.add %head_base, %column : index
@@ -67,7 +68,7 @@ kernel.def @llm.mistral5.gdp.recurrent(%heads: index, %vd: index, %spans: index)
       }
       scf.for %update = [%zero to %updates step %one] {
         %dot, %norm_square = scf.for %i = [%zero to %kd step %one](%acc = %empty : f32, %sq = %empty : f32) -> (f32, f32) {
-          %key_i = view.load %k[%token, %head, %update, %i] : view<[%tokens]x[%heads]x[%updates]x[%kd]xf32> -> f32
+          %key_i = view.load %k[%token, %update, %head, %i] : view<[%tokens]x[%updates]x[%heads]x[%kd]xf32> -> f32
           %old_i = view.load %dst[%i] : view<[%kd]xf32> -> f32
           %product = scalar.mulf %key_i, %old_i : f32
           %square = scalar.mulf %key_i, %key_i : f32
@@ -78,14 +79,14 @@ kernel.def @llm.mistral5.gdp.recurrent(%heads: index, %vd: index, %spans: index)
         %biased_norm = scalar.addf %norm_square, %eps : f32
         %inverse = scalar.rsqrtf<afn> %biased_norm : f32
         %predicted = scalar.mulf %dot, %inverse : f32
-        %expected = view.load %v[%token, %head, %update, %column] : view<[%tokens]x[%heads]x[%updates]x[%vd]xf32> -> f32
+        %expected = view.load %v[%token, %update, %head, %column] : view<[%tokens]x[%updates]x[%heads]x[%vd]xf32> -> f32
         %error = scalar.subf %expected, %predicted : f32
-        %logit = view.load %beta[%token, %head, %update] : view<[%tokens]x[%heads]x[%updates]xf32> -> f32
+        %logit = view.load %beta[%token, %update, %head] : view<[%tokens]x[%updates]x[%heads]xf32> -> f32
         %strength = scalar.logisticf<afn> %logit : f32
         %delta = scalar.mulf %strength, %error : f32
         %scaled = scalar.mulf %delta, %inverse : f32
         scf.for %i = [%zero to %kd step %one] {
-          %key_i = view.load %k[%token, %head, %update, %i] : view<[%tokens]x[%heads]x[%updates]x[%kd]xf32> -> f32
+          %key_i = view.load %k[%token, %update, %head, %i] : view<[%tokens]x[%updates]x[%heads]x[%kd]xf32> -> f32
           %old_i = view.load %dst[%i] : view<[%kd]xf32> -> f32
           %change = scalar.mulf %scaled, %key_i : f32
           %next = scalar.addf %old_i, %change : f32
@@ -157,10 +158,10 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_regis
     %width = scalar.uitofp %width_word : i32 to f32
     %scale = scalar.rsqrtf<afn> %width : f32
     %q = buffer.view %query[%origin] : buffer -> view<[%tokens]x[%heads]x[%kd]xf32>
-    %k = buffer.view %key[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]x[%kd]xf32>
-    %v = buffer.view %value[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]x[%vd]xf32>
+    %k = buffer.view %key[%origin] : buffer -> view<[%tokens]x[%updates]x[%heads]x[%kd]xf32>
+    %v = buffer.view %value[%origin] : buffer -> view<[%tokens]x[%updates]x[%heads]x[%vd]xf32>
     %decay = buffer.view %decays[%origin] : buffer -> view<[%tokens]x[%heads]xf32>
-    %beta = buffer.view %betas[%origin] : buffer -> view<[%tokens]x[%heads]x[%updates]xf32>
+    %beta = buffer.view %betas[%origin] : buffer -> view<[%tokens]x[%updates]x[%heads]xf32>
     %out = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%heads]x[%vd]xf32>
     %src = buffer.view %state[%read] : buffer -> view<[%heads]x[%vd]x[%kd]xf32>
     %dst = buffer.view %state[%write] : buffer -> view<[%heads]x[%vd]x[%kd]xf32>
@@ -183,15 +184,15 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_regis
       %updated = scf.for %update = [%zero to %updates step %one](%current = %decayed : vector<4xf32>) -> (vector<4xf32>) {
         %key4 = scf.if %inside -> (vector<4xf32>) {
           %d = index.assume %first_key [lt(%first_key, %kd), multiple_of(%first_key, 4)] : index
-          %elements = vector.load %k[%token, %head, %update, %d] : view<[%tokens]x[%heads]x[%updates]x[%kd]xf32> -> vector<4xf32>
+          %elements = vector.load %k[%token, %update, %head, %d] : view<[%tokens]x[%updates]x[%heads]x[%kd]xf32> -> vector<4xf32>
           scf.yield %elements : vector<4xf32>
         } else {
           scf.yield %zeros : vector<4xf32>
         }
         %predicted, %inverse = func.call @llm.mistral5.gdp.register_dot(%key4, %current) : (vector<4xf32>, vector<4xf32>) -> (f32, f32)
-        %expected = view.load %v[%token, %head, %update, %column] : view<[%tokens]x[%heads]x[%updates]x[%vd]xf32> -> f32
+        %expected = view.load %v[%token, %update, %head, %column] : view<[%tokens]x[%updates]x[%heads]x[%vd]xf32> -> f32
         %error = scalar.subf %expected, %predicted : f32
-        %logit = view.load %beta[%token, %head, %update] : view<[%tokens]x[%heads]x[%updates]xf32> -> f32
+        %logit = view.load %beta[%token, %update, %head] : view<[%tokens]x[%updates]x[%heads]xf32> -> f32
         %strength = scalar.logisticf<afn> %logit : f32
         %delta = scalar.mulf %strength, %error : f32
         %scaled = scalar.mulf %delta, %inverse : f32

@@ -141,10 +141,11 @@ bool EmitMistral5Facts(Producer &p, const model::ModelDescriptor &m,
   p.Index("mistral5.layer_state_bytes", layer_bytes, "offset");
   p.Index("mistral5.split_convolution",
           facts.storage_layout == model::Mistral5StorageLayout::kExpandedDense);
-  // The vector-retention GGUF stores ssm_a as -exp(A_log).
+  // Both fused GGUFs store ssm_a as -exp(A_log); only the expanded-dense
+  // layout keeps the raw gdp_a_log parameter.
   p.Index("mistral5.gdp_baked_decay",
-          facts.storage_layout ==
-              model::Mistral5StorageLayout::kFusedVectorRetention);
+          facts.storage_layout !=
+              model::Mistral5StorageLayout::kExpandedDense);
   p.Index("mistral5.baked_residual",
           facts.storage_layout ==
               model::Mistral5StorageLayout::kFusedMatrixRetention);

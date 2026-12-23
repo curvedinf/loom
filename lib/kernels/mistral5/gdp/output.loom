@@ -23,9 +23,13 @@ kernel.def @llm.mistral5.gdp.output(%tokens: index, %heads: index) {
     %src = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%heads]x[%vd]xf32>
     %g = buffer.view %gate[%origin] : buffer -> view<[%tokens]x[%heads]x[%vd]xf32>
     %w = buffer.view %norm[%origin] : buffer -> view<[%heads]x[%vd]xf32>
+    // The Mamba2 output gate is applied before the per-head RMSNorm.
     %sum = scf.for %i = [%zero to %vd step %one](%acc = %empty : f32) -> (f32) {
       %x = view.load %src[%row, %head, %i] : view<[%tokens]x[%heads]x[%vd]xf32> -> f32
-      %square = scalar.mulf %x, %x : f32
+      %logit = view.load %g[%row, %head, %i] : view<[%tokens]x[%heads]x[%vd]xf32> -> f32
+      %silu = func.call @llm.mistral5.gdp.silu(%logit) : (f32) -> (f32)
+      %gated = scalar.mulf %x, %silu : f32
+      %square = scalar.mulf %gated, %gated : f32
       %next = scalar.addf %acc, %square : f32
       scf.yield %next : f32
     }
@@ -39,9 +43,9 @@ kernel.def @llm.mistral5.gdp.output(%tokens: index, %heads: index) {
       %weight = view.load %w[%head, %i] : view<[%heads]x[%vd]xf32> -> f32
       %logit = view.load %g[%row, %head, %i] : view<[%tokens]x[%heads]x[%vd]xf32> -> f32
       %silu = func.call @llm.mistral5.gdp.silu(%logit) : (f32) -> (f32)
-      %normalized = scalar.mulf %x, %inverse : f32
-      %weighted = scalar.mulf %normalized, %weight : f32
-      %result = scalar.mulf %weighted, %silu : f32
+      %gated = scalar.mulf %x, %silu : f32
+      %normalized = scalar.mulf %gated, %inverse : f32
+      %result = scalar.mulf %normalized, %weight : f32
       view.store %result, %dst[%row, %head, %i] : f32, view<[%tokens]x[%heads]x[%vd]xf32>
     }
   } else {

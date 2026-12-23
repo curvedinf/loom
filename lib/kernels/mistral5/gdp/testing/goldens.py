@@ -50,10 +50,32 @@ def data(size, seed):
 
 
 def inputs(row):
-    return [
-        data(width, 6 * row + index)
-        for index, width in enumerate((Q, K, V, HEADS, HEADS * UPDATES, OUT))
+    query = data(Q, 6 * row + 0)
+    key = data(K, 6 * row + 1)
+    value = data(V, 6 * row + 2)
+    decay = data(HEADS, 6 * row + 3)
+    beta = data(HEADS * UPDATES, 6 * row + 4)
+    gate = data(OUT, 6 * row + 5)
+    # The GGUF converter stores key, value and beta update-major:
+    # [householder][head][dim] and [householder][head].
+    key_update = [
+        key[(head * UPDATES + update) * KEY + d]
+        for update in range(UPDATES)
+        for head in range(HEADS)
+        for d in range(KEY)
     ]
+    value_update = [
+        value[(head * UPDATES + update) * VALUE + d]
+        for update in range(UPDATES)
+        for head in range(HEADS)
+        for d in range(VALUE)
+    ]
+    beta_update = [
+        beta[head * UPDATES + update]
+        for update in range(UPDATES)
+        for head in range(HEADS)
+    ]
+    return [query, key_update, value_update, decay, beta_update, gate]
 
 
 WEIGHTS = [[data(4, ch + width) for ch in range(width)] for width in (Q, K, V)]
@@ -87,7 +109,7 @@ def advance(state, history, activations):
         for column in state[h]:
             column[:] = [factor * x for x in column]
         for j in range(UPDATES):
-            slot = h * UPDATES + j
+            slot = j * HEADS + h
             k_update = norm(k[slot * KEY : (slot + 1) * KEY])
             for c, column in enumerate(state[h]):
                 residual = v[slot * VALUE + c] - math.fsum(
@@ -99,10 +121,12 @@ def advance(state, history, activations):
             math.fsum(a * b for a, b in zip(column, q_head)) / math.sqrt(KEY)
             for column in state[h]
         ]
-        rms = math.sqrt(math.fsum(x * x for x in raw) / VALUE + EPSILON)
+        gated = [
+            raw[i] * silu(gate[h * VALUE + i]) for i in range(VALUE)
+        ]
+        rms = math.sqrt(math.fsum(x * x for x in gated) / VALUE + EPSILON)
         outputs.extend(
-            x / rms * GAMMA[h * VALUE + i] * silu(gate[h * VALUE + i])
-            for i, x in enumerate(raw)
+            x / rms * GAMMA[h * VALUE + i] for i, x in enumerate(gated)
         )
     return outputs
 
