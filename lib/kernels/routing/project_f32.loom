@@ -1,5 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
+target.decl @llm.platform.target.wave32
+
 config.def @llm.routing.separate_accumulation = 0 : index
 
 // Shared finite F32 router projection; public operations admit exact profiles.
@@ -29,11 +31,12 @@ func.def public inline @llm.routing.project_f32(%tokens: index, %token: index, %
   %wave_id = kernel.subgroup.id : index
   %wave = index.assume %wave_id [range(%wave_id, 0, 7)] : index
   %lane_id = kernel.subgroup.lane.id : index
-  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 63)] : index
   %zero = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c32 = index.constant 32 : index
+  %wave_width = target.subgroup.size : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
   %cHG = index.div %width, %c32 : index
@@ -57,7 +60,7 @@ func.def public inline @llm.routing.project_f32(%tokens: index, %token: index, %
     %ex2 = index.assume %ex2_raw [range(%ex2_raw, 0, 255)] : index
     %ex3_raw = index.add %e_raw, %c3 : index
     %ex3 = index.assume %ex3_raw [range(%ex3_raw, 0, 255)] : index
-    %part0, %part1, %part2, %part3 = scf.for %g = [%lane to %cHG step %c32](%acc0 = %zero_f : f32, %acc1 = %zero_f : f32, %acc2 = %zero_f : f32, %acc3 = %zero_f : f32) -> (f32, f32, f32, f32) {
+    %part0, %part1, %part2, %part3 = scf.for %g = [%lane to %cHG step %wave_width](%acc0 = %zero_f : f32, %acc1 = %zero_f : f32, %acc2 = %zero_f : f32, %acc3 = %zero_f : f32) -> (f32, f32, f32, f32) {
       %bg = index.assume %g [range(%g, 0, 255), lt(%g, %cHG)] : index
       %xv = vector.load %x_view[%token, %bg, %c0] : view<[%tokens]x[%cHG]x32xf32> -> vector<32xf32>
       %wv0 = vector.load %w_view[%ex0, %bg, %c0] : view<[%cE]x[%cHG]x32xf32> -> vector<32xf32>
@@ -91,13 +94,13 @@ func.def public inline @llm.routing.project_f32(%tokens: index, %token: index, %
 // Keep the expert dot-product order identical for fused and split routing.
 func.def public inline @llm.routing.project_f32_expert_wave(%tokens: index, %token: index, %experts: index, %expert: index, %groups: index, %input: buffer, %weights: buffer) -> (f32) {
   %zero = index.constant 0 : index
-  %warp = index.constant 32 : index
+  %wave_width = target.subgroup.size : index
   %lane = kernel.subgroup.lane.id : index
   %origin = index.constant 0 : offset
   %x = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%groups]x32xf32>
   %w = buffer.view %weights[%origin] : buffer -> view<[%experts]x[%groups]x32xf32>
   %initial = scalar.constant 0.0 : f32
-  %partial = scf.for %group = [%lane to %groups step %warp](%acc = %initial : f32) -> (f32) {
+  %partial = scf.for %group = [%lane to %groups step %wave_width](%acc = %initial : f32) -> (f32) {
     %g = index.assume %group [range(%group, 0, 255), lt(%group, %groups)] : index
     %xv = vector.load %x[%token, %g, %zero] : view<[%tokens]x[%groups]x32xf32> -> vector<32xf32>
     %wv = vector.load %w[%expert, %g, %zero] : view<[%experts]x[%groups]x32xf32> -> vector<32xf32>
@@ -115,13 +118,14 @@ func.def public inline @llm.routing.project_f32_expert_tail(%tokens: index, %tok
   %width = index.assume %width_arg [range(%width_arg, 512, 8192), multiple_of(%width_arg, 32)] : index
   %zero = index.constant 0 : index
   %origin = index.constant 0 : offset
-  %warp = index.constant 32 : index
+  %packet = index.constant 32 : index
+  %wave_width = target.subgroup.size : index
   %threads = kernel.workgroup.size<x> : index
-  %stride = index.div %threads, %warp : index
+  %stride = index.div %threads, %wave_width : index
   %wave = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
   %leader = index.cmp eq, %lane, %zero : index
-  %groups = index.div %width, %warp : index
+  %groups = index.div %width, %packet : index
   %y = buffer.view %logits[%origin] : buffer -> view<[%experts]xf32>
   scf.for %expert = [%wave to %experts step %stride] {
     %logit = func.call @llm.routing.project_f32_expert_wave(%tokens, %token, %experts, %expert, %groups, %input, %weights) : (index, index, index, index, index, buffer, buffer) -> (f32)
@@ -143,7 +147,7 @@ func.def public inline @llm.routing.project_f32_pair(%width_arg: index, %experts
   %wave0 = kernel.subgroup.id : index
   %wave = index.assume %wave0 [range(%wave0, 0, 7)] : index
   %lane0 = kernel.subgroup.lane.id : index
-  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
   %first = index.cmp eq, %lane, %c0 : index
   %experts = index.assume %experts_arg [range(%experts_arg, 64, 256), multiple_of(%experts_arg, 64)] : index
   %waves = index.constant 8 : index
@@ -159,7 +163,7 @@ func.def public inline @llm.routing.project_f32_pair(%width_arg: index, %experts
   %local = buffer.alloca<workgroup> align(16) %bytes : buffer
   %x = buffer.view %local[%origin] : buffer -> view<2x[%fragments]x36xf32>
   %thread = kernel.workitem.id<x> : index
-  %threads = index.constant 256 : index
+  %threads = kernel.workgroup.size<x> : index
   scf.for %channel = [%thread to %width step %threads] {
     %v0 = view.load %global[%token0, %channel] : view<512x[%width]xf32> -> f32
     %v1 = view.load %global[%token1, %channel] : view<512x[%width]xf32> -> f32
@@ -173,10 +177,11 @@ func.def public inline @llm.routing.project_f32_pair(%width_arg: index, %experts
   %lg0 = buffer.view %logits0[%origin] : buffer -> view<[%experts]xf32>
   %lg1 = buffer.view %logits1[%origin] : buffer -> view<[%experts]xf32>
   %zero = scalar.constant 0.0 : f32
+  %wave_width = target.subgroup.size : index
   scf.for %j = [%c0 to %experts_per_wave step %c2] {
     %e = index.add %expert_base, %j : index
     %e1 = index.add %e, %c1 : index
-    %partial00, %partial01, %partial10, %partial11 = scf.for %g = [%lane to %fragments step %c32](%a00 = %zero : f32, %a01 = %zero : f32, %a10 = %zero : f32, %a11 = %zero : f32) -> (f32, f32, f32, f32) {
+    %partial00, %partial01, %partial10, %partial11 = scf.for %g = [%lane to %fragments step %wave_width](%a00 = %zero : f32, %a01 = %zero : f32, %a10 = %zero : f32, %a11 = %zero : f32) -> (f32, f32, f32, f32) {
       %group = index.assume %g [range(%g, 0, 95), lt(%g, %fragments)] : index
       %x0 = vector.load %x[%c0, %group, %c0] : view<2x[%fragments]x36xf32> -> vector<32xf32>
       %x1 = vector.load %x[%c1, %group, %c0] : view<2x[%fragments]x36xf32> -> vector<32xf32>

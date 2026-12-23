@@ -297,7 +297,9 @@ func.def inline @llm.routing.sigmoid_project_select(%tokens_arg: index, %experts
 
 kernel.def target(@llm.platform.target.wave32) @llm.routing.sigmoid_topk(%tokens: index, %experts: index, %width: index, %topk: index) {
   %one = index.constant 1 : index
-  %threads = index.constant 256 : index
+  %eight = index.constant 8 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %eight, %wave : index
   kernel.launch.config workgroups(%tokens, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %scale: f32, %biased: i1, %x: buffer, %w: buffer, %count: buffer, %bias: buffer, %ids: buffer, %wts: buffer) {
   %ungrouped = index.constant 0 : index
@@ -308,7 +310,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.sigmoid_topk(%tokens
 
 kernel.def target(@llm.platform.target.wave32) @llm.routing.grouped_sigmoid_topk(%tokens: index, %width: index, %groups: index, %groups_used: index, %topk: index) {
   %one = index.constant 1 : index
-  %threads = index.constant 256 : index
+  %eight = index.constant 8 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %eight, %wave : index
   kernel.launch.config workgroups(%tokens, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %scale: f32, %x: buffer, %w: buffer, %count: buffer, %bias: buffer, %ids: buffer, %wts: buffer, %groups_arg: index, %groups_used_arg: index) {
   %biased = scalar.constant true : i1
@@ -320,7 +324,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.grouped_sigmoid_topk
 
 kernel.def target(@llm.platform.target.wave32) @llm.routing.probability_topk_policy(%tokens: index) {
   %one = index.constant 1 : index
-  %threads = index.constant 256 : index
+  %eight = index.constant 8 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %eight, %wave : index
   kernel.launch.config workgroups(%tokens, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%tokens_arg: index, %experts: index, %width: index, %top: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %selected_groups: index, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer) {
   func.call @llm.routing.sigmoid_project_select(%tokens_arg, %experts, %width, %top, %scale, %biased, %input, %router, %count, %bias, %ids, %weights, %groups, %selected_groups, %normalization, %softmax) : (index, index, index, index, f32, i1, buffer, buffer, buffer, buffer, buffer, buffer, index, index, index, i1)
@@ -341,7 +347,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.probability_topk_wid
 kernel.def target(@llm.platform.target.wave32) @llm.routing.wide_singleton_logits(%experts: index) {
   %one = index.constant 1 : index
   %four = index.constant 4 : index
-  %threads = index.constant 128 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %four, %wave : index
   %groups = index.div %experts, %four : index
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%experts_arg: index, %width_arg: index, %input: buffer, %router: buffer, %count: buffer, %logits: buffer) {
@@ -531,8 +538,11 @@ func.decl @llm.routing.clear_pair_token(%token: index, %top: index, %ids: buffer
 // The paired workgroup reuses weights while each token owns separate logits.
 kernel.def target(@llm.platform.target.wave32) @llm.routing.sigmoid_prefill_pair() {
   %one = index.constant 1 : index
-  %threads = index.constant 256 : index
-  kernel.launch.config workgroups(%threads, %one, %one) workgroup_size(%threads, %one, %one) : index
+  %pairs = index.constant 256 : index
+  %eight = index.constant 8 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %eight, %wave : index
+  kernel.launch.config workgroups(%pairs, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%width: index, %experts: index, %top_arg: index, %scale: f32, %biased: i1, %input: buffer, %router: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer) {
   %top = index.assume %top_arg [range(%top_arg, 4, 8), multiple_of(%top_arg, 2)] : index
   %tokens = index.constant 512 : index
