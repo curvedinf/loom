@@ -71,6 +71,8 @@ py_test(
     name = "offline_test",
     srcs = ["offline_test.py"],
     args = ["$(rootpath %s)" % label for label in _TOOLS + _FIXTURES + [_LOWBIT_FIXTURE] + _QWEN4_ARITHMETIC + _PROVIDERS + [_AMD_TARGET]] + [
+        "--gfx908",
+        "$(rootpath //lib/platforms/amdgpu/gfx908:targets_gfx908)",
         "--q1",
         "$(rootpaths %s)" % _Q1_DECODE_SOURCES,
     ] + select({
@@ -85,7 +87,7 @@ py_test(
     data = _TOOLS + _FIXTURES + [
         _LOWBIT_FIXTURE,
         _Q1_DECODE_SOURCES,
-    ] + _QWEN4_ARITHMETIC + _PROVIDERS + [_AMD_TARGET] + select({
+    ] + _QWEN4_ARITHMETIC + _PROVIDERS + [_AMD_TARGET, "//lib/platforms/amdgpu/gfx908:targets_gfx908"] + select({
         "@hrx_system//loom/config/arch:spirv": [
             _SPIRV_TARGETS,
             _SPIRV_VAL,

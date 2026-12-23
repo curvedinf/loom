@@ -55,7 +55,10 @@ genrule(
     ],
     outs = ["codec_checks.loom"],
     cmd = "$(LOOM_PORT_PYTHON) $(location codec_fixtures.py) $@ $(locations //lib/programs/projection/testing/matrix:scenario_helpers)",
-    visibility = ["//lib/platforms/portable/testing:__pkg__"],
+    visibility = [
+        "//lib/platforms/portable/testing:__pkg__",
+        "//lib/platforms/amdgpu/gfx908/testing:__pkg__",
+    ],
 )
 
 exports_files(
@@ -67,7 +70,10 @@ exports_files(
         "small_batch.loom",
         "vec_decode.loom",
     ],
-    visibility = ["//lib/platforms/portable/testing:__pkg__"],
+    visibility = [
+        "//lib/platforms/portable/testing:__pkg__",
+        "//lib/platforms/amdgpu/gfx908/testing:__pkg__",
+    ],
 )
 
 exports_files(

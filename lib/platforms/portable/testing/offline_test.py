@@ -114,6 +114,11 @@ def main():
         )
         disassembler = providers[-1]
         providers = providers[:split]
+    gfx908 = None
+    if "--gfx908" in providers:
+        split = providers.index("--gfx908")
+        gfx908 = providers[split + 1]
+        providers = providers[:split] + providers[split + 2 :]
     split = providers.index("--q1")
     # Bazel may pass rootpaths as one argument or as separate paths.
     q1_sources = " ".join(providers[split + 1 :]).split()
@@ -122,6 +127,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ["TEST_TMPDIR"]) as scratch:
         root = Path(scratch)
         configurations = [("amdgpu:gfx1151", amd, None)]
+        if gfx908:
+            configurations.append(("amdgpu:gfx908", gfx908, None))
         if spirv:
             configurations.append(spirv)
         cases = []

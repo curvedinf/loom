@@ -1,0 +1,115 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+load("@rules_python//python:defs.bzl", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:private"])
+
+_TARGETS = "//lib/platforms/amdgpu/gfx908:targets_gfx908"
+
+_LOOM_TEST = "@hrx_system//loom/src/loom/tools/loom-test"
+
+_PROJECTION_SOURCES = [
+    "//lib/platforms/portable:projection",
+    "//lib/programs/projection:packed",
+    "//lib/programs/projection:prepared_rows",
+    "//lib/programs/projection:matrix",
+    "//lib/kernels/decoder:qkv_bias.loom",
+    "//lib/kernels/elementwise:swiglu_launches.loom",
+    "//lib/kernels/elementwise:swiglu_row.loom",
+    "//lib/platforms/portable/projection:gated_decode.loom",
+    "//lib/platforms/portable/projection:qkv_decode.loom",
+    "//lib/platforms/portable/projection:small_batch.loom",
+    "//lib/platforms/portable/projection:vec_decode.loom",
+]
+
+_ROUTING_SOURCES = [
+    "//lib/kernels/routing:project_f32.loom",
+    "//lib/kernels/routing:sigmoid_topk.loom",
+    "//lib/kernels/routing:selected_weights.loom",
+    "//lib/kernels/experts:common.loom",
+]
+
+_EXPERT_SOURCES = [
+    "//lib/programs/ffn:latent_relu2_experts_sources",
+    "//lib/platforms/portable/experts:implementation",
+    "//lib/kernels/experts:grouped_geometry.loom",
+    "//lib/kernels/projection:ultralow_codec.loom",
+]
+
+[
+    loom_merge(
+        name = name + "_checks_" + form,
+        testonly = True,
+        srcs = [fixture] + sources + [_TARGETS],
+        output_format = form,
+    )
+    for name, fixture, sources in [
+        (
+            "projection",
+            "//lib/platforms/portable/projection:fixture",
+            _PROJECTION_SOURCES,
+        ),
+        ("routing", ":routing_fixtures", _ROUTING_SOURCES),
+        ("expert", ":expert_fixtures", _EXPERT_SOURCES),
+    ]
+    for form in [
+        "text",
+        "bc",
+    ]
+]
+
+genrule(
+    name = "routing_fixtures",
+    testonly = True,
+    srcs = [
+        "wave64_fixtures.py",
+        "//lib/programs/projection/testing/matrix:scenario_helpers",
+    ],
+    outs = ["routing_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location wave64_fixtures.py) $(locations //lib/programs/projection/testing/matrix:scenario_helpers) routing $@",
+)
+
+genrule(
+    name = "expert_fixtures",
+    testonly = True,
+    srcs = [
+        "wave64_fixtures.py",
+        "//lib/programs/projection/testing/matrix:scenario_helpers",
+    ],
+    outs = ["expert_checks.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location wave64_fixtures.py) $(locations //lib/programs/projection/testing/matrix:scenario_helpers) experts $@",
+)
+
+[
+    py_test(
+        name = name + "_" + form + "_test",
+        size = "medium",
+        srcs = ["wave64_test.py"],
+        args = [
+            "$(rootpath %s)" % _LOOM_TEST,
+            "$(rootpath :%s_checks_%s)" % (name, form),
+            str(expected),
+        ],
+        data = [
+            _LOOM_TEST,
+            ":%s_checks_%s" % (name, form),
+        ],
+        main = "wave64_test.py",
+        tags = [
+            "amdgpu",
+            "gfx908",
+            "gpu",
+            "resources:gpu:1",
+        ],
+    )
+    for name, expected in [
+        ("projection", 102),
+        ("routing", 2),
+        ("expert", 1),
+    ]
+    for form in [
+        "bc",
+    ]
+]

@@ -1151,6 +1151,7 @@ filegroup(
         "//lib/architectures/minicpm3/testing:__pkg__",
         "//lib/kernels/decoder/testing:__pkg__",
         "//lib/kernels/experts/testing:__pkg__",
+        "//lib/platforms/amdgpu/gfx908/testing:__pkg__",
         "//lib/platforms/portable/projection:__pkg__",
         "//lib/programs/ffn/testing/routed:__pkg__",
         "//lib/programs/output/testing:__pkg__",

@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+"""Generate wave64 (gfx908) routing and small-MXFP4 expert regression fixtures.
+
+The expected values are computed by independent Python scalar math from fixed
+deterministic inputs; no GPU output is captured. Routing uses exact dyadic dot
+inputs so wave32 and wave64 targets agree on selection, and the wide-corrected
+case exercises a 288-expert bank whose 320-thread wave64 workgroup rounds up.
+The grouped-expert case uses 576x320-class small geometry: K=96 is a multiple
+of 32 but not 256 and N=320 is a multiple of 64 but not 256.
+"""
+
+import importlib.util
+import math
+from pathlib import Path
+import struct
+import sys
+
+
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def f32(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def sigmoid(value):
+    value = f32(value)
+    if value >= 0:
+        exponential = math.exp(-value)
+        return f32(1.0 / (1.0 + exponential))
+    exponential = math.exp(value)
+    return f32(exponential / (1.0 + exponential))
+
+
+def selection(logits, bias, topk, scale, groups=0, selected=0):
+    experts = len(logits)
+    probabilities = [sigmoid(value) for value in logits]
+    scores = [f32(p + b) for p, b in zip(probabilities, bias)]
+    if groups:
+        assert experts % groups == 0
+        width = experts // groups
+        totals = []
+        for group in range(groups):
+            members = sorted(scores[group * width : (group + 1) * width], reverse=True)
+            totals.append(f32(f32(members[0]) + f32(members[1])))
+        eligible = []
+        for group in range(groups):
+            rank = sum(
+                1
+                for other in range(groups)
+                if totals[other] > totals[group]
+                or (totals[other] == totals[group] and other < group)
+            )
+            if rank < selected:
+                eligible.extend(range(group * width, (group + 1) * width))
+        if selected < groups:
+            ordered_groups = sorted(range(groups), key=lambda g: (-totals[g], g))
+            margin = abs(totals[ordered_groups[selected - 1]] - totals[ordered_groups[selected]])
+            assert margin > 1e-3, ("group margin", margin, totals)
+    else:
+        eligible = list(range(experts))
+    ordered = sorted(eligible, key=lambda e: (-scores[e], e))
+    ids = ordered[:topk]
+    if topk < len(ordered):
+        margin = scores[ids[-1]] - scores[ordered[topk]]
+        assert margin > 1e-3, ("expert margin", margin, ids, ordered[topk])
+    if topk > 1:
+        assert min(
+            scores[ids[i]] - scores[ids[i + 1]] for i in range(topk - 1)
+        ) > 1e-4
+    total = 0.0
+    for expert in ids:
+        total = f32(total + probabilities[expert])
+    denominator = max(total, 6.103515625e-05)
+    weights = [f32(f32(probabilities[expert] / denominator) * scale) for expert in ids]
+    return ids, weights
+
+
+def routing_file(prep):
+    lines = []
+    # Grouped routing through the production wide_topk singleton template:
+    # experts=256, width=512, groups=8, selected groups=4, top=8, scale=3.
+    tokens, experts, width, topk, groups, selected = 1, 256, 512, 8, 8, 4
+    scale = f32(3.0)
+    inputs = [
+        [f32((((k * 3) % 11) - 5) / 8.0) for k in range(width)]
+        for _ in range(tokens)
+    ]
+    router = [
+        [f32((((k * 7 + e * 5) % 13) - 6) / 8.0) for k in range(width)]
+        for e in range(experts)
+    ]
+    bias = [f32((((e * 7 + 1) % 19) - 9) / 8.0) for e in range(experts)]
+    logits = [
+        [f32(sum(x[k] * router[e][k] for k in range(width))) for e in range(experts)]
+        for x in inputs
+    ]
+    ids, weights = selection(
+        logits[0], bias, topk, scale, groups=groups, selected=selected
+    )
+    lines.append(
+        "template.decl @llm.routing.wide_topk(%tokens: index, %experts: index, %width: index, %top: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %selected: index, %input: view<[%tokens]x[%width]xf32>, %router: view<[%experts]x[%width]xf32>, %count: view<3xi32>, %bias: view<[%experts]xf32>, %ids: view<[%tokens]x[%top]xi32>, %weights: view<[%tokens]x[%top]xf32>)\n"
+    )
+    command = """  %tokens = index.constant 1 : index
+  %experts = index.constant 256 : index
+  %width = index.constant 512 : index
+  %top = index.constant 8 : index
+  %scale = scalar.constant 3.0 : f32
+  %biased = scalar.constant true : i1
+  %softmax = scalar.constant false : i1
+  %normalization = index.constant 0 : index
+  %groups = index.constant 8 : index
+  %selected = index.constant 4 : index
+  %origin = index.constant 0 : offset
+  %input_view = buffer.view %input[%origin] : buffer -> view<1x512xf32>
+  %router_view = buffer.view %router[%origin] : buffer -> view<256x512xf32>
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %bias_view = buffer.view %bias[%origin] : buffer -> view<256xf32>
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<1x8xi32>
+  %weights_view = buffer.view %weights[%origin] : buffer -> view<1x8xf32>
+  template.apply<@llm.routing.wide_topk>(%tokens, %experts, %width, %top, %scale, %biased, %softmax, %normalization, %groups, %selected, %input_view, %router_view, %count_view, %bias_view, %ids_view, %weights_view) : (index, index, index, index, f32, i1, i1, index, index, index, view<1x512xf32>, view<256x512xf32>, view<3xi32>, view<256xf32>, view<1x8xi32>, view<1x8xf32>)
+"""
+    lines.append(
+        prep.scenario(
+            "gfx908.routing_grouped",
+            [
+                ("input", "f32", tokens * width, -777.0),
+                ("router", "f32", experts * width, -777.0),
+                ("bias", "f32", experts, -777.0),
+                ("count", "i32", 3, -99),
+                ("ids", "i32", tokens * topk, -99),
+                ("weights", "f32", tokens * topk, -777.0),
+            ],
+            {
+                "input": prep.bytes_of([v for row in inputs for v in row], "f"),
+                "router": prep.bytes_of([v for row in router for v in row], "f"),
+                "bias": prep.bytes_of(bias, "f"),
+                "count": prep.bytes_of([1, 0, 0], "i"),
+            },
+            {
+                "ids": prep.bytes_of(ids, "i"),
+                "weights": prep.bytes_of(weights, "f"),
+            },
+            command,
+            approximate=("weights",),
+            tolerances={"weights": (2e-4, 5e-4)},
+        )
+    )
+
+    # Wide corrected selection: 288 experts require 320 threads on wave64.
+    lines.append(
+        "kernel.decl @llm.routing.sigmoid_wide_corrected(%tokens: index) "
+        "launch(%tokens_arg: index, %scale: f32, %logits: buffer, %count: buffer, %bias: buffer, %ids: buffer, %wts: buffer)\n"
+    )
+    wide_tokens, wide_experts, wide_topk = 2, 288, 8
+    wide_scale = f32(1.0)
+    wide_logits = [
+        [f32((((e * 7 + token) % 19) - 9) / 4.0) for e in range(wide_experts)]
+        for token in range(wide_tokens)
+    ]
+    wide_bias = [f32((((e * 11 + 3) % 23) - 11) / 16.0) for e in range(wide_experts)]
+    wide_ids = [[0] * wide_topk for _ in range(wide_tokens)]
+    wide_weights = [[0.0] * wide_topk for _ in range(wide_tokens)]
+    for token in range(wide_tokens):
+        wide_ids[token], wide_weights[token] = selection(
+            wide_logits[token], wide_bias, wide_topk, wide_scale
+        )
+    wide_command = """  %tokens = index.constant 2 : index
+  %scale = scalar.constant 1.0 : f32
+  %origin = index.constant 0 : offset
+  kernel.launch @llm.routing.sigmoid_wide_corrected[%tokens](%tokens, %scale, %logits, %count, %bias, %ids, %weights) : [index](index, f32, buffer, buffer, buffer, buffer, buffer)
+"""
+    lines.append(
+        prep.scenario(
+            "gfx908.routing_wide_corrected",
+            [
+                ("logits", "f32", wide_tokens * wide_experts, -777.0),
+                ("bias", "f32", wide_experts, -777.0),
+                ("count", "i32", 3, -99),
+                ("ids", "i32", wide_tokens * wide_topk, -99),
+                ("weights", "f32", wide_tokens * wide_topk, -777.0),
+            ],
+            {
+                "logits": prep.bytes_of([v for row in wide_logits for v in row], "f"),
+                "bias": prep.bytes_of(wide_bias, "f"),
+                "count": prep.bytes_of([wide_tokens, 0, 0], "i"),
+            },
+            {
+                "ids": prep.bytes_of([v for row in wide_ids for v in row], "i"),
+                "weights": prep.bytes_of([v for row in wide_weights for v in row], "f"),
+            },
+            wide_command,
+            approximate=("weights",),
+            tolerances={"weights": (2e-4, 5e-4)},
+        )
+    )
+    return "".join(lines)
+
+
+def mxfp4_row(width, channel, operand):
+    table = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
+    wire, values = bytearray(), []
+    for block in range(width // 32):
+        exponent = 116 + (block + operand) % 3
+        codes = [
+            (i * 3 + block + channel * 5 + operand) % 16 for i in range(32)
+        ]
+        wire.append(exponent)
+        wire.extend(codes[i] | (codes[i + 16] << 4) for i in range(16))
+        values.extend(table[q] * 2.0 ** (exponent - 128) for q in codes)
+    return bytes(wire), values
+
+
+def experts_file(prep):
+    G, M, K, N, T, X = 64, 64, 96, 320, 1, 1
+    row_bytes = (K // 32) * 17
+    gate, up = bytearray(), bytearray()
+    gate_columns, up_columns = [], []
+    for column in range(N):
+        gate_wire, gate_values = mxfp4_row(K, column, 0)
+        up_wire, up_values = mxfp4_row(K, column, 1)
+        gate.extend(gate_wire)
+        up.extend(up_wire)
+        gate_columns.append(gate_values)
+        up_columns.append(up_values)
+    assert len(gate) == N * row_bytes
+    inputs = [
+        [((k * 5 + row * 3) % 17 - 8) / 8.0 for k in range(K)] for row in range(G)
+    ]
+    factors = [[1.0, (0.5, 1.0, 2.0)[row % 3]] for row in range(G)]
+    output = []
+    for row in range(G):
+        inverse = f32(factors[row][1])
+        for column in range(N):
+            acc = 0.0
+            for k in range(K):
+                acc = f32(acc + f32(f32(inputs[row][k]) * f32(gate_columns[column][k])))
+            output.append(f32(acc * inverse))
+    lines = [
+        "template.decl @llm.ffn.grouped_generic.launch("
+        "%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, "
+        "%tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>)\n"
+    ]
+    weight_bytes = N * row_bytes
+    command = f"""  %G = index.constant {G} : index
+  %M = index.constant {M} : index
+  %K = index.constant {K} : index
+  %N = index.constant {N} : index
+  %X = index.constant {X} : index
+  %T = index.constant {T} : index
+  %Q = index.constant 1 : index
+  %R = index.constant {G} : index
+  %GB = index.constant {weight_bytes} : index
+  %UB = index.constant {weight_bytes} : index
+  %tag = index.constant 39 : index
+  %kind = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %tiles_view = buffer.view %tiles[%origin] : buffer -> view<1xi32>
+  %map_view = buffer.view %map[%origin] : buffer -> view<{G}xi32>
+  %input_view = buffer.view %input[%origin] : buffer -> view<{G}x{K}xf16>
+  %factors_view = buffer.view %factors[%origin] : buffer -> view<{G}x2xf32>
+  %gate_view = buffer.view %gate[%origin] : buffer -> view<{weight_bytes}xi8>
+  %up_view = buffer.view %up[%origin] : buffer -> view<{weight_bytes}xi8>
+  %output_view = buffer.view %output[%origin] : buffer -> view<{G}x{N}xf32>
+  template.apply<@llm.ffn.grouped_generic.launch>(%G, %M, %K, %N, %X, %T, %Q, %R, %GB, %UB, %tag, %tag, %kind, %tiles_view, %map_view, %input_view, %factors_view, %gate_view, %up_view, %output_view) : (index, index, index, index, index, index, index, index, index, index, index, index, index, view<1xi32>, view<{G}xi32>, view<{G}x{K}xf16>, view<{G}x2xf32>, view<{weight_bytes}xi8>, view<{weight_bytes}xi8>, view<{G}x{N}xf32>)
+"""
+    lines.append(
+        prep.scenario(
+            "gfx908.mxfp4_small_geometry",
+            [
+                ("tiles", "i32", 1, -99),
+                ("map", "i32", G, -99),
+                ("input", "f16", G * K, -777.0),
+                ("factors", "f32", G * 2, -777.0),
+                ("gate", "i8", weight_bytes, 99),
+                ("up", "i8", weight_bytes, 99),
+                ("output", "f32", G * N, -991.0),
+            ],
+            {
+                "tiles": prep.bytes_of([0], "i"),
+                "map": prep.bytes_of(list(range(G)), "i"),
+                "input": prep.bytes_of([v for row in inputs for v in row], "e"),
+                "factors": prep.bytes_of([v for row in factors for v in row], "f"),
+                "gate": bytes(gate),
+                "up": bytes(up),
+            },
+            {"output": prep.bytes_of(output, "f")},
+            command,
+            approximate=("output",),
+            tolerances={"output": (1e-5, 1e-5)},
+        )
+    )
+    return "".join(lines)
+
+
+def main():
+    paths = {Path(p).name: p for p in sys.argv[1:-2]}
+    prep_path = Path(paths["preparation_subjects_fixtures.py"])
+    sys.path.insert(0, str(prep_path.parent))
+    sys.path.insert(0, str(prep_path.parent.parent))
+    prep = load(str(prep_path), "wave64_prep")
+    mode, destination = sys.argv[-2:]
+    if mode == "routing":
+        Path(destination).write_text(routing_file(prep), encoding="utf-8")
+    elif mode == "experts":
+        Path(destination).write_text(experts_file(prep), encoding="utf-8")
+    else:
+        raise ValueError(f"unknown mode {mode}")
+
+
+if __name__ == "__main__":
+    main()
