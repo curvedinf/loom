@@ -15,7 +15,7 @@ kernel.decl @llm.routing.weighted_topk(%tokens: index, %width: index, %top: inde
 
 kernel.def @llm.ffn.relu2_bf16_rows(%rows: index, %width: index, %repeat: index) {
   %one = index.constant 1 : index
-  %threads = index.constant 256 : index
+  %threads = index.constant 1024 : index
   kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%rows_arg: index, %width_arg: index, %repeat_arg: index, %count: buffer, %values: buffer) {
   %origin = index.constant 0 : offset
@@ -25,7 +25,7 @@ kernel.def @llm.ffn.relu2_bf16_rows(%rows: index, %width: index, %repeat: index)
   %row0 = kernel.workgroup.id<x> : index
   %row = index.assume %row0 [lt(%row0, %rows)] : index
   %lane = kernel.workitem.id<x> : index
-  %step = index.constant 256 : index
+  %step = index.constant 1024 : index
   %data = buffer.view %values[%origin] : buffer -> view<[%rows]x[%width]xf32>
   %active = func.call @llm.experts.active(%rows, %repeat, %row, %count) : (index, index, index, buffer) -> (i1)
   scf.for %column = [%lane to %width step %step] {
