@@ -149,8 +149,45 @@ template.def<@llm.portable.experts.resolve_mxfp4_dot> device @llm_portable_exper
   template.return %result : f32
 }
 
-// Two subgroups contract adjacent 16-row slices of the same 64-row expert
-// bucket. They share decoded weights and keep separate activation and result tiles.
+// One wave64 lane loads one four-value activation packet for its row of the
+// 16-row slice. %sources already holds the source row of that lane's row (the
+// token for token-input kinds, otherwise the routed row itself) or -1.
+func.def inline @llm.portable.experts.lhs_packet(%sources: vector<2xi32>, %input: buffer, %source_rows: index, %K: index, %lane: index, %panel: index, %pieces: index, %piece: index) -> (vector<4xf16>) {
+  %four = index.constant 4 : index
+  %sixteen = index.constant 16 : index
+  %zero32 = scalar.constant 0 : i32
+  %origin = index.constant 0 : offset
+  %width = target.subgroup.size : index
+  %packet = index.rem %lane, %four : index
+  %d = index.mul %packet, %four : index
+  %slot0 = index.div %lane, %width : index
+  %slot = index.assume %slot0 [range(%slot0, 0, 1)] : index
+  %word = vector.extract %sources[%slot] : vector<2xi32> -> i32
+  %active = scalar.cmpi sge, %word, %zero32 : i32
+  %held = index.cmp ult, %piece, %pieces : index
+  %v = scf.if %held -> (vector<4xf16>) {
+    %values = scf.if %active -> (vector<4xf16>) {
+      %source = index.cast %word : i32 to index
+      %src = index.assume %source [lt(%source, %source_rows)] : index
+      %last = index.sub %K, %four : index
+      %depth = index.madd %piece, %sixteen, %panel : index
+      %k0 = index.add %depth, %d : index
+      %k = index.assume %k0 [le(%k0, %last), multiple_of(%k0, 4)] : index
+      %x = buffer.view %input[%origin] : buffer -> view<[%source_rows]x[%K]xf16>
+      %w = vector.load %x[%src, %k] : view<[%source_rows]x[%K]xf16> -> vector<4xf16>
+      scf.yield %w : vector<4xf16>
+    } else {
+      %empty = vector.splatf 0.0 : vector<4xf16>
+      scf.yield %empty : vector<4xf16>
+    }
+    scf.yield %values : vector<4xf16>
+  } else {
+    %none = vector.splatf 0.0 : vector<4xf16>
+    scf.yield %none : vector<4xf16>
+  }
+  func.return %v : vector<4xf16>
+}
+
 template.decl @llm.portable.experts.grouped_mma_body(%frag: index, %acc: index, %mxfp4: i1, %biased: i1, %tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %gate_bias: buffer, %up_bias: buffer)
 
 template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_experts_grouped_mma_body(%frag: index, %acc: index, %mxfp4: i1, %biased: i1, %tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %gate_bias: buffer, %up_bias: buffer) {
@@ -317,6 +354,68 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
         %hi_at = index.add %offset, %half_bytes : offset
         %packet = index.madd %group, %cohort, %panel : index
         %column = index.add %col_start, %col_lane : index
+        // Wave64: one lane covers one row and one four-value packet. The eight
+        // packets of the stage are requested together, before the weight
+        // decode, and are consumed unchanged by the stores below.
+        %sixtyfour = index.constant 64 : index
+        %wave64 = index.cmp eq, %width, %sixtyfour : index
+        %zero_packet = vector.splatf 0.0 : vector<4xf16>
+        %c0 = index.constant 0 : index
+        %p0 = scf.if %wave64 -> (vector<4xf16>) {
+          %v0 = func.call @llm.portable.experts.lhs_packet(%sources, %input, %source_rows, %K, %lane, %panel, %pieces, %c0) : (vector<2xi32>, buffer, index, index, index, index, index, index) -> (vector<4xf16>)
+          scf.yield %v0 : vector<4xf16>
+        } else {
+          scf.yield %zero_packet : vector<4xf16>
+        }
+        %c1 = index.constant 1 : index
+        %p1 = scf.if %wave64 -> (vector<4xf16>) {
+          %v1 = func.call @llm.portable.experts.lhs_packet(%sources, %input, %source_rows, %K, %lane, %panel, %pieces, %c1) : (vector<2xi32>, buffer, index, index, index, index, index, index) -> (vector<4xf16>)
+          scf.yield %v1 : vector<4xf16>
+        } else {
+          scf.yield %zero_packet : vector<4xf16>
+        }
+        %c2 = index.constant 2 : index
+        %p2 = scf.if %wave64 -> (vector<4xf16>) {
+          %v2 = func.call @llm.portable.experts.lhs_packet(%sources, %input, %source_rows, %K, %lane, %panel, %pieces, %c2) : (vector<2xi32>, buffer, index, index, index, index, index, index) -> (vector<4xf16>)
+          scf.yield %v2 : vector<4xf16>
+        } else {
+          scf.yield %zero_packet : vector<4xf16>
+        }
+        %c3 = index.constant 3 : index
+        %p3 = scf.if %wave64 -> (vector<4xf16>) {
+          %v3 = func.call @llm.portable.experts.lhs_packet(%sources, %input, %source_rows, %K, %lane, %panel, %pieces, %c3) : (vector<2xi32>, buffer, index, index, index, index, index, index) -> (vector<4xf16>)
+          scf.yield %v3 : vector<4xf16>
+        } else {
+          scf.yield %zero_packet : vector<4xf16>
+        }
+        %c4 = index.constant 4 : index
+        %p4 = scf.if %wave64 -> (vector<4xf16>) {
+          %v4 = func.call @llm.portable.experts.lhs_packet(%sources, %input, %source_rows, %K, %lane, %panel, %pieces, %c4) : (vector<2xi32>, buffer, index, index, index, index, index, index) -> (vector<4xf16>)
+          scf.yield %v4 : vector<4xf16>
+        } else {
+          scf.yield %zero_packet : vector<4xf16>
+        }
+        %c5 = index.constant 5 : index
+        %p5 = scf.if %wave64 -> (vector<4xf16>) {
+          %v5 = func.call @llm.portable.experts.lhs_packet(%sources, %input, %source_rows, %K, %lane, %panel, %pieces, %c5) : (vector<2xi32>, buffer, index, index, index, index, index, index) -> (vector<4xf16>)
+          scf.yield %v5 : vector<4xf16>
+        } else {
+          scf.yield %zero_packet : vector<4xf16>
+        }
+        %c6 = index.constant 6 : index
+        %p6 = scf.if %wave64 -> (vector<4xf16>) {
+          %v6 = func.call @llm.portable.experts.lhs_packet(%sources, %input, %source_rows, %K, %lane, %panel, %pieces, %c6) : (vector<2xi32>, buffer, index, index, index, index, index, index) -> (vector<4xf16>)
+          scf.yield %v6 : vector<4xf16>
+        } else {
+          scf.yield %zero_packet : vector<4xf16>
+        }
+        %c7 = index.constant 7 : index
+        %p7 = scf.if %wave64 -> (vector<4xf16>) {
+          %v7 = func.call @llm.portable.experts.lhs_packet(%sources, %input, %source_rows, %K, %lane, %panel, %pieces, %c7) : (vector<2xi32>, buffer, index, index, index, index, index, index) -> (vector<4xf16>)
+          scf.yield %v7 : vector<4xf16>
+        } else {
+          scf.yield %zero_packet : vector<4xf16>
+        }
         %gate_lost = scf.if %stage -> (i1) {
           %lo = buffer.view %gate_mem[%offset] : buffer -> view<16x16xi16>
           %hi = buffer.view %gate_mem[%hi_at] : buffer -> view<16x16xi16>
@@ -335,34 +434,112 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
         } else {
           scf.yield %ul : i1
         }
-        scf.for %piece = [%zero to %pieces step %one] {
-          %depth = index.madd %piece, %tile, %panel : index
-          %lhs_piece = index.scale %piece, %lhs_bytes : index, offset -> offset
-          %lhs_start = index.add %lhs_at, %lhs_piece : offset
-          %lhs_bits = buffer.view %lhs_mem[%lhs_start] : buffer -> view<16x16xi16>
-          scf.if %slice_live {
-            scf.for %i = [%lane to %lhs_packets step %width] {
-              %r = index.div %i, %four : index
-              %packet = index.rem %i, %four : index
-              %d = index.mul %packet, %four : index
-              %slot0 = index.div %i, %width : index
-              %slot = index.assume %slot0 [range(%slot0, 0, 1)] : index
-              %word = vector.extract %sources[%slot] : vector<2xi32> -> i32
-              %active = scalar.cmpi sge, %word, %zero32 : i32
-              %values = scf.if %active -> (vector<4xf16>) {
-                %source = index.cast %word : i32 to index
-                %src = index.assume %source [lt(%source, %source_rows)] : index
-                %last = index.sub %K, %four : index
-                %k0 = index.add %depth, %d : index
-                %k = index.assume %k0 [le(%k0, %last), multiple_of(%k0, 4)] : index
-                %v = vector.load %x[%src, %k] : view<[%source_rows]x[%K]xf16> -> vector<4xf16>
-                scf.yield %v : vector<4xf16>
-              } else {
-                %empty = vector.splatf 0.0 : vector<4xf16>
-                scf.yield %empty : vector<4xf16>
+        scf.if %wave64 {
+          %r64s = index.div %lane, %four : index
+          %q64s = index.rem %lane, %four : index
+          %d64s = index.mul %q64s, %four : index
+          %held0 = index.cmp ult, %c0, %pieces : index
+          %live0 = scalar.andi %slice_live, %held0 : i1
+          scf.if %live0 {
+            %piece0 = index.scale %c0, %lhs_bytes : index, offset -> offset
+            %start0 = index.add %lhs_at, %piece0 : offset
+            %bits0 = buffer.view %lhs_mem[%start0] : buffer -> view<16x16xi16>
+            %packed0 = vector.bitcast %p0 : vector<4xf16> to vector<4xi16>
+            vector.store %packed0, %bits0[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
+          }
+          %held1 = index.cmp ult, %c1, %pieces : index
+          %live1 = scalar.andi %slice_live, %held1 : i1
+          scf.if %live1 {
+            %piece1 = index.scale %c1, %lhs_bytes : index, offset -> offset
+            %start1 = index.add %lhs_at, %piece1 : offset
+            %bits1 = buffer.view %lhs_mem[%start1] : buffer -> view<16x16xi16>
+            %packed1 = vector.bitcast %p1 : vector<4xf16> to vector<4xi16>
+            vector.store %packed1, %bits1[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
+          }
+          %held2 = index.cmp ult, %c2, %pieces : index
+          %live2 = scalar.andi %slice_live, %held2 : i1
+          scf.if %live2 {
+            %piece2 = index.scale %c2, %lhs_bytes : index, offset -> offset
+            %start2 = index.add %lhs_at, %piece2 : offset
+            %bits2 = buffer.view %lhs_mem[%start2] : buffer -> view<16x16xi16>
+            %packed2 = vector.bitcast %p2 : vector<4xf16> to vector<4xi16>
+            vector.store %packed2, %bits2[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
+          }
+          %held3 = index.cmp ult, %c3, %pieces : index
+          %live3 = scalar.andi %slice_live, %held3 : i1
+          scf.if %live3 {
+            %piece3 = index.scale %c3, %lhs_bytes : index, offset -> offset
+            %start3 = index.add %lhs_at, %piece3 : offset
+            %bits3 = buffer.view %lhs_mem[%start3] : buffer -> view<16x16xi16>
+            %packed3 = vector.bitcast %p3 : vector<4xf16> to vector<4xi16>
+            vector.store %packed3, %bits3[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
+          }
+          %held4 = index.cmp ult, %c4, %pieces : index
+          %live4 = scalar.andi %slice_live, %held4 : i1
+          scf.if %live4 {
+            %piece4 = index.scale %c4, %lhs_bytes : index, offset -> offset
+            %start4 = index.add %lhs_at, %piece4 : offset
+            %bits4 = buffer.view %lhs_mem[%start4] : buffer -> view<16x16xi16>
+            %packed4 = vector.bitcast %p4 : vector<4xf16> to vector<4xi16>
+            vector.store %packed4, %bits4[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
+          }
+          %held5 = index.cmp ult, %c5, %pieces : index
+          %live5 = scalar.andi %slice_live, %held5 : i1
+          scf.if %live5 {
+            %piece5 = index.scale %c5, %lhs_bytes : index, offset -> offset
+            %start5 = index.add %lhs_at, %piece5 : offset
+            %bits5 = buffer.view %lhs_mem[%start5] : buffer -> view<16x16xi16>
+            %packed5 = vector.bitcast %p5 : vector<4xf16> to vector<4xi16>
+            vector.store %packed5, %bits5[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
+          }
+          %held6 = index.cmp ult, %c6, %pieces : index
+          %live6 = scalar.andi %slice_live, %held6 : i1
+          scf.if %live6 {
+            %piece6 = index.scale %c6, %lhs_bytes : index, offset -> offset
+            %start6 = index.add %lhs_at, %piece6 : offset
+            %bits6 = buffer.view %lhs_mem[%start6] : buffer -> view<16x16xi16>
+            %packed6 = vector.bitcast %p6 : vector<4xf16> to vector<4xi16>
+            vector.store %packed6, %bits6[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
+          }
+          %held7 = index.cmp ult, %c7, %pieces : index
+          %live7 = scalar.andi %slice_live, %held7 : i1
+          scf.if %live7 {
+            %piece7 = index.scale %c7, %lhs_bytes : index, offset -> offset
+            %start7 = index.add %lhs_at, %piece7 : offset
+            %bits7 = buffer.view %lhs_mem[%start7] : buffer -> view<16x16xi16>
+            %packed7 = vector.bitcast %p7 : vector<4xf16> to vector<4xi16>
+            vector.store %packed7, %bits7[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
+          }
+        } else {
+          scf.for %piece = [%zero to %pieces step %one] {
+            %depth = index.madd %piece, %tile, %panel : index
+            %lhs_piece = index.scale %piece, %lhs_bytes : index, offset -> offset
+            %lhs_start = index.add %lhs_at, %lhs_piece : offset
+            %lhs_bits = buffer.view %lhs_mem[%lhs_start] : buffer -> view<16x16xi16>
+            scf.if %slice_live {
+              scf.for %i = [%lane to %lhs_packets step %width] {
+                %r = index.div %i, %four : index
+                %packet = index.rem %i, %four : index
+                %d = index.mul %packet, %four : index
+                %slot0 = index.div %i, %width : index
+                %slot = index.assume %slot0 [range(%slot0, 0, 1)] : index
+                %word = vector.extract %sources[%slot] : vector<2xi32> -> i32
+                %active = scalar.cmpi sge, %word, %zero32 : i32
+                %values = scf.if %active -> (vector<4xf16>) {
+                  %source = index.cast %word : i32 to index
+                  %src = index.assume %source [lt(%source, %source_rows)] : index
+                  %last = index.sub %K, %four : index
+                  %k0 = index.add %depth, %d : index
+                  %k = index.assume %k0 [le(%k0, %last), multiple_of(%k0, 4)] : index
+                  %v = vector.load %x[%src, %k] : view<[%source_rows]x[%K]xf16> -> vector<4xf16>
+                  scf.yield %v : vector<4xf16>
+                } else {
+                  %empty = vector.splatf 0.0 : vector<4xf16>
+                  scf.yield %empty : vector<4xf16>
+                }
+                %bits = vector.bitcast %values : vector<4xf16> to vector<4xi16>
+                vector.store %bits, %lhs_bits[%r, %d] : vector<4xi16>, view<16x16xi16>
               }
-              %bits = vector.bitcast %values : vector<4xf16> to vector<4xi16>
-              vector.store %bits, %lhs_bits[%r, %d] : vector<4xi16>, view<16x16xi16>
             }
           }
         }
