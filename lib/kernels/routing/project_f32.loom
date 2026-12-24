@@ -136,6 +136,53 @@ func.def public inline @llm.routing.project_f32_expert_tail(%tokens: index, %tok
   func.return
 }
 
+// Two tokens share every router-row load. The caller stages both activation
+// rows in workgroup memory as 2x[groups]x32 f32; a row that is not live holds
+// zeros, so its logits are computed but never selected. Each expert keeps the
+// dot-product order and the subgroup reduction of project_f32_expert_wave.
+func.def public inline @llm.routing.project_f32_token_pair(%experts_arg: index, %width_arg: index, %rows: buffer, %w: buffer, %lg0: buffer, %lg1: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  %zero = index.constant 0 : offset
+  %wave_width = target.subgroup.size : index
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 63)] : index
+  %wave_id = kernel.subgroup.id : index
+  %wave = index.assume %wave_id [range(%wave_id, 0, 7)] : index
+  %threads = kernel.workgroup.size<x> : index
+  %stride = index.div %threads, %wave_width : index
+  %width = index.assume %width_arg [range(%width_arg, 512, 4096), multiple_of(%width_arg, 32)] : index
+  %groups = index.div %width, %c32 : index
+  %experts = index.assume %experts_arg [range(%experts_arg, 32, 512), multiple_of(%experts_arg, 32)] : index
+  %x = buffer.view %rows[%zero] : buffer -> view<2x[%groups]x32xf32>
+  %w_view = buffer.view %w[%zero] : buffer -> view<[%experts]x[%groups]x32xf32>
+  %lg0_view = buffer.view %lg0[%zero] : buffer -> view<[%experts]xf32>
+  %lg1_view = buffer.view %lg1[%zero] : buffer -> view<[%experts]xf32>
+  %zero_f = scalar.constant 0.0 : f32
+  %first = index.cmp eq, %lane, %c0 : index
+  scf.for %expert = [%wave to %experts step %stride] {
+    %acc0, %acc1 = scf.for %g = [%lane to %groups step %wave_width](%a0 = %zero_f : f32, %a1 = %zero_f : f32) -> (f32, f32) {
+      %group = index.assume %g [range(%g, 0, 127), lt(%g, %groups)] : index
+      %wv = vector.load %w_view[%expert, %group, %c0] : view<[%experts]x[%groups]x32xf32> -> vector<32xf32>
+      %xv0 = vector.load %x[%c0, %group, %c0] : view<2x[%groups]x32xf32> -> vector<32xf32>
+      %xv1 = vector.load %x[%c1, %group, %c0] : view<2x[%groups]x32xf32> -> vector<32xf32>
+      %d0 = func.call @llm.routing.dot32(%xv0, %wv, %zero_f) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
+      %d1 = func.call @llm.routing.dot32(%xv1, %wv, %zero_f) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
+      %n0 = scalar.addf %a0, %d0 : f32
+      %n1 = scalar.addf %a1, %d1 : f32
+      scf.yield %n0, %n1 : f32, f32
+    }
+    %logit0 = kernel.subgroup.reduce<addf> %acc0 : f32
+    %logit1 = kernel.subgroup.reduce<addf> %acc1 : f32
+    scf.if %first {
+      view.store %logit0, %lg0_view[%expert] : f32, view<[%experts]xf32>
+      view.store %logit1, %lg1_view[%expert] : f32, view<[%experts]xf32>
+    }
+  }
+  func.return
+}
+
 // One wave keeps the normal expert partition and shares each F32 weight
 // fragment between two independent token accumulators.
 func.def public inline @llm.routing.project_f32_pair(%width_arg: index, %experts_arg: index, %token0: index, %token1: index, %input: buffer, %weight: buffer, %logits0: buffer, %logits1: buffer) {

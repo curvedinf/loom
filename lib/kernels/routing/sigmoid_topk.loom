@@ -7,6 +7,8 @@ func.decl @llm.routing.project_f32_expert_tail(%tokens: index, %token: index, %e
 
 func.decl @llm.routing.project_f32_expert_wave(%tokens: index, %token: index, %experts: index, %expert: index, %groups: index, %input: buffer, %weights: buffer) -> (f32)
 
+func.decl @llm.routing.project_f32_token_pair(%experts: index, %width: index, %rows: buffer, %router: buffer, %logits0: buffer, %logits1: buffer)
+
 func.decl @llm.routing.normalize_selected(%probability: f32, %total: f32) -> (f32)
 
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
@@ -346,6 +348,80 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.probability_topk_wid
   kernel.return
 }
 
+// Two tokens per workgroup share every router-row load. Both activation rows
+// are staged in workgroup storage before the projection, so the router matrix
+// is read once per token pair. A row that is not live holds zeros: its logits
+// are computed but never selected. The grid is ceil(tokens / 2).
+kernel.def target(@llm.platform.target.wave32) @llm.routing.probability_topk_wide_pair(%tiles: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 512 : index
+  kernel.launch.config workgroups(%tiles, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tokens_arg: index, %experts_arg: index, %width_arg: index, %topk_arg: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %groups_used: index, %x: buffer, %w: buffer, %count: buffer, %bias: buffer, %ids: buffer, %wts: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 512)] : index
+  %experts = index.assume %experts_arg [range(%experts_arg, 32, 512), multiple_of(%experts_arg, 32)] : index
+  %topk = index.assume %topk_arg [range(%topk_arg, 1, 16)] : index
+  %width = index.assume %width_arg [range(%width_arg, 512, 4096), multiple_of(%width_arg, 32)] : index
+  %tile = kernel.workgroup.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %base = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %tile_base = index.mul %tile, %c2 : index
+  %token0_raw = index.add %tile_base, %c0 : index
+  %token1_raw = index.add %tile_base, %c1 : index
+  %token0 = index.assume %token0_raw [lt(%token0_raw, %tokens)] : index
+  %second = index.cmp ult, %token1_raw, %tokens : index
+  %token1 = index.assume %token1_raw [range(%token1_raw, 0, 511)] : index
+  %live0 = func.call @llm.experts.active(%tokens, %c1, %token0, %count) : (index, index, index, buffer) -> (i1)
+  %live1 = func.call @llm.experts.active(%tokens, %c1, %token1, %count) : (index, index, index, buffer) -> (i1)
+  %two_width = index.mul %c2, %width : index
+  %row_bytes = index.scale %two_width, %word : index, offset -> offset
+  %lg_bytes = index.scale %experts, %word : index, offset -> offset
+  %rows = buffer.alloca<workgroup> align(16) %row_bytes : buffer
+  %lg0 = buffer.alloca<workgroup> align(16) %lg_bytes : buffer
+  %lg1 = buffer.alloca<workgroup> align(16) %lg_bytes : buffer
+  %xg = buffer.view %x[%base] : buffer -> view<[%tokens]x[%width]xf32>
+  %xs = buffer.view %rows[%base] : buffer -> view<2x[%width]xf32>
+  %zero_f = scalar.constant 0.0 : f32
+  %thread = kernel.workitem.id<x> : index
+  %size = kernel.workgroup.size<x> : index
+  scf.for %k = [%thread to %width step %size] {
+    scf.if %live0 {
+      %v0 = view.load %xg[%token0, %k] : view<[%tokens]x[%width]xf32> -> f32
+      view.store %v0, %xs[%c0, %k] : f32, view<2x[%width]xf32>
+    } else {
+      view.store %zero_f, %xs[%c0, %k] : f32, view<2x[%width]xf32>
+    }
+    scf.if %second {
+      scf.if %live1 {
+        %v1 = view.load %xg[%token1, %k] : view<[%tokens]x[%width]xf32> -> f32
+        view.store %v1, %xs[%c1, %k] : f32, view<2x[%width]xf32>
+      } else {
+        view.store %zero_f, %xs[%c1, %k] : f32, view<2x[%width]xf32>
+      }
+    } else {
+      view.store %zero_f, %xs[%c1, %k] : f32, view<2x[%width]xf32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.call @llm.routing.project_f32_token_pair(%experts, %width, %rows, %w, %lg0, %lg1) : (index, index, buffer, buffer, buffer, buffer)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %live0 {
+    func.call @llm.routing.sigmoid_select_grouped_mode(%tokens, %token0, %experts, %topk, %scale, %biased, %normalization, %groups, %groups_used, %softmax, %lg0, %bias, %ids, %wts) : (index, index, index, index, f32, i1, index, index, index, i1, buffer, buffer, buffer, buffer)
+  } else {
+    func.call @llm.routing.clear_route_row(%tokens, %token0, %topk, %ids, %wts) : (index, index, index, buffer, buffer)
+  }
+  scf.if %second {
+    scf.if %live1 {
+      func.call @llm.routing.sigmoid_select_grouped_mode(%tokens, %token1, %experts, %topk, %scale, %biased, %normalization, %groups, %groups_used, %softmax, %lg1, %bias, %ids, %wts) : (index, index, index, index, f32, i1, index, index, index, i1, buffer, buffer, buffer, buffer)
+    } else {
+      func.call @llm.routing.clear_route_row(%tokens, %token1, %topk, %ids, %wts) : (index, index, index, buffer, buffer)
+    }
+  }
+  kernel.return
+}
+
 // A singleton with a wide expert bank has too little parallelism when one
 // workgroup does the whole projection. Give each wave one expert dot product.
 kernel.def target(@llm.platform.target.wave32) @llm.routing.wide_singleton_logits(%experts: index) {
@@ -412,7 +488,19 @@ template.def<@llm.routing.wide_topk> priority(10) @llm_routing_wide_topk_singlet
 }
 
 template.def<@llm.routing.wide_topk> @llm_routing_wide_topk_fused(%tokens: index, %experts: index, %width: index, %top: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %selected: index, %input: view<[%tokens]x[%width]xf32>, %router: view<[%experts]x[%width]xf32>, %count: view<3xi32>, %bias: view<[%experts]xf32>, %ids: view<[%tokens]x[%top]xi32>, %weights: view<[%tokens]x[%top]xf32>) {
-  kernel.launch @llm.routing.probability_topk_wide[%tokens](%tokens, %experts, %width, %top, %scale, %biased, %softmax, %normalization, %groups, %selected, %input, %router, %count, %bias, %ids, %weights) : [index](index, index, index, index, f32, i1, i1, index, index, index, view<[%tokens]x[%width]xf32>, view<[%experts]x[%width]xf32>, view<3xi32>, view<[%experts]xf32>, view<[%tokens]x[%top]xi32>, view<[%tokens]x[%top]xf32>)
+  // Two rows of workgroup storage hold the pair's activation rows; a wider
+  // router keeps the one-token-per-workgroup kernel.
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %pair_limit = index.constant 4096 : index
+  %rounded = index.add %tokens, %one : index
+  %tiles = index.div %rounded, %two : index
+  %narrow = index.cmp ule, %width, %pair_limit : index
+  scf.if %narrow {
+    kernel.launch @llm.routing.probability_topk_wide_pair[%tiles](%tokens, %experts, %width, %top, %scale, %biased, %softmax, %normalization, %groups, %selected, %input, %router, %count, %bias, %ids, %weights) : [index](index, index, index, index, f32, i1, i1, index, index, index, view<[%tokens]x[%width]xf32>, view<[%experts]x[%width]xf32>, view<3xi32>, view<[%experts]xf32>, view<[%tokens]x[%top]xi32>, view<[%tokens]x[%top]xf32>)
+  } else {
+    kernel.launch @llm.routing.probability_topk_wide[%tokens](%tokens, %experts, %width, %top, %scale, %biased, %softmax, %normalization, %groups, %selected, %input, %router, %count, %bias, %ids, %weights) : [index](index, index, index, index, f32, i1, i1, index, index, index, view<[%tokens]x[%width]xf32>, view<[%experts]x[%width]xf32>, view<3xi32>, view<[%experts]xf32>, view<[%tokens]x[%top]xi32>, view<[%tokens]x[%top]xf32>)
+  }
   template.return
 }
 

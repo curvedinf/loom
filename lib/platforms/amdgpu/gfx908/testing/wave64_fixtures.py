@@ -9,6 +9,13 @@ inputs so wave32 and wave64 targets agree on selection, and the wide-corrected
 case exercises a 288-expert bank whose 320-thread wave64 workgroup rounds up.
 The grouped-expert case uses 576x320-class small geometry: K=96 is a multiple
 of 32 but not 256 and N=320 is a multiple of 64 but not 256.
+
+The wide fused projection (more than 256 experts) has two additional forms of
+coverage. One scenario compares the two-tokens-per-workgroup projection's
+logits bitwise against exact host math on dyadic inputs. Three more run it
+beside the one-token-per-workgroup projection on full-mantissa inputs and
+compare the two logit buffers byte for byte on the device, which is what shows
+the two keep the same dot-product order.
 """
 
 import importlib.util
@@ -200,7 +207,231 @@ def routing_file(prep):
             tolerances={"weights": (2e-4, 5e-4)},
         )
     )
+    lines.extend(wide_projection_checks(prep))
     return "".join(lines)
+
+
+def probe_kernel(name, projection):
+    """One token per 512-thread workgroup, as in the production fused kernel."""
+    return f"""kernel.def @{name}(%rows: index) {{
+  %one = index.constant 1 : index
+  %threads = index.constant 512 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+}} launch(%tokens_arg: index, %experts_arg: index, %width_arg: index, %input: buffer, %router: buffer, %logits: buffer) {{
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 512)] : index
+  %row = kernel.workgroup.id<x> : index
+  %token = index.assume %row [lt(%row, %tokens)] : index
+  %experts = index.assume %experts_arg [range(%experts_arg, 32, 512), multiple_of(%experts_arg, 32)] : index
+  %width = index.assume %width_arg [range(%width_arg, 512, 8192), multiple_of(%width_arg, 32)] : index
+  %word = index.constant 4 : offset
+  %bytes = index.scale %experts, %word : index, offset -> offset
+  %base = index.constant 0 : offset
+  %lg = buffer.alloca<workgroup> align(16) %bytes : buffer
+  func.call @{projection}(%tokens, %token, %experts, %width, %input, %router, %lg) : (index, index, index, index, buffer, buffer, buffer)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %local = buffer.view %lg[%base] : buffer -> view<[%experts]xf32>
+  %out = buffer.view %logits[%base] : buffer -> view<[%tokens]x[%experts]xf32>
+  %thread = kernel.workitem.id<x> : index
+  %size = kernel.workgroup.size<x> : index
+  scf.for %expert = [%thread to %experts step %size] {{
+    %value = view.load %local[%expert] : view<[%experts]xf32> -> f32
+    view.store %value, %out[%token, %expert] : f32, view<[%tokens]x[%experts]xf32>
+  }}
+  kernel.return
+}}
+"""
+
+
+def pair_probe_kernel(name):
+    """Two tokens per 512-thread workgroup: stage both activation rows in
+    workgroup storage, as the production pair kernel does, then project."""
+    return f"""kernel.def @{name}(%tiles: index) {{
+  %one = index.constant 1 : index
+  %threads = index.constant 512 : index
+  kernel.launch.config workgroups(%tiles, %one, %one) workgroup_size(%threads, %one, %one) : index
+}} launch(%tokens_arg: index, %experts_arg: index, %width_arg: index, %input: buffer, %router: buffer, %logits: buffer) {{
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 512)] : index
+  %tile = kernel.workgroup.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %experts = index.assume %experts_arg [range(%experts_arg, 32, 512), multiple_of(%experts_arg, 32)] : index
+  %width = index.assume %width_arg [range(%width_arg, 512, 4096), multiple_of(%width_arg, 32)] : index
+  %word = index.constant 4 : offset
+  %base = index.constant 0 : offset
+  %two_width = index.mul %c2, %width : index
+  %row_bytes = index.scale %two_width, %word : index, offset -> offset
+  %lg_bytes = index.scale %experts, %word : index, offset -> offset
+  %rows = buffer.alloca<workgroup> align(16) %row_bytes : buffer
+  %lg0 = buffer.alloca<workgroup> align(16) %lg_bytes : buffer
+  %lg1 = buffer.alloca<workgroup> align(16) %lg_bytes : buffer
+  %tile_base = index.mul %tile, %c2 : index
+  %token0_raw = index.add %tile_base, %c0 : index
+  %token1_raw = index.add %tile_base, %c1 : index
+  %token0 = index.assume %token0_raw [lt(%token0_raw, %tokens)] : index
+  %second = index.cmp ult, %token1_raw, %tokens : index
+  %token1 = index.assume %token1_raw [range(%token1_raw, 0, 511)] : index
+  %xg = buffer.view %input[%base] : buffer -> view<[%tokens]x[%width]xf32>
+  %xs = buffer.view %rows[%base] : buffer -> view<2x[%width]xf32>
+  %zero_f = scalar.constant 0.0 : f32
+  %thread = kernel.workitem.id<x> : index
+  %size = kernel.workgroup.size<x> : index
+  scf.for %k = [%thread to %width step %size] {{
+    %v0 = view.load %xg[%token0, %k] : view<[%tokens]x[%width]xf32> -> f32
+    view.store %v0, %xs[%c0, %k] : f32, view<2x[%width]xf32>
+    scf.if %second {{
+      %v1 = view.load %xg[%token1, %k] : view<[%tokens]x[%width]xf32> -> f32
+      view.store %v1, %xs[%c1, %k] : f32, view<2x[%width]xf32>
+    }} else {{
+      view.store %zero_f, %xs[%c1, %k] : f32, view<2x[%width]xf32>
+    }}
+  }}
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.call @llm.routing.project_f32_token_pair(%experts, %width, %rows, %router, %lg0, %lg1) : (index, index, buffer, buffer, buffer, buffer)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %first = buffer.view %lg0[%base] : buffer -> view<[%experts]xf32>
+  %second_logits = buffer.view %lg1[%base] : buffer -> view<[%experts]xf32>
+  %out = buffer.view %logits[%base] : buffer -> view<[%tokens]x[%experts]xf32>
+  scf.for %expert = [%thread to %experts step %size] {{
+    %a = view.load %first[%expert] : view<[%experts]xf32> -> f32
+    view.store %a, %out[%token0, %expert] : f32, view<[%tokens]x[%experts]xf32>
+    scf.if %second {{
+      %b = view.load %second_logits[%expert] : view<[%experts]xf32> -> f32
+      view.store %b, %out[%token1, %expert] : f32, view<[%tokens]x[%experts]xf32>
+    }}
+  }}
+  kernel.return
+}}
+"""
+
+
+def mantissa_words(count, seed):
+    """f32 bit patterns in [-2, -1] union [1, 2) with every mantissa bit varying."""
+    state = seed & ((1 << 64) - 1)
+    words = []
+    for _ in range(count):
+        state = (state * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+        word = state >> 32
+        sign = (word >> 24) & 1
+        exponent = 127 + ((word >> 25) & 1)
+        words.append((sign << 31) | (exponent << 23) | (word & 0x7FFFFF))
+    return words
+
+
+def pack_words(words):
+    return struct.pack("<%dI" % len(words), *words)
+
+
+def order_sensitive(input_words, router_words, width):
+    """True when two f32 summation orders of the first logit disagree."""
+    inputs = struct.unpack("<%df" % width, pack_words(input_words))
+    router = struct.unpack("<%df" % width, pack_words(router_words))
+    sequential = 0.0
+    for k in range(width):
+        sequential = f32(sequential + f32(inputs[k] * router[k]))
+    partials = []
+    for lane in range(64):
+        partial = 0.0
+        for group in range(lane, width // 32, 64):
+            for element in range(32):
+                k = group * 32 + element
+                partial = f32(partial + f32(inputs[k] * router[k]))
+        partials.append(partial)
+    while len(partials) > 1:
+        partials = [f32(partials[i] + partials[i + 1]) for i in range(0, len(partials), 2)]
+    return sequential != partials[0]
+
+
+def wide_projection_checks(prep):
+    one = "gfx908.routing_probe.one"
+    pair = "gfx908.routing_probe.pair"
+    equal = "gfx908.routing_probe.equal"
+    lines = [
+        "func.decl @llm.routing.project_f32_expert_tail(%tokens: index, %token: index, %experts: index, %width: index, %input: buffer, %router: buffer, %logits: buffer)\n",
+        "func.decl @llm.routing.project_f32_token_pair(%experts: index, %width: index, %rows: buffer, %router: buffer, %logits0: buffer, %logits1: buffer)\n",
+        probe_kernel(one, "llm.routing.project_f32_expert_tail"),
+        pair_probe_kernel(pair),
+        prep.bitwise_equal_kernel(equal),
+    ]
+
+    # Exact host reference for the two-token projection at a 512-expert bank
+    # and the NemoChonk router width. Dyadic products and partial sums are
+    # exact in f32, so the expected logit does not depend on the summation
+    # order.
+    tokens, experts, width = 4, 512, 3072
+    inputs = [
+        [f32((((k * 3) % 11) - 5) / 8.0) for k in range(width)]
+        for _ in range(tokens)
+    ]
+    router = [
+        [f32((((k * 7 + e * 5) % 13) - 6) / 8.0) for k in range(width)]
+        for e in range(experts)
+    ]
+    logits = [
+        f32(sum(x[k] * router[e][k] for k in range(width)))
+        for x in inputs
+        for e in range(experts)
+    ]
+    lines.append(
+        prep.scenario(
+            "gfx908.routing_wide_projection_reference",
+            [
+                ("input", "f32", tokens * width, -777.0),
+                ("router", "f32", experts * width, -777.0),
+                ("logits", "f32", tokens * experts, -777.0),
+            ],
+            {
+                "input": prep.bytes_of([v for row in inputs for v in row], "f"),
+                "router": prep.bytes_of([v for row in router for v in row], "f"),
+            },
+            {"logits": prep.bytes_of(logits, "f")},
+            "  %tokens = index.constant 4 : index\n"
+            "  %tiles = index.constant 2 : index\n"
+            "  %experts = index.constant 512 : index\n"
+            "  %width = index.constant 3072 : index\n"
+            f"  kernel.launch @{pair}[%tiles](%tokens, %experts, %width, %input, %router, %logits) : [index](index, index, index, buffer, buffer, buffer)\n",
+        )
+    )
+
+    # Production geometry, a bank that is not a multiple of 64 experts with a
+    # single full group iteration, and a width where only 16 lanes carry work.
+    # The odd token counts leave the last tile with a single token.
+    shapes = [(512, 512, 3072), (5, 288, 2048), (3, 512, 512)]
+    for index, (tokens, experts, width) in enumerate(shapes):
+        seed = 0x5EED + 16 * index
+        input_words = mantissa_words(tokens * width, seed)
+        router_words = mantissa_words(experts * width, seed + 1)
+        assert order_sensitive(input_words[:width], router_words[:width], width), (
+            "witness logits do not expose a changed dot-product order",
+            tokens,
+            experts,
+            width,
+        )
+        payload = tokens * experts * 4
+        lines.append(
+            prep.scenario(
+                f"gfx908.routing_wide_projection_pair_{tokens}x{experts}x{width}",
+                [
+                    ("input", "f32", tokens * width, -777.0),
+                    ("router", "f32", experts * width, -777.0),
+                    ("paired", "f32", tokens * experts, -777.0),
+                    ("single", "f32", tokens * experts, -777.0),
+                    ("flags", "i32", 256, -99),
+                ],
+                {"input": pack_words(input_words), "router": pack_words(router_words)},
+                {"flags": prep.bytes_of([1] * 256, "i")},
+                f"  %tokens = index.constant {tokens} : index\n"
+                f"  %tiles = index.constant {(tokens + 1) // 2} : index\n"
+                f"  %experts = index.constant {experts} : index\n"
+                f"  %width = index.constant {width} : index\n"
+                f"  %payload = index.constant {payload} : index\n"
+                f"  kernel.launch @{one}[%tokens](%tokens, %experts, %width, %input, %router, %single) : [index](index, index, index, buffer, buffer, buffer)\n"
+                f"  kernel.launch @{pair}[%tiles](%tokens, %experts, %width, %input, %router, %paired) : [index](index, index, index, buffer, buffer, buffer)\n"
+                f"  kernel.launch @{equal}[%payload](%payload, %paired, %single, %flags) : [index](index, buffer, buffer, buffer)\n",
+                unchecked=("paired", "single"),
+            )
+        )
+    return lines
 
 
 def mxfp4_row(width, channel, operand):
