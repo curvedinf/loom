@@ -10,6 +10,8 @@ exports_files([
     "decode.loom",
     "grouped_generic.loom",
     "mma.loom",
+    "mma_body.loom",
+    "mma_wave64.loom",
     "router.loom",
     "situ_decode.loom",
     "targets_amdgpu.loom",
@@ -39,7 +41,19 @@ loom_merge(
     name = "cooperative",
     srcs = [
         ":implementation",
+        "mma_body.loom",
         "mma.loom",
         "compressed_mma.loom",
+    ],
+)
+
+# 64-lane subgroup providers expose the MFMA fragment layout, not the
+# wave32 WMMA provider set.
+loom_merge(
+    name = "cooperative_wave64",
+    srcs = [
+        ":implementation",
+        "mma_body.loom",
+        "mma_wave64.loom",
     ],
 )

@@ -246,6 +246,9 @@ def experts_file(prep):
         "template.decl @llm.ffn.grouped_generic.launch("
         "%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, "
         "%tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>)\n"
+        "template.decl @llm.ffn.grouped_generic.launch_large("
+        "%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, %minimum: index, "
+        "%selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>, %tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>, %activation_limit: f32)\n"
     ]
     weight_bytes = N * row_bytes
     command = f"""  %G = index.constant {G} : index
@@ -292,6 +295,78 @@ def experts_file(prep):
             },
             {"output": prep.bytes_of(output, "f")},
             command,
+            approximate=("output",),
+            tolerances={"output": (1e-5, 1e-5)},
+        )
+    )
+    # Wave64 cooperative provider path: kind 5 is the ReLU2 up projection, whose
+    # token-indexed input has M rows rather than G grouped rows.
+    M_wave, T_wave = 16, 1
+    wave_inputs = inputs[:M_wave]
+    wave_factors = factors[:M_wave]
+    wave_map = [row % M_wave for row in range(G)]
+    wave_output = []
+    for row in range(G):
+        src = wave_map[row]
+        inverse = f32(wave_factors[src][1])
+        for column in range(N):
+            acc = 0.0
+            for k in range(K):
+                acc = f32(acc + f32(f32(wave_inputs[src][k]) * f32(gate_columns[column][k])))
+            wave_output.append(f32(acc * inverse))
+    wave_command = f"""  %G = index.constant {G} : index
+  %M = index.constant {M_wave} : index
+  %K = index.constant {K} : index
+  %N = index.constant {N} : index
+  %X = index.constant {X} : index
+  %T = index.constant {T_wave} : index
+  %Q = index.constant 1 : index
+  %R = index.constant {M_wave} : index
+  %GB = index.constant {weight_bytes} : index
+  %UB = index.constant {weight_bytes} : index
+  %tag = index.constant 39 : index
+  %kind = index.constant 5 : index
+  %minimum = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %limit = scalar.constant 0.0 : f32
+  %clip = scalar.constant false : i1
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %occupied_view = buffer.view %occupied[%origin] : buffer -> view<1xi32>
+  %tiles_view = buffer.view %tiles[%origin] : buffer -> view<1xi32>
+  %map_view = buffer.view %map[%origin] : buffer -> view<{G}xi32>
+  %input_view = buffer.view %input[%origin] : buffer -> view<{M_wave}x{K}xf16>
+  %factors_view = buffer.view %factors[%origin] : buffer -> view<{M_wave}x2xf32>
+  %gate_view = buffer.view %gate[%origin] : buffer -> view<{weight_bytes}xi8>
+  %up_view = buffer.view %up[%origin] : buffer -> view<{weight_bytes}xi8>
+  %output_view = buffer.view %output[%origin] : buffer -> view<{G}x{N}xf32>
+  template.apply<@llm.ffn.grouped_generic.launch_large>(%G, %M, %K, %N, %X, %T, %Q, %R, %GB, %UB, %tag, %tag, %kind, %minimum, %count_view, %clip, %occupied_view, %tiles_view, %map_view, %input_view, %factors_view, %gate_view, %up_view, %output_view, %limit) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, view<3xi32>, i1, view<1xi32>, view<1xi32>, view<{G}xi32>, view<{M_wave}x{K}xf16>, view<{M_wave}x2xf32>, view<{weight_bytes}xi8>, view<{weight_bytes}xi8>, view<{G}x{N}xf32>, f32)
+"""
+    lines.append(
+        prep.scenario(
+            "gfx908.mxfp4_small_geometry_wave64",
+            [
+                ("count", "i32", 3, -99),
+                ("occupied", "i32", 1, -99),
+                ("tiles", "i32", 1, -99),
+                ("map", "i32", G, -99),
+                ("input", "f16", M_wave * K, -777.0),
+                ("factors", "f32", M_wave * 2, -777.0),
+                ("gate", "i8", weight_bytes, 99),
+                ("up", "i8", weight_bytes, 99),
+                ("output", "f32", G * N, -991.0),
+            ],
+            {
+                "count": prep.bytes_of([0, 0, 0], "i"),
+                "occupied": prep.bytes_of([0], "i"),
+                "tiles": prep.bytes_of([0], "i"),
+                "map": prep.bytes_of(wave_map, "i"),
+                "input": prep.bytes_of([v for row in wave_inputs for v in row], "e"),
+                "factors": prep.bytes_of([v for row in wave_factors for v in row], "f"),
+                "gate": bytes(gate),
+                "up": bytes(up),
+            },
+            {"output": prep.bytes_of(wave_output, "f")},
+            wave_command,
             approximate=("output",),
             tolerances={"output": (1e-5, 1e-5)},
         )

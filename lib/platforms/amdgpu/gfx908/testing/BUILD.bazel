@@ -33,7 +33,7 @@ _ROUTING_SOURCES = [
 
 _EXPERT_SOURCES = [
     "//lib/programs/ffn:latent_relu2_experts_sources",
-    "//lib/platforms/portable/experts:implementation",
+    "//lib/platforms/portable/experts:cooperative_wave64",
     "//lib/kernels/experts:grouped_geometry.loom",
     "//lib/kernels/projection:ultralow_codec.loom",
 ]
@@ -107,7 +107,7 @@ genrule(
     for name, expected in [
         ("projection", 102),
         ("routing", 2),
-        ("expert", 1),
+        ("expert", 2),
     ]
     for form in [
         "bc",

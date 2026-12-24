@@ -245,19 +245,31 @@ template.def<@llm.portable.experts.grouped_body> device @llm_portable_experts_gr
     %up_weight_row = index.add %up_expert_at, %up_column_at : offset
     %gate_sum, %up_sum = scf.for %depth = [%c0 to %K step %c16](%gate_acc = %zero_f32 : f32, %up_acc = %zero_f32 : f32) -> (f32, f32) {
       %gate_values = func.call @llm.portable.experts.decode16(%tag, %gate, %weight_row, %depth) : (index, buffer, offset, index) -> (vector<16xf32>)
-      %up_values = func.call @llm.portable.experts.decode16(%up_tag, %up, %up_weight_row, %depth) : (index, buffer, offset, index) -> (vector<16xf32>)
-      %next_gate, %next_up = scf.for %element = [%c0 to %c16 step %c1](%gate_partial = %gate_acc : f32, %up_partial = %up_acc : f32) -> (f32, f32) unroll {
+      %next_gate = scf.for %element = [%c0 to %c16 step %c1](%gate_partial = %gate_acc : f32) -> (f32) unroll {
         %depth0 = index.add %depth, %element : index
         %bounded_depth = index.assume %depth0 [lt(%depth0, %K)] : index
         %half = view.load %x[%source_row, %bounded_depth] : view<[%source_rows]x[%K]xf16> -> f16
         %value = scalar.extf %half : f16 to f32
         %gate_weight = vector.extract %gate_values[%element] : vector<16xf32> -> f32
-        %up_weight = vector.extract %up_values[%element] : vector<16xf32> -> f32
         %gate_product = scalar.mulf %value, %gate_weight : f32
-        %up_product = scalar.mulf %value, %up_weight : f32
         %gate_next = scalar.addf %gate_partial, %gate_product : f32
-        %up_next = scalar.addf %up_partial, %up_product : f32
-        scf.yield %gate_next, %up_next : f32, f32
+        scf.yield %gate_next : f32
+      }
+      %next_up = scf.if %paired -> (f32) {
+        %up_values = func.call @llm.portable.experts.decode16(%up_tag, %up, %up_weight_row, %depth) : (index, buffer, offset, index) -> (vector<16xf32>)
+        %acc = scf.for %element = [%c0 to %c16 step %c1](%up_partial = %up_acc : f32) -> (f32) unroll {
+          %depth0 = index.add %depth, %element : index
+          %bounded_depth = index.assume %depth0 [lt(%depth0, %K)] : index
+          %half = view.load %x[%source_row, %bounded_depth] : view<[%source_rows]x[%K]xf16> -> f16
+          %value = scalar.extf %half : f16 to f32
+          %up_weight = vector.extract %up_values[%element] : vector<16xf32> -> f32
+          %up_product = scalar.mulf %value, %up_weight : f32
+          %up_next = scalar.addf %up_partial, %up_product : f32
+          scf.yield %up_next : f32
+        }
+        scf.yield %acc : f32
+      } else {
+        scf.yield %up_acc : f32
       }
       scf.yield %next_gate, %next_up : f32, f32
     }

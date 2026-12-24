@@ -1,0 +1,69 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// 64-lane subgroup cooperative grouped-expert providers (CDNA1 / MFMA).
+// A 16x16x16 F16 MFMA occupies one full 64-lane wave with four F16 inputs
+// and four F32 accumulators per lane.
+
+target.decl @llm.platform.target.wave32
+
+target.decl @llm.platform.target.wave64
+
+template.decl @llm.portable.experts.grouped_mma_body(%frag: index, %acc: index, %mxfp4: i1, %biased: i1, %tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %gate_bias: buffer, %up_bias: buffer)
+
+// CDNA1 / 64-lane subgroup cooperative providers. A 16x16x16 F16 MFMA
+// occupies one full 64-lane wave with four F16 inputs and four F32
+// accumulators per lane.
+kernel.def target(@llm.platform.target.wave64) @llm.portable.experts.grouped_mma_wave64(%G: index, %N: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %round = index.constant 15 : index
+  %width = target.subgroup.size : index
+  %rounded = index.add %N, %round : index
+  %columns = index.div %rounded, %tile : index
+  %cohort = index.constant 32 : index
+  %two = index.constant 2 : index
+  %threads = index.mul %width, %two : index
+  %rows = index.div %G, %cohort : index
+  kernel.launch.config workgroups(%columns, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32) {
+  %mxfp4 = scalar.constant false : i1
+  %unbiased = scalar.constant false : i1
+  %frag = index.constant 4 : index
+  %acc = index.constant 4 : index
+  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %mxfp4, %unbiased, %tag, %up_tag, %kind, %G, %M, %K, %N, %X, %T, %minimum, %clip, %count, %occupied, %tiles, %map, %input, %factors, %gate, %up, %output, %activation_limit, %output, %output) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave64) @llm.portable.experts.grouped_mxfp4_mma_wave64(%G: index, %N: index) {
+  %one = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %round = index.constant 15 : index
+  %width = target.subgroup.size : index
+  %rounded = index.add %N, %round : index
+  %columns = index.div %rounded, %tile : index
+  %cohort = index.constant 32 : index
+  %two = index.constant 2 : index
+  %threads = index.mul %width, %two : index
+  %rows = index.div %G, %cohort : index
+  kernel.launch.config workgroups(%columns, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %biased: i1, %gate_bias: buffer, %up_bias: buffer) {
+  %mxfp4 = scalar.constant true : i1
+  %frag = index.constant 4 : index
+  %acc = index.constant 4 : index
+  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %mxfp4, %biased, %tag, %up_tag, %kind, %G, %M, %K, %N, %X, %T, %minimum, %clip, %count, %occupied, %tiles, %map, %input, %factors, %gate, %up, %output, %activation_limit, %gate_bias, %up_bias) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer)
+  kernel.return
+}
+
+template.decl @llm.ffn.grouped_generic.launch_large(%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>, %tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>, %activation_limit: f32)
+
+template.def<@llm.ffn.grouped_generic.launch_large> priority(20) @llm_portable_experts_mma_mxfp4_linear_wave64(%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>, %tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>, %activation_limit: f32) where [eq(%tag, 39), eq(%up_tag, 39), range(%G, 64, 37376), multiple_of(%G, 64), range(%M, 1, 512), range(%K, 32, 16384), multiple_of(%K, 32), range(%N, 1, 16384), range(%X, 1, 512), range(%T, 1, 10), range(%kind, 0, 5), multiple_of(%kind, 5)] {
+  %biased = scalar.constant false : i1
+  kernel.launch @llm.portable.experts.grouped_mxfp4_mma_wave64[%G, %N](%tag, %up_tag, %kind, %G, %M, %K, %N, %X, %T, %minimum, %clip, %selection_count, %occupied, %tiles, %map, %input, %factors, %gate, %up, %output, %activation_limit, %biased, %output, %output) : [index, index](index, index, index, index, index, index, index, index, index, index, i1, view<3xi32>, view<1xi32>, view<[%Q]xi32>, view<[%G]xi32>, view<[%R]x[%K]xf16>, view<[%R]x2xf32>, view<[%GB]xi8>, view<[%UB]xi8>, view<[%G]x[%N]xf32>, f32, i1, view<[%G]x[%N]xf32>, view<[%G]x[%N]xf32>)
+  template.return
+}
+
+template.def<@llm.ffn.grouped_generic.launch_large> priority(20) @llm_portable_experts_mma_mxfp4_gate_up_wave64(%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>, %tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>, %activation_limit: f32) where [eq(%tag, 39), eq(%up_tag, 39), range(%G, 64, 37376), multiple_of(%G, 64), range(%M, 1, 512), range(%K, 32, 16384), multiple_of(%K, 32), range(%N, 1, 16384), range(%X, 1, 512), range(%T, 1, 10), eq(%kind, 4)] {
+  %biased = scalar.constant false : i1
+  kernel.launch @llm.portable.experts.grouped_mxfp4_mma_wave64[%G, %N](%tag, %up_tag, %kind, %G, %M, %K, %N, %X, %T, %minimum, %clip, %selection_count, %occupied, %tiles, %map, %input, %factors, %gate, %up, %output, %activation_limit, %biased, %output, %output) : [index, index](index, index, index, index, index, index, index, index, index, index, i1, view<3xi32>, view<1xi32>, view<[%Q]xi32>, view<[%G]xi32>, view<[%R]x[%K]xf16>, view<[%R]x2xf32>, view<[%GB]xi8>, view<[%UB]xi8>, view<[%G]x[%N]xf32>, f32, i1, view<[%G]x[%N]xf32>, view<[%G]x[%N]xf32>)
+  template.return
+}

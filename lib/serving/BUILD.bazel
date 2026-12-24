@@ -112,6 +112,7 @@ _PRODUCTS = {
     "//lib/platforms/spirv:targets": "kSpirvTargets",
     "//lib/platforms/portable/experts:implementation": "kPortableExperts",
     "//lib/platforms/portable/experts:cooperative": "kPortableCooperativeExperts",
+    "//lib/platforms/portable/experts:cooperative_wave64": "kPortableCooperativeExpertsWave64",
     "//lib/platforms/portable:projection": "kPortableProjection",
     "//lib/platforms/portable/attention:implementation": "kPortableAttention",
     "//lib/platforms/portable/attention:mma_prefill": "kPortableAttentionMma",

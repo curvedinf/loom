@@ -14,6 +14,17 @@ loom_merge(
 )
 
 loom_merge(
+    name = "expert_provider_gfx908_cooperative",
+    srcs = [
+        "//lib/programs/ffn:latent_relu2_experts_sources",
+        "//lib/platforms/portable/experts:cooperative_wave64",
+        "//lib/kernels/experts:grouped_geometry.loom",
+        "//lib/kernels/projection:ultralow_codec.loom",
+        "//lib/platforms/amdgpu/gfx908:targets_gfx908",
+    ],
+)
+
+loom_merge(
     name = "routing_provider_gfx908",
     srcs = [
         "//lib/kernels/routing:project_f32.loom",
