@@ -6,10 +6,33 @@
 // every participating rank's slice into the output. The rank/world/element
 // counts are explicit launch operands so any model width can use the same
 // kernel. A 64-workgroup, 256-thread grid moves the copies and sums across
-// the whole device instead of one workgroup; each workgroup adds one to the
-// shared arrival counter after its release fence and the last workgroup
-// publishes the generation. The arena control words must start zeroed and
-// remain live for the lifetime of all ranks.
+// the whole device. For vector-aligned widths the reduction uses two phases:
+// each rank reduces one contiguous chunk into its own arena slice, then every
+// rank copies the other chunks into its output (3E shared-arena traffic per
+// rank instead of 4E). The second barrier publishes generation + 3 so the
+// double-buffer slot still flips after every call. The arena control words
+// must start zeroed and remain live for the lifetime of all ranks.
+func.def inline @llm.collective.generation_barrier(%control: view<64xi32>, %arrive_slot: index, %generation_slot: index, %leader: i1, %generation: i32, %publish: i32, %limit: i32, %total: i32) {
+  %one_i32 = scalar.constant 1 : i32
+  %last_arrival = scalar.subi %total, %one_i32 : i32
+  scf.if %leader {
+    %old = view.atomic.rmw<addi> %one_i32, %control[%arrive_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
+    %remainder = scalar.remui %old, %total : i32
+    %is_last = scalar.cmpi eq, %remainder, %last_arrival : i32
+    scf.if %is_last {
+      %published = view.atomic.rmw<xchgi> %publish, %control[%generation_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
+    }
+    %ready = scf.while(%current = %generation : i32) -> (i32) {
+      %waiting = scalar.cmpi sle, %current, %limit : i32
+      scf.condition %waiting, %current : i1, i32
+    } do(%current: i32) {
+      %observed = view.atomic.load %control[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
+      scf.yield %observed : i32
+    }
+  }
+  func.return
+}
+
 kernel.def @llm.collective.allreduce_large() {
   %one = index.constant 1 : index
   %groups = index.constant 64 : index
@@ -19,6 +42,7 @@ kernel.def @llm.collective.allreduce_large() {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
   %c64 = index.constant 64 : index
   %threads = index.constant 256 : index
@@ -77,30 +101,25 @@ kernel.def @llm.collective.allreduce_large() {
   %world_i32 = index.cast %world : index to i32
   %groups_i32 = index.cast %groups : index to i32
   %total_i32 = scalar.muli %world_i32, %groups_i32 : i32
-  %last_arrival = scalar.subi %total_i32, %one_i32 : i32
   %is_leader = index.cmp eq, %tid, %c0 : index
-  scf.if %is_leader {
-    %old = view.atomic.rmw<addi> %one_i32, %control[%arrive_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
-    %remainder = scalar.remui %old, %total_i32 : i32
-    %is_last = scalar.cmpi eq, %remainder, %last_arrival : i32
-    scf.if %is_last {
-      %next = scalar.addi %generation32, %one_i32 : i32
-      %published = view.atomic.rmw<xchgi> %next, %control[%generation_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
-    }
-    %ready = scf.while(%current = %generation32 : i32) -> (i32) {
-      %waiting = scalar.cmpi sle, %current, %generation32 : i32
-      scf.condition %waiting, %current : i1, i32
-    } do(%current: i32) {
-      %observed = view.atomic.load %control[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
-      scf.yield %observed : i32
-    }
-  }
+  %gen_plus1 = scalar.addi %generation32, %one_i32 : i32
+  func.call @llm.collective.generation_barrier(%control, %arrive_slot, %generation_slot, %is_leader, %generation32, %gen_plus1, %generation32, %total_i32) : (view<64xi32>, index, index, i1, i32, i32, i32, i32)
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   buffer.fence scope(system) ordering(acquire)
   %zero_vec = vector.splatf 0.0 : vector<4xf32>
   scf.if %vectorized {
-    scf.for %i = [%gtid to %quads step %workers] {
-      %i4_raw = index.mul %i, %c4 : index
+    // Phase 2: each rank reduces one contiguous chunk of quads and writes the
+    // reduced chunk into its own slice region and its local output.
+    %rank_quads0 = index.mul %rank, %quads : index
+    %q_start = index.div %rank_quads0, %world : index
+    %rank1 = index.add %rank, %c1 : index
+    %rank1_quads = index.mul %rank1, %quads : index
+    %q_end = index.div %rank1_quads, %world : index
+    %chunk_quads = index.sub %q_end, %q_start : index
+    scf.for %li = [%gtid to %chunk_quads step %workers] {
+      %q0 = index.add %q_start, %li : index
+      %q = index.assume %q0 [lt(%q0, %quads)] : index
+      %i4_raw = index.mul %q, %c4 : index
       %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
       %sum = scf.for %r = [%c0 to %world step %c1](%acc = %zero_vec : vector<4xf32>) -> (vector<4xf32>) {
         %is_local = index.cmp eq, %r, %rank : index
@@ -118,7 +137,42 @@ kernel.def @llm.collective.allreduce_large() {
         %next = vector.addf %acc, %value : vector<4xf32>
         scf.yield %next : vector<4xf32>
       }
+      %out_raw = index.add %write_base, %i4 : index
+      %out_pos = index.assume %out_raw [ge(%out_raw, 0), le(%out_raw, %arena_last_vec), multiple_of(%out_raw, 4)] : index
+      vector.store %sum, %data[%out_pos] : vector<4xf32>, view<[%arena_elements]xf32>
       vector.store %sum, %target[%i4] : vector<4xf32>, view<[%elements]xf32>
+    }
+    buffer.fence scope(system) ordering(release)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %three_i32 = scalar.constant 3 : i32
+    %gen_plus3 = scalar.addi %generation32, %three_i32 : i32
+    %limit2 = scalar.addi %generation32, %two_i32 : i32
+    func.call @llm.collective.generation_barrier(%control, %arrive_slot, %generation_slot, %is_leader, %generation32, %gen_plus3, %limit2, %total_i32) : (view<64xi32>, index, index, i1, i32, i32, i32, i32)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    buffer.fence scope(system) ordering(acquire)
+    // Phase 3: copy the other ranks' reduced chunks into the local output.
+    scf.for %c = [%c0 to %world step %c1] {
+      %is_other = index.cmp ne, %c, %rank : index
+      scf.if %is_other {
+        %cq0 = index.mul %c, %quads : index
+        %cq_start = index.div %cq0, %world : index
+        %c1i = index.add %c, %c1 : index
+        %cq1 = index.mul %c1i, %quads : index
+        %cq_end = index.div %cq1, %world : index
+        %ccount = index.sub %cq_end, %cq_start : index
+        %celem = index.mul %c, %elements : index
+        %cbase = index.add %slot_base, %celem : index
+        scf.for %li = [%gtid to %ccount step %workers] {
+          %q0 = index.add %cq_start, %li : index
+          %q = index.assume %q0 [lt(%q0, %quads)] : index
+          %i4_raw = index.mul %q, %c4 : index
+          %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
+          %read_raw = index.add %cbase, %i4 : index
+          %read_at = index.assume %read_raw [ge(%read_raw, 0), le(%read_raw, %arena_last_vec), multiple_of(%read_raw, 4)] : index
+          %value = vector.load %data[%read_at] : view<[%arena_elements]xf32> -> vector<4xf32>
+          vector.store %value, %target[%i4] : vector<4xf32>, view<[%elements]xf32>
+        }
+      }
     }
   } else {
     %zero_f32 = scalar.constant 0.0 : f32
