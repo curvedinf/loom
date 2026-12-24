@@ -153,8 +153,10 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.index_scores(%tile: ind
   kernel.return
 }
 
-// Radix-select the kth score in 32 bounded passes with no sorting workspace.
-// Emit the selected set in causal order, preferring lower token IDs at ties.
+// Radix-select the kth score with four 8-bit histogram passes over the
+// visible scores (histogram in workgroup storage). Emit the selected set in
+// causal order, preferring lower token IDs at ties. Same result as the
+// 32-pass 1-bit search.
 kernel.def target(@llm.platform.target.wave32) @mistral5.index_select(%tile: index) {
   %one = index.constant 1 : index
   %subgroup = target.subgroup.size : index
@@ -165,7 +167,7 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.index_select(%tile: ind
   %lane = kernel.workitem.id<x> : index
   %subgroup = target.subgroup.size : index
   %row0 = index.add %first, %tile_row : index
-  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %row = index.assume %row0 [range(%row0, 0, 37376), lt(%row0, %rows)] : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %top = index.constant 2048 : index
@@ -179,34 +181,91 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.index_select(%tile: ind
   %sparse = index.cmp ugt, %visible, %top : index
   %ids = buffer.view %selected[%origin] : buffer -> view<[%rows]x2048xi32>
   %table = buffer.view %scores[%origin] : buffer -> view<[%tile]x[%capacity]xi32>
+  %hist_bytes = index.constant 1024 : offset
+  %hist_buffer = buffer.alloca<workgroup> align(16) %hist_bytes : buffer
+  %hist = buffer.view %hist_buffer[%origin] : buffer -> view<256xi32>
   %cutoff, %ties = scf.if %sparse -> (i32, i32) {
-    %bits = index.constant 32 : index
-    %highest_bit = scalar.constant -2147483648 : i32
-    %shift = scalar.constant 1 : i32
-    %threshold, %remaining, %unused_mask = scf.for %bit = [%zero to %bits step %one](%prefix_key = %zero32 : i32, %rank = %k : i32, %mask_bit = %highest_bit : i32) -> (i32, i32, i32) {
-      %target = scalar.ori %prefix_key, %mask_bit : i32
-      %offset_mask = scalar.subi %zero32, %mask_bit : i32
-      %local = scf.for %token = [%lane to %visible step %subgroup](%count = %zero32 : i32) -> (i32) {
-        %value = view.load %table[%tile_row, %token] : view<[%tile]x[%capacity]xi32> -> i32
-        %masked = scalar.andi %value, %offset_mask : i32
-        %matches = scalar.cmpi eq, %masked, %target : i32
-        %delta = scalar.extui %matches : i1 to i32
-        %next = scalar.addi %count, %delta : i32
-        scf.yield %next : i32
+    %bins = index.constant 256 : index
+    %sixteen = index.constant 16 : index
+    %passes = index.constant 4 : index
+    %last_bin = index.constant 255 : index
+    %empty = vector.splati 0 : vector<16xi32>
+    %c1 = scalar.constant 1 : i32
+    %c255 = scalar.constant 255 : i32
+    %c24 = scalar.constant 24 : i32
+    %pass_stride = scalar.constant 8 : i32
+    %wanted = scalar.constant 2048 : i32
+    %threshold, %unused_mask, %remaining = scf.for %pass = [%zero to %passes step %one](%prefix_key = %zero32 : i32, %prefix_mask = %zero32 : i32, %rank = %wanted : i32) -> (i32, i32, i32) {
+      scf.for %bin = [%lane to %bins step %subgroup] {
+        view.store %zero32, %hist[%bin] : i32, view<256xi32>
       }
-      %single = index.cmp eq, %subgroup, %one : index
-      %set_count = scf.if %single -> (i32) {
-        scf.yield %local : i32
-      } else {
-        %sum = kernel.subgroup.reduce<addi> %local : i32
-        scf.yield %sum : i32
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %pass32 = index.cast %pass : index to i32
+      %eight_pass = scalar.muli %pass32, %pass_stride : i32
+      %shift = scalar.subi %c24, %eight_pass : i32
+      %start = index.mul %lane, %sixteen : index
+      %step = index.mul %subgroup, %sixteen : index
+      scf.for %begin = [%start to %visible step %step] {
+        %end = index.add %begin, %sixteen : index
+        %full = index.cmp ule, %end, %visible : index
+        %values = scf.if %full -> (vector<16xi32>) {
+          %begin_limit = index.sub %capacity, %sixteen : index
+          %begin_safe = index.assume %begin [le(%begin, %begin_limit)] : index
+          %v = vector.load %table[%tile_row, %begin_safe] : view<[%tile]x[%capacity]xi32> -> vector<16xi32>
+          scf.yield %v : vector<16xi32>
+        } else {
+          %active = index.cmp ult, %begin, %visible : index
+          %tail = scf.if %active -> (vector<16xi32>) {
+            %start32 = index.cast %begin : index to i32
+            %bound32 = index.cast %visible : index to i32
+            %mill = scalar.constant 1 : i32
+            %positions = vector.iota %start32 step %mill : vector<16xi32>
+            %bounds = vector.splat %bound32 : vector<16xi32>
+            %vmask = vector.cmpi ult, %positions, %bounds : vector<16xi32> -> vector<16xi1>
+            %v = vector.load.mask %table[%tile_row, %begin], %vmask, %empty : view<[%tile]x[%capacity]xi32>, vector<16xi1>, vector<16xi32>
+            scf.yield %v : vector<16xi32>
+          } else {
+            scf.yield %empty : vector<16xi32>
+          }
+          scf.yield %tail : vector<16xi32>
+        }
+        scf.for %item = [%zero to %sixteen step %one] unroll {
+          %pos = index.add %begin, %item : index
+          %inside = index.cmp ult, %pos, %visible : index
+          %key = vector.extract %values[%item] : vector<16xi32> -> i32
+          %masked = scalar.andi %key, %prefix_mask : i32
+          %same = scalar.cmpi eq, %masked, %prefix_key : i32
+          %visit = scalar.andi %inside, %same : i1
+          scf.if %visit {
+            %shifted = scalar.shrui %key, %shift : i32
+            %digit = scalar.andi %shifted, %c255 : i32
+            %bin_value = index.cast %digit : i32 to index
+            %bin = index.assume %bin_value [range(%bin_value, 0, 255)] : index
+            view.atomic.reduce<addi> %c1, %hist[%bin] {ordering = relaxed, scope = workgroup} : i32, view<256xi32>
+          }
+        }
       }
-      %take_set = scalar.cmpi uge, %set_count, %rank : i32
-      %clear_rank = scalar.subi %rank, %set_count : i32
-      %next_key = scf.select %take_set, %target, %prefix_key : i32
-      %next_rank = scf.select %take_set, %rank, %clear_rank : i32
-      %next_bit = scalar.shrui %mask_bit, %shift : i32
-      scf.yield %next_key, %next_rank, %next_bit : i32, i32, i32
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %unused_cum, %winner, %left, %unused_seen = scf.for %i = [%zero to %bins step %one](%cum = %zero32 : i32, %take = %zero32 : i32, %left = %zero32 : i32, %seen = %zero32 : i32) -> (i32, i32, i32, i32) {
+        %reverse = index.sub %last_bin, %i : index
+        %count = view.load %hist[%reverse] : view<256xi32> -> i32
+        %next = scalar.addi %cum, %count : i32
+        %beyond = scalar.cmpi uge, %next, %rank : i32
+        %unset = scalar.cmpi eq, %seen, %zero32 : i32
+        %hit = scalar.andi %beyond, %unset : i1
+        %digit = index.cast %reverse : index to i32
+        %rem = scalar.subi %rank, %cum : i32
+        %take_next = scf.select %hit, %digit, %take : i32
+        %left_next = scf.select %hit, %rem, %left : i32
+        %seen_next = scf.select %hit, %c1, %seen : i32
+        scf.yield %next, %take_next, %left_next, %seen_next : i32, i32, i32, i32
+      }
+      %winner_masked = scalar.andi %winner, %c255 : i32
+      %winner_shifted = scalar.shli %winner_masked, %shift : i32
+      %next_key = scalar.ori %prefix_key, %winner_shifted : i32
+      %mask_bits = scalar.shli %c255, %shift : i32
+      %next_mask = scalar.ori %prefix_mask, %mask_bits : i32
+      scf.yield %next_key, %next_mask, %left : i32, i32, i32
     }
     scf.yield %threshold, %remaining : i32, i32
   } else {
