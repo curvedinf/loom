@@ -21,6 +21,7 @@ filegroup(
         "//lib/programs/projection:matrix_sources",
         "//lib/kernels/normalization:rmsnorm_row.loom",
         "//lib/kernels/collective:allreduce.loom",
+        "//lib/kernels/collective:allreduce_large.loom",
     ],
 )
 

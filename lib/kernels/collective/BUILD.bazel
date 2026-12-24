@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["allreduce.loom"])
+exports_files(["allreduce.loom", "allreduce_large.loom"])
 
 filegroup(
     name = "all_sources",

@@ -1,0 +1,88 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Peer-visible cross-device all-reduce over a shared system-coherent arena.
+// Each call writes the local rank slice into the current double-buffered data
+// slot, advances the generation barrier with system-scope atomics, and sums
+// every participating rank's slice into the output. The rank/world/element
+// counts are explicit launch operands so any model width can use the same
+// kernel. A single 1024-thread workgroup owns one invocation; the arena control
+// words must start zeroed and remain live for the lifetime of all ranks.
+kernel.def @llm.collective.allreduce_large() {
+  %one = index.constant 1 : index
+  %threads = index.constant 1024 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c64 = index.constant 64 : index
+  %origin = index.constant 0 : offset
+  %arrive_slot = index.constant 0 : index
+  %generation_slot = index.constant 16 : index
+  %elements = index.assume %elements_arg [range(%elements_arg, 1, 4194304)] : index
+  %rank = index.assume %rank_arg [range(%rank_arg, 0, 63), lt(%rank_arg, %world_arg)] : index
+  %world = index.assume %world_arg [range(%world_arg, 2, 64)] : index
+  %tid = kernel.workitem.id<x> : index
+  %arena = buffer.from_address<global> %arena_base, %arena_bytes : i64 -> buffer
+  %arena_bytes_index = index.cast %arena_bytes : offset to index
+  %arena_elements = index.div %arena_bytes_index, %c4 : index
+  %control = buffer.view %arena[%origin] : buffer -> view<64xi32>
+  %data = buffer.view %arena[%origin] : buffer -> view<[%arena_elements]xf32>
+  %source = buffer.view %input[%origin] : buffer -> view<[%elements]xf32>
+  %target = buffer.view %output[%origin] : buffer -> view<[%elements]xf32>
+  %generation32 = view.atomic.load %control[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
+  %two_i32 = scalar.constant 2 : i32
+  %slot_i32 = scalar.remui %generation32, %two_i32 : i32
+  %slot_index = index.cast %slot_i32 : i32 to index
+  %slot_elements = index.mul %world, %elements : index
+  %slot_offset = index.mul %slot_index, %slot_elements : index
+  %slot_base = index.add %c64, %slot_offset : index
+  %rank_offset = index.mul %rank, %elements : index
+  %write_base = index.add %slot_base, %rank_offset : index
+  %step = index.constant 1024 : index
+  scf.for %i = [%tid to %elements step %step] {
+    %value = view.load %source[%i] : view<[%elements]xf32> -> f32
+    %position = index.add %write_base, %i : index
+    %bounded_position = index.assume %position [ge(%position, 0), lt(%position, %arena_elements)] : index
+    view.store %value, %data[%bounded_position] : f32, view<[%arena_elements]xf32>
+  }
+  buffer.fence scope(system) ordering(release)
+  kernel.barrier<global> scope(workgroup) ordering(acq_rel)
+  %one_i32 = scalar.constant 1 : i32
+  %world_i32 = index.cast %world : index to i32
+  %last_rank = scalar.subi %world_i32, %one_i32 : i32
+  %is_leader = index.cmp eq, %tid, %c0 : index
+  scf.if %is_leader {
+    %old = view.atomic.rmw<addi> %one_i32, %control[%arrive_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
+    %remainder = scalar.remui %old, %world_i32 : i32
+    %is_last = scalar.cmpi eq, %remainder, %last_rank : i32
+    scf.if %is_last {
+      %next = scalar.addi %generation32, %one_i32 : i32
+      %published = view.atomic.rmw<xchgi> %next, %control[%generation_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
+    }
+    %ready = scf.while(%current = %generation32 : i32) -> (i32) {
+      %waiting = scalar.cmpi sle, %current, %generation32 : i32
+      scf.condition %waiting, %current : i1, i32
+    } do(%current: i32) {
+      %observed = view.atomic.load %control[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
+      scf.yield %observed : i32
+    }
+  }
+  kernel.barrier<global> scope(workgroup) ordering(acq_rel)
+  buffer.fence scope(system) ordering(acquire)
+  %zero_f32 = scalar.constant 0.0 : f32
+  scf.for %i = [%tid to %elements step %step] {
+    %sum = scf.for %r = [%c0 to %world step %c1](%acc = %zero_f32 : f32) -> (f32) {
+      %rbase = index.mul %r, %elements : index
+      %position = index.add %slot_base, %rbase : index
+      %read_at = index.add %position, %i : index
+      %bounded_read = index.assume %read_at [ge(%read_at, 0), lt(%read_at, %arena_elements)] : index
+      %value = view.load %data[%bounded_read] : view<[%arena_elements]xf32> -> f32
+      %next = scalar.addf %acc, %value : f32
+      scf.yield %next : f32
+    }
+    view.store %sum, %target[%i] : f32, view<[%elements]xf32>
+  }
+  kernel.return
+}

@@ -15,6 +15,8 @@ func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %co
 
 kernel.decl @llm.collective.allreduce() launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset)
 
+kernel.decl @llm.collective.allreduce_large() launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset)
+
 kernel.decl @llm.ffn.relu2_bf16_rows(%rows: index, %width: index, %repeat: index) launch(%rows_arg: index, %width_arg: index, %repeat_arg: index, %count: buffer, %values: buffer)
 
 kernel.def @llm.mistral5.rms_rows(%rows: index, %width: index) {
@@ -122,7 +124,13 @@ template.def<@llm.mistral5.latent_relu2_moe> @llm_mistral5_latent_relu2_moe(%C: 
   %multi_rank = index.cmp ugt, %world, %c1 : index
   scf.if %multi_rank {
     %collective_elements = index.mul %C, %L : index
-    kernel.launch @llm.collective.allreduce(%collective_elements, %rank, %world, %routed_buffer, %routed_buffer, %collective_base, %collective_bytes) : (index, index, index, buffer, buffer, i64, offset)
+    %large_collective = index.constant 16384 : index
+    %use_large = index.cmp uge, %collective_elements, %large_collective : index
+    scf.if %use_large {
+      kernel.launch @llm.collective.allreduce_large(%collective_elements, %rank, %world, %routed_buffer, %routed_buffer, %collective_base, %collective_bytes) : (index, index, index, buffer, buffer, i64, offset)
+    } else {
+      kernel.launch @llm.collective.allreduce(%collective_elements, %rank, %world, %routed_buffer, %routed_buffer, %collective_base, %collective_bytes) : (index, index, index, buffer, buffer, i64, offset)
+    }
   }
   %epsilon = scalar.constant 9.9999997473787516e-06 : f32
   kernel.launch @llm.mistral5.rms_rows[%C, %L](%C, %L, %epsilon, %count, %routed_buffer, %latent_gamma, %normalized_buffer) : [index, index](index, index, f32, buffer, buffer, buffer, buffer)
