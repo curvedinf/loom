@@ -185,6 +185,69 @@ func.def public inline @llm.routing.project_f32_token_pair(%experts_arg: index, 
 
 // One wave keeps the normal expert partition and shares each F32 weight
 // fragment between two independent token accumulators.
+// Three tokens per workgroup: every router row is loaded once and reused
+// for three independent token accumulators. The activation rows are staged
+// by the caller in a 3-row workgroup buffer.
+func.def public inline @llm.routing.project_f32_token_triple(%experts_arg: index, %width_arg: index, %rows: buffer, %w: buffer, %lg0: buffer, %lg1: buffer, %lg2: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  %zero = index.constant 0 : offset
+  %wave_width = target.subgroup.size : index
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 63)] : index
+  %wave_id = kernel.subgroup.id : index
+  %wave = index.assume %wave_id [range(%wave_id, 0, 7)] : index
+  %threads = kernel.workgroup.size<x> : index
+  %stride = index.div %threads, %wave_width : index
+  %width = index.assume %width_arg [range(%width_arg, 512, 4096), multiple_of(%width_arg, 32)] : index
+  %groups = index.div %width, %c32 : index
+  %experts = index.assume %experts_arg [range(%experts_arg, 32, 512), multiple_of(%experts_arg, 32)] : index
+  %x = buffer.view %rows[%zero] : buffer -> view<3x[%groups]x32xf32>
+  %w_view = buffer.view %w[%zero] : buffer -> view<[%experts]x[%groups]x32xf32>
+  %lg0_view = buffer.view %lg0[%zero] : buffer -> view<[%experts]xf32>
+  %lg1_view = buffer.view %lg1[%zero] : buffer -> view<[%experts]xf32>
+  %lg2_view = buffer.view %lg2[%zero] : buffer -> view<[%experts]xf32>
+  %zero_f = scalar.constant 0.0 : f32
+  %first = index.cmp eq, %lane, %c0 : index
+  scf.for %expert = [%wave to %experts step %stride] {
+    %acc0, %acc1, %acc2 = scf.for %g = [%lane to %groups step %wave_width](%a0 = %zero_f : f32, %a1 = %zero_f : f32, %a2 = %zero_f : f32) -> (f32, f32, f32) {
+      %group = index.assume %g [range(%g, 0, 127), lt(%g, %groups)] : index
+      %wv = vector.load %w_view[%expert, %group, %c0] : view<[%experts]x[%groups]x32xf32> -> vector<32xf32>
+      %c3 = index.constant 3 : index
+      %b0, %b1, %b2 = scf.for %t = [%c0 to %c3 step %c1](%t0 = %zero_f : f32, %t1 = %zero_f : f32, %t2 = %zero_f : f32) -> (f32, f32, f32) {
+        %tok = index.assume %t [lt(%t, %c3)] : index
+        %xv = vector.load %x[%tok, %group, %c0] : view<3x[%groups]x32xf32> -> vector<32xf32>
+        %d = func.call @llm.routing.dot32(%xv, %wv, %zero_f) : (vector<32xf32>, vector<32xf32>, f32) -> (f32)
+        %is0 = index.cmp eq, %tok, %c0 : index
+        %is1 = index.cmp eq, %tok, %c1 : index
+        %is2 = index.cmp eq, %tok, %c2 : index
+        %inc0 = scalar.addf %t0, %d : f32
+        %inc1 = scalar.addf %t1, %d : f32
+        %inc2 = scalar.addf %t2, %d : f32
+        %n0 = scf.select %is0, %inc0, %t0 : f32
+        %n1 = scf.select %is1, %inc1, %t1 : f32
+        %n2 = scf.select %is2, %inc2, %t2 : f32
+        scf.yield %n0, %n1, %n2 : f32, f32, f32
+      }
+      %n0 = scalar.addf %a0, %b0 : f32
+      %n1 = scalar.addf %a1, %b1 : f32
+      %n2 = scalar.addf %a2, %b2 : f32
+      scf.yield %n0, %n1, %n2 : f32, f32, f32
+    }
+    %logit0 = kernel.subgroup.reduce<addf> %acc0 : f32
+    %logit1 = kernel.subgroup.reduce<addf> %acc1 : f32
+    %logit2 = kernel.subgroup.reduce<addf> %acc2 : f32
+    scf.if %first {
+      view.store %logit0, %lg0_view[%expert] : f32, view<[%experts]xf32>
+      view.store %logit1, %lg1_view[%expert] : f32, view<[%experts]xf32>
+      view.store %logit2, %lg2_view[%expert] : f32, view<[%experts]xf32>
+    }
+  }
+  func.return
+}
+
 func.def public inline @llm.routing.project_f32_pair(%width_arg: index, %experts_arg: index, %token0: index, %token1: index, %input: buffer, %weight: buffer, %logits0: buffer, %logits1: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
