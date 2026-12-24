@@ -266,9 +266,10 @@ iree_status_t ChatVM::RequestOptions(const std::string &body) {
       iree_vm_buffer_variant_from_ptr_move(&policy_.types, &input),
       iree_vm_variant_from_i64(123)};
   iree_vm_variant_t result = {};
-  auto status = iree_vm_invoke(policy_.invocation, policy_.request_options,
-                               iree_vm_variant_span_from_array(args),
-                               iree_vm_variant_span_from_ptr(&result, 1));
+  auto status = SafeInvoke(
+      policy_.invocation, policy_.request_options,
+      iree_vm_variant_span_from_array(args),
+      iree_vm_variant_span_from_ptr(&result, 1));
   iree_vm_buffer_t *options = nullptr;
   if (iree_status_is_ok(status))
     status = iree_vm_buffer_ptr_from_variant_borrowed(&policy_.types, result,
@@ -316,9 +317,9 @@ iree_status_t ChatVM::ParseTools(std::string_view schemas,
       args[i] = iree_vm_buffer_variant_from_ptr_move(&policy_.types, &buffer);
   }
   if (iree_status_is_ok(status))
-    status = iree_vm_invoke(policy_.invocation, policy_.parse_tools,
-                            iree_vm_variant_span_from_array(args),
-                            iree_vm_variant_span_from_array(result));
+    status = SafeInvoke(policy_.invocation, policy_.parse_tools,
+                        iree_vm_variant_span_from_array(args),
+                        iree_vm_variant_span_from_array(result));
   iree_vm_buffer_t *buffer = nullptr;
   if (iree_status_is_ok(status))
     status = iree_vm_buffer_ptr_from_variant_borrowed(&policy_.types, result[0],
@@ -544,6 +545,18 @@ void CheckInputPolicy(ChatVM &vm, const InputPolicyExpectations &expectations) {
 }
 
 namespace {
+
+iree_status_t SafeInvoke(iree_vm_invocation_t *invocation,
+                         iree_vm_function_t function,
+                         iree_vm_variant_span_t arguments,
+                         iree_vm_variant_span_t results) {
+  iree_vm_error_t *raised = nullptr;
+  iree_status_t status =
+      iree_vm_invoke(invocation, function, arguments, results, &raised);
+  if (iree_status_is_ok(status) && raised)
+    status = iree_vm_error_consume_status(raised);
+  return status;
+}
 // Same bounded comparison as compiler-only proof: mask only the explicitly
 // declared floating scalar, preserving every surrounding byte and signed zero.
 bool MaskDeclaredFloat(std::string *text, iree_string_view_t metadata,

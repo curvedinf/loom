@@ -46,13 +46,14 @@ def _label(value):
         if part in ["", ".", ".."]:
             fail("invalid assembly source/product path: " + value)
 
-def ordinary_assembly(family, resource_stem, unsupported, publication = None, context_limit = None, runtime_pool_keys = ["loom_port.attention.pool_capacity"], architecture_srcs = [], implementation_srcs = [], publisher_symbol = None, source_facts_symbol = None, specialized_decode = True, execution_backbone = None, backbone_excluded_srcs = [], owning_package = None, shared_kv_plane = False):
+def ordinary_assembly(family, resource_stem, unsupported, publication = None, context_limit = None, runtime_pool_keys = ["loom_port.attention.pool_capacity"], late_config_keys = [], architecture_srcs = [], implementation_srcs = [], publisher_symbol = None, source_facts_symbol = None, specialized_decode = True, execution_backbone = None, backbone_excluded_srcs = [], owning_package = None, shared_kv_plane = False):
     """Declare an existing ordinary seven-buffer boundary and its source closure."""
     owning_package = owning_package or "lib/architectures/" + family
     return struct(
         family = family,
         owning_package = owning_package,
         runtime_pool_keys = runtime_pool_keys,
+        late_config_keys = late_config_keys,
         resource_stem = resource_stem,
         architecture_srcs = architecture_srcs,
         implementation_srcs = implementation_srcs,
@@ -70,11 +71,12 @@ def ordinary_assembly(family, resource_stem, unsupported, publication = None, co
         ordinary = True,
     )
 
-def custom_assembly(family, resource_stem, publication, context_limit, roots, products, runtime_pool_keys = [], decode_root = None, clamped_prefill_family = None):
+def custom_assembly(family, resource_stem, publication, context_limit, roots, products, runtime_pool_keys = [], late_config_keys = [], decode_root = None, clamped_prefill_family = None):
     """Register real custom products without generating their host/numerical ABI."""
     return struct(
         family = family,
         runtime_pool_keys = runtime_pool_keys,
+        late_config_keys = late_config_keys,
         resource_stem = resource_stem,
         publication = publication,
         context_limit = context_limit,
@@ -111,6 +113,13 @@ def validate_assemblies(entries):
         if len(entry.runtime_pool_keys) != len({key: True for key in entry.runtime_pool_keys}):
             fail("duplicate runtime pool key: " + entry.family)
         for key in entry.runtime_pool_keys:
+            for part in key.split("."):
+                _loom_identity(part)
+        if len(entry.late_config_keys) != len({key: True for key in entry.late_config_keys}):
+            fail("duplicate late configuration key: " + entry.family)
+        for key in entry.late_config_keys:
+            if key in entry.runtime_pool_keys:
+                fail("configuration key is both runtime pool and late: " + entry.family)
             for part in key.split("."):
                 _loom_identity(part)
         _identifier(entry.resource_stem)
@@ -184,7 +193,7 @@ def native_registry(name, entries):
         resources = ["resources::k" + e.resource_stem + suffix for suffix in ["Implementation", "Preparation", "Execution"]]
         shape_family = getattr(e, "clamped_prefill_family", None)
         buckets = ["{" + str(rows) + ", " + json.encode(_shape_root(shape_family, rows)) + "}" for rows in _SHAPE_ROWS] if shape_family else []
-        source += "    {" + ", ".join([json.encode(e.family)] + resources + ["resources::kWeights", json.encode("loom-port-" + e.family), "{" + ", ".join([json.encode(root) for root in e.roots]) + "}", ("internal::SpecPublicationLayout(" + json.encode(e.family) + ")") if _spec_policy(e) else "PublicationLayout::" + _PUBLICATIONS[e.publication], ("model::FindArchitectureSpec(" + json.encode(e.family) + ")->context_limit") if _spec_policy(e) else str(e.context_limit), json.encode(e.decode_root) if e.decode_root else "nullptr", "internal::" + e.source_facts_symbol if getattr(e, "source_facts_symbol", None) else "nullptr", "{" + ", ".join([json.encode(key) for key in e.runtime_pool_keys]) + "}", json.encode(_execution_backbone(e)), "{" + ", ".join(buckets) + "}"]) + "},\n"
+        source += "    {" + ", ".join([json.encode(e.family)] + resources + ["resources::kWeights", json.encode("loom-port-" + e.family), "{" + ", ".join([json.encode(root) for root in e.roots]) + "}", ("internal::SpecPublicationLayout(" + json.encode(e.family) + ")") if _spec_policy(e) else "PublicationLayout::" + _PUBLICATIONS[e.publication], ("model::FindArchitectureSpec(" + json.encode(e.family) + ")->context_limit") if _spec_policy(e) else str(e.context_limit), json.encode(e.decode_root) if e.decode_root else "nullptr", "internal::" + e.source_facts_symbol if getattr(e, "source_facts_symbol", None) else "nullptr", "{" + ", ".join([json.encode(key) for key in e.runtime_pool_keys]) + "}", "{" + ", ".join([json.encode(key) for key in e.late_config_keys]) + "}", json.encode(_execution_backbone(e)), "{" + ", ".join(buckets) + "}"]) + "},\n"
     source += "  };\n  for (const auto &entry : entries)\n    if (family == entry.family) return &entry;\n  return nullptr;\n}\n}\n"
     _write_sources(name = name, header = "assembly_registry.h", source = "assembly_registry.cc", header_content = header, source_content = source)
 
@@ -258,11 +267,11 @@ func.def public inline @ordinary.epoch_root(%tokens: i64) -> (buffer) {
     return source
 
 def _shape_preparation(entry):
-    source = "func.decl @ordinary_declare_stage(%root: buffer, %tokens: i64, %weights: buffer, %pool: i64) -> (i32)\n"
+    source = "func.decl @ordinary_declare_stage(%root: buffer, %tokens: i64, %weights: buffer, %pool: i64, %options: buffer) -> (i32)\n"
     source += "func.def public inline @ordinary.state_bytes() -> (offset) {\n  %bytes = index.constant 44 : offset\n  func.return %bytes : offset\n}\n"
     for rows in _SHAPE_ROWS if entry.decode_root else []:
         source += "global.rodata.def @ordinary_shape_" + str(rows) + ' = bytes("' + _hex_ascii(_shape_root(entry.family, rows)) + '")\n'
-    source += "func.def @ordinary.prepare_shapes(%state: buffer, %capacity: i64, %fallback: i32, %weights: buffer, %pool: i64) -> (i32) {\n  %count0 = scalar.constant 0 : i32\n"
+    source += "func.def @ordinary.prepare_shapes(%state: buffer, %capacity: i64, %fallback: i32, %weights: buffer, %pool: i64, %options: buffer) -> (i32) {\n  %count0 = scalar.constant 0 : i32\n"
     source += "  %origin = index.constant 0 : offset\n  %commands = buffer.view %state[%origin] : buffer -> view<11xi32>\n"
     for i, rows in enumerate(_SHAPE_ROWS):
         suffix = str(rows)
@@ -271,7 +280,7 @@ def _shape_preparation(entry):
             source += "  %needed" + suffix + " = scalar.cmpi ult, %rows" + suffix + ", %capacity : i64\n"
             source += "  %stage" + suffix + " = scf.if %needed" + suffix + " -> (i32) {\n"
             source += "    %root = global.load @ordinary_shape_" + suffix + " : buffer\n"
-            source += "    %stage = func.call @ordinary_declare_stage(%root, %rows" + suffix + ", %weights, %pool) : (buffer, i64, buffer, i64) -> (i32)\n    scf.yield %stage : i32\n  } else {\n    scf.yield %fallback : i32\n  }\n"
+            source += "    %stage = func.call @ordinary_declare_stage(%root, %rows" + suffix + ", %weights, %pool, %options) : (buffer, i64, buffer, i64, buffer) -> (i32)\n    scf.yield %stage : i32\n  } else {\n    scf.yield %fallback : i32\n  }\n"
             source += "  %increment" + suffix + " = scalar.extui %needed" + suffix + " : i1 to i32\n"
             source += "  %count" + str(i + 1) + " = scalar.addi %count" + str(i) + ", %increment" + suffix + " : i32\n"
         source += "  %slot" + suffix + " = index.constant " + str(i + 3) + " : index\n"

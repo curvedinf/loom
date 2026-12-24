@@ -99,10 +99,16 @@ bool ValidateLateConfiguration(loomc_context_t *context,
         iree_status_ignore(status);
         continue;
       }
+      const bool integer_scalar =
+          iree_string_view_equal(type, IREE_SV("index")) ||
+          iree_string_view_equal(type, IREE_SV("i32")) ||
+          iree_string_view_equal(type, IREE_SV("u32")) ||
+          iree_string_view_equal(type, IREE_SV("i64")) ||
+          iree_string_view_equal(type, IREE_SV("offset"));
       if (iree_string_view_equal(
               key, iree_make_string_view(name.data(), name.size())))
-        declaration = iree_string_view_equal(state, IREE_SV("decl")) &&
-                      iree_string_view_equal(type, IREE_SV("index"));
+        declaration =
+            iree_string_view_equal(state, IREE_SV("decl")) && integer_scalar;
     }
     if (!names.insert(name).second || !declaration) {
       if (error)

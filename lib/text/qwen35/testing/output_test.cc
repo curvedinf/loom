@@ -212,9 +212,14 @@ public:
     if (!NativeOk(iree_vm_invocation_initialize(
             iree_make_byte_span(storage.data(), storage.size()), &invocation)))
       return false;
-    return NativeOk(iree_vm_process_create(program, invocation,
-                                           iree_vm_variant_span_empty(),
-                                           iree_allocator_system(), &process));
+    iree_vm_error_t *raised = nullptr;
+    iree_status_t status =
+        iree_vm_process_create(program, invocation,
+                               iree_vm_variant_span_empty(),
+                               iree_allocator_system(), &process, &raised);
+    if (iree_status_is_ok(status) && raised)
+      status = iree_vm_error_consume_status(raised);
+    return NativeOk(status);
   }
   iree_vm_variant_t Buffer(const std::string &text) {
     iree_vm_buffer_t *b = nullptr;
@@ -243,8 +248,13 @@ public:
       ADD_FAILURE() << "missing export " << root;
       return false;
     }
-    bool ok = NativeOk(iree_vm_invoke(
-        invocation, fn, {args.data(), args.size()}, {out.data(), out.size()}));
+    iree_vm_error_t *raised = nullptr;
+    iree_status_t status =
+        iree_vm_invoke(invocation, fn, {args.data(), args.size()},
+                       {out.data(), out.size()}, &raised);
+    if (iree_status_is_ok(status) && raised)
+      status = iree_vm_error_consume_status(raised);
+    bool ok = NativeOk(status);
     iree_vm_variant_span_reset({args.data(), args.size()});
     return ok;
   }

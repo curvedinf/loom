@@ -57,15 +57,33 @@ func.decl @ordinary.unsupported() -> (buffer)
 
 func.decl @ordinary.state_bytes() -> (offset)
 
-func.decl @ordinary.prepare_shapes(%state: buffer, %capacity: i64, %fallback: i32, %weights: buffer, %pool: i64) -> (i32)
+func.decl @ordinary.prepare_shapes(%state: buffer, %capacity: i64, %fallback: i32, %weights: buffer, %pool: i64, %options: buffer) -> (i32)
+
+// Applies source-authored model options to one declared stage. The default
+// accepts only an empty object; architectures with options override it.
+template.decl @ordinary.bind_options(%stage: i32, %options: buffer)
+
+template.def<@ordinary.bind_options> @ordinary_bind_empty_options(%stage: i32, %options: buffer) {
+  %fields, %options_type, %field_count = func.call @members(%options) : (buffer) -> (buffer, i32, i64)
+  %object_type = scalar.constant 2 : i32
+  %object = scalar.cmpi eq, %options_type, %object_type : i32
+  %zero64 = scalar.constant 0 : i64
+  %empty = scalar.cmpi eq, %field_count, %zero64 : i64
+  %valid = scalar.andi %object, %empty : i1
+  %valid32 = scalar.extui %valid : i1 to i32
+  %diagnostic = buffer.constant utf8("model options must be an empty JSON object") : buffer
+  func.call @require(%valid32, %diagnostic) : (i32, buffer)
+  template.return
+}
 
 // The prefill/decode stages retain T/1 tags and their returned native IDs.
 // The selected assembly may opt decode into a distinct one-row root.
 // Each complete command has one immutable weight root followed by six native
 // issue bindings. No proposal, catch-up, verifier or continuation is declared.
-func.def @ordinary_declare_stage(%root: buffer, %tokens: i64, %weights: buffer, %pool: i64) -> (i32) {
+func.def @ordinary_declare_stage(%root: buffer, %tokens: i64, %weights: buffer, %pool: i64, %options: buffer) -> (i32) {
   %stage = func.call @stage(%root, %tokens) : (buffer, i64) -> (i32)
   func.call @ordinary.bind_pool(%stage, %pool) : (i32, i64)
+  template.apply<@ordinary.bind_options>(%stage, %options) : (i32, buffer)
   %empty = global.load @empty : buffer
   %policy = global.load @policy : buffer
   %zero = scalar.constant 0 : i32
@@ -94,9 +112,19 @@ template.def<@ordinary.kv_planes_per_layer> @ordinary_separate_kv_planes() -> (i
   template.return %two : i64
 }
 
+// Layout hook for architectures whose private views live in a fixed prefix
+// before the KV arena and whose recurrent slots can be appended after it.
+// The default keeps the historical single-slot preamble layout.
+template.decl @ordinary.recurrent_after_cache() -> (i64)
+
+template.def<@ordinary.recurrent_after_cache> @ordinary_recurrent_preamble() -> (i64) {
+  %zero = scalar.constant 0 : i64
+  template.return %zero : i64
+}
+
 // All geometry below is the admitted one-row pooled profile. Configuration owns
 // capacities and shared offsets; preparation owns the native record layout.
-func.def @ordinary_storage(%pool: i64) -> (buffer, buffer, buffer, buffer, buffer) {
+func.def @ordinary_storage(%pool: i64, %rows: i64, %pins: i64) -> (buffer, buffer, buffer, buffer, buffer) {
   %origin = index.constant 0 : offset
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
@@ -134,6 +162,24 @@ func.def @ordinary_storage(%pool: i64) -> (buffer, buffer, buffer, buffer, buffe
   %recurrent_origin = index.cast %recurrent_origin_i : offset to i64
   %recurrent_bytes_i = config.get @loom_port.serving.recurrent_bytes : index
   %recurrent_bytes = index.cast %recurrent_bytes_i : index to i64
+  %after_mode = template.apply<@ordinary.recurrent_after_cache>() : () -> (i64)
+  %after_enabled = scalar.cmpi ne, %after_mode, %zero64 : i64
+  %pinned = scalar.cmpi ne, %pins, %zero64 : i64
+  %twice_rows = scalar.addi %rows, %rows : i64
+  %fork_slots = scalar.addi %twice_rows, %pins : i64
+  %dynamic_slots = scf.select %pinned, %fork_slots, %rows : i64
+  %slot_alignment = scalar.constant 256 : i64
+  %slot_align_bias = scalar.constant 255 : i64
+  %biased_slot_origin = scalar.addi %arena, %slot_align_bias : i64
+  %slot_origin_pages = scalar.divui %biased_slot_origin, %slot_alignment : i64
+  %dynamic_slot_origin = scalar.muli %slot_origin_pages, %slot_alignment : i64
+  %dynamic_slot_bytes = scalar.muli %dynamic_slots, %recurrent_bytes : i64
+  %dynamic_arena = scalar.addi %dynamic_slot_origin, %dynamic_slot_bytes : i64
+  %slot_origin = scf.select %after_enabled, %dynamic_slot_origin, %recurrent_origin : i64
+  %slot_stride = scf.select %after_enabled, %recurrent_bytes, %base : i64
+  %slot_one = scalar.constant 1 : i64
+  %slot_count = scf.select %after_enabled, %dynamic_slots, %slot_one : i64
+  %arena_length = scf.select %after_enabled, %dynamic_arena, %arena : i64
   %page_size = scalar.constant 64 : i64
   %page_bias = scalar.constant 63 : i64
   %rounded = scalar.addi %context, %page_bias : i64
@@ -154,7 +200,7 @@ func.def @ordinary_storage(%pool: i64) -> (buffer, buffer, buffer, buffer, buffe
   %slot4 = index.constant 4 : index
   %slot5 = index.constant 5 : index
   func.call @ordinary_allocation(%allocations, %slot0, %residual, %residual) : (buffer, index, i64, i64)
-  func.call @ordinary_allocation(%allocations, %slot1, %arena, %base) : (buffer, index, i64, i64)
+  func.call @ordinary_allocation(%allocations, %slot1, %arena_length, %base) : (buffer, index, i64, i64)
   func.call @ordinary_allocation(%allocations, %slot2, %metadata, %zero64) : (buffer, index, i64, i64)
   func.call @ordinary_allocation(%allocations, %slot3, %map_bytes, %zero64) : (buffer, index, i64, i64)
   func.call @ordinary_allocation(%allocations, %slot4, %history_bytes, %zero64) : (buffer, index, i64, i64)
@@ -181,8 +227,8 @@ func.def @ordinary_storage(%pool: i64) -> (buffer, buffer, buffer, buffer, buffe
     view.store %zero64, %origins_view[%slot] : i64, view<64xi64>
   }
   %alignment = scalar.constant 256 : i64
-  view.store %recurrent_origin, %origins_view[0] : i64, view<64xi64>
-  view.store %recurrent_origin, %origins_view[1] : i64, view<64xi64>
+  view.store %slot_origin, %origins_view[0] : i64, view<64xi64>
+  view.store %slot_origin, %origins_view[1] : i64, view<64xi64>
   view.store %base, %origins_view[2] : i64, view<64xi64>
   %geometry_bytes = index.constant 104 : offset
   %geometry = buffer.alloca<private> align(8) %geometry_bytes : buffer
@@ -194,10 +240,10 @@ func.def @ordinary_storage(%pool: i64) -> (buffer, buffer, buffer, buffer, buffe
   view.store %map, %geometry_view[1] : i64, view<13xi64>
   view.store %zero64, %geometry_view[2] : i64, view<13xi64>
   view.store %page_size, %geometry_view[3] : i64, view<13xi64>
-  view.store %recurrent_origin, %geometry_view[4] : i64, view<13xi64>
-  view.store %base, %geometry_view[5] : i64, view<13xi64>
+  view.store %slot_origin, %geometry_view[4] : i64, view<13xi64>
+  view.store %slot_stride, %geometry_view[5] : i64, view<13xi64>
   view.store %recurrent_bytes, %geometry_view[6] : i64, view<13xi64>
-  view.store %one64, %geometry_view[7] : i64, view<13xi64>
+  view.store %slot_count, %geometry_view[7] : i64, view<13xi64>
   view.store %one64, %geometry_view[8] : i64, view<13xi64>
   view.store %base, %geometry_view[9] : i64, view<13xi64>
   view.store %planes, %geometry_view[10] : i64, view<13xi64>
@@ -230,10 +276,8 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %fields, %options_type, %field_count = func.call @members(%options) : (buffer) -> (buffer, i32, i64)
   %object_type = scalar.constant 2 : i32
   %object = scalar.cmpi eq, %options_type, %object_type : i32
-  %empty_options = scalar.cmpi eq, %field_count, %zero64 : i64
-  %empty_object = scalar.andi %object, %empty_options : i1
   %no_draft = scalar.cmpi eq, %draft_depth, %zero32 : i32
-  %base_options = scalar.andi %empty_object, %no_draft : i1
+  %base_options = scalar.andi %object, %no_draft : i1
   %prefill_min = scalar.cmpi uge, %prefill, %one64 : i64
   %valid_prefill_min = scalar.andi %base_options, %prefill_min : i1
   %prefill_max = scalar.cmpi ule, %prefill, %capacity : i64
@@ -249,7 +293,9 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %pool_max = scalar.cmpi ule, %pool, %maximum_pool : i64
   %valid_pool_max = scalar.andi %valid_row_max, %pool_max : i1
   %pin_max = scalar.cmpi ule, %pins, %maximum_count : i64
-  %valid_pin_max = scalar.andi %valid_pool_max, %pin_max : i1
+  %pin_nonnegative = scalar.cmpi sge, %pins, %zero64 : i64
+  %pin_bounded = scalar.andi %pin_max, %pin_nonnegative : i1
+  %valid_pin_max = scalar.andi %valid_pool_max, %pin_bounded : i1
   %span_min = scalar.cmpi uge, %span_capacity, %one64 : i64
   %span_max = scalar.cmpi ule, %span_capacity, %prefill : i64
   %span_range = scalar.andi %span_min, %span_max : i1
@@ -281,13 +327,16 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %bounded_profile0 = scalar.andi %context_matches, %prefill_matches : i1
   %bounded_profile1 = scalar.andi %single_row, %pool_matches : i1
   %bounded_profile2 = scalar.andi %bounded_profile0, %bounded_profile1 : i1
-  %bounded_profile = scalar.andi %bounded_profile2, %no_pins : i1
+  %after_mode = template.apply<@ordinary.recurrent_after_cache>() : () -> (i64)
+  %after_enabled = scalar.cmpi ne, %after_mode, %zero64 : i64
+  %pins_allowed = scalar.ori %no_pins, %after_enabled : i1
+  %bounded_profile = scalar.andi %bounded_profile2, %pins_allowed : i1
   %bounded_profile32 = scalar.extui %bounded_profile : i1 to i32
   func.call @require(%bounded_profile32, %diagnostic) : (i32, buffer)
   %epoch_root = func.call @ordinary.epoch_root(%prefill) : (i64) -> (buffer)
-  %prefill_stage = func.call @ordinary_declare_stage(%epoch_root, %prefill, %weights, %pool) : (buffer, i64, buffer, i64) -> (i32)
+  %prefill_stage = func.call @ordinary_declare_stage(%epoch_root, %prefill, %weights, %pool, %options) : (buffer, i64, buffer, i64, buffer) -> (i32)
   %decode_root = func.call @ordinary.epoch_root(%one64) : (i64) -> (buffer)
-  %decode_stage = func.call @ordinary_declare_stage(%decode_root, %one64, %weights, %pool) : (buffer, i64, buffer, i64) -> (i32)
+  %decode_stage = func.call @ordinary_declare_stage(%decode_root, %one64, %weights, %pool, %options) : (buffer, i64, buffer, i64, buffer) -> (i32)
   %two = scalar.constant 2 : i32
   %state_bytes = func.call @ordinary.state_bytes() : () -> (offset)
   %state = buffer.alloca<private> align(4) %state_bytes : buffer
@@ -296,9 +345,9 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   view.store %decode_stage, %state_view[1] : i32, view<3xi32>
   %capacity32 = scalar.trunci %prefill : i64 to i32
   view.store %capacity32, %state_view[2] : i32, view<3xi32>
-  %extra = func.call @ordinary.prepare_shapes(%state, %prefill, %prefill_stage, %weights, %pool) : (buffer, i64, i32, buffer, i64) -> (i32)
+  %extra = func.call @ordinary.prepare_shapes(%state, %prefill, %prefill_stage, %weights, %pool, %options) : (buffer, i64, i32, buffer, i64, buffer) -> (i32)
   %shared = scalar.addi %two, %extra : i32
   %terminal = func.call @loom_port.tokens.terminal_marker() : () -> (buffer)
-  %allocations, %views, %origins, %draft_origins, %geometry = func.call @ordinary_storage(%pool) : (i64) -> (buffer, buffer, buffer, buffer, buffer)
+  %allocations, %views, %origins, %draft_origins, %geometry = func.call @ordinary_storage(%pool, %rows, %pins) : (i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)
   func.return %prefill, %shared, %state, %terminal, %allocations, %views, %origins, %draft_origins, %geometry : i64, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer
 }

@@ -29,16 +29,34 @@ bool BindWeights(Producer &p, const model::ModelDescriptor &m) {
       }
       rows[layer.index] = {tensor.storage_type, tensor.byte_size};
 
+      const bool sharded = role == "expert_up" || role == "expert_down";
       p.text
           << "template.def<@mistral5.weight." << role << "> @mistral5.bind."
           << role << '_' << layer.index
           << "(%layer: index, %parameters: buffer) -> (buffer) where [eq(%layer, "
-          << layer.index << ")] {\n"
-          << "  %value = command.parameter %parameters, \"" << tensor.name
-          << "\" : view<" << tensor.byte_size << "xi8>\n"
-          << "  %binding = command.parameter.base %value : view<"
-          << tensor.byte_size << "xi8> -> buffer\n"
-          << "  template.return %binding : buffer\n}\n";
+          << layer.index << ")] {\n";
+      if (sharded) {
+        // Routed expert banks are partitioned by contiguous expert range.
+        // The reflected view covers one rank shard; the key suffix carries
+        // the shard coordinate to the package preparation policy.
+        p.text
+            << "  %world = config.get @loom_port.serving.world_size : index\n"
+            << "  %rank = config.get @loom_port.serving.rank : index\n"
+            << "  %total = index.constant " << tensor.byte_size << " : index\n"
+            << "  %shard = index.div %total, %world : index\n"
+            << "  %value = command.parameter %parameters, \"" << tensor.name
+            << "#{}x{}\"[%rank, %world] : view<[%shard]xi8>\n"
+            << "  %binding = command.parameter.base %value : view<[%shard]xi8>"
+               " -> buffer\n"
+            << "  template.return %binding : buffer\n}\n";
+      } else {
+        p.text
+            << "  %value = command.parameter %parameters, \"" << tensor.name
+            << "\" : view<" << tensor.byte_size << "xi8>\n"
+            << "  %binding = command.parameter.base %value : view<"
+            << tensor.byte_size << "xi8> -> buffer\n"
+            << "  template.return %binding : buffer\n}\n";
+      }
     }
   }
   for (const auto &[role, rows] : shapes)
@@ -73,6 +91,10 @@ bool EmitMistral5Facts(Producer &p, const model::ModelDescriptor &m,
       m.value_head_width != 256 || settings.token_capacity > 512 ||
       settings.context_capacity > spec.context_limit)
     return Fail(p.error, "unsupported Mistral 5 trunk geometry");
+  if (!settings.serving_world_size || settings.serving_world_size > 32 ||
+      (512 % settings.serving_world_size) != 0)
+    return Fail(p.error,
+                "Mistral 5 serving world size must divide 512 experts");
   const auto *embedding_tensor = Role(m.globals, "token_embedding");
   const auto *head = Role(m.globals, "output");
   const auto *norm = Role(m.globals, "output_norm");
@@ -116,6 +138,13 @@ bool EmitMistral5Facts(Producer &p, const model::ModelDescriptor &m,
   }
   if (recurrent != 32 || sparse != 8)
     return Fail(p.error, "unsupported Mistral 5 mixer schedule");
+
+  // Multi-device serving defaults: one rank with no collective arena.
+  p.Index("loom_port.serving.rank", 0);
+  p.Index("loom_port.serving.world_size", 1);
+  p.Index("loom_port.serving.build_world_size", settings.serving_world_size);
+  p.Index("loom_port.serving.collective_base", 0, "i64");
+  p.Index("loom_port.serving.collective_bytes", 0, "offset");
 
   OrdinaryLayout layout;
   if (!ComputeOrdinaryLayout(settings.token_capacity, settings.context_capacity,

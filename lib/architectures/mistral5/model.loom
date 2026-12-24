@@ -158,7 +158,7 @@ template.decl @mistral5.projected_sparse_attention(%rows: index, %hidden: index,
 
 template.decl @llm.mistral5.dense_relu2(%C: index, %D: index, %F: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: buffer, %input: buffer, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: buffer)
 
-template.decl @llm.mistral5.latent_relu2_moe(%C: index, %H: index, %L: index, %F: index, %X: index, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %input: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer)
+template.decl @llm.mistral5.latent_relu2_moe(%C: index, %H: index, %L: index, %F: index, %X: index, %X_local: index, %expert_offset: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %input: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer)
 
 // The descriptor chooses the physical tensor layout. The GDP state is
 // independent of the mixer's position in the hybrid block sequence.
@@ -387,16 +387,29 @@ command.def @mistral5.block(%layer: index, %rows: index) launch(%parameters: buf
       %expert_width = index.constant 4096 : index
       %experts = index.constant 512 : index
       %top = index.constant 10 : index
+      %build_world = config.get @loom_port.serving.build_world_size : index
+      %world_raw = config.get @loom_port.serving.world_size : index
+      %world = index.assume %world_raw [eq(%world_raw, %build_world)] : index
+      %rank_raw = config.get @loom_port.serving.rank : index
+      %rank = index.assume %rank_raw [range(%rank_raw, 0, 31), lt(%rank_raw, %world)] : index
+      %collective_base = config.get @loom_port.serving.collective_base : i64
+      %collective_bytes = config.get @loom_port.serving.collective_bytes : offset
+      %expected_local = index.div %experts, %build_world : index
+      %local_experts_raw = index.div %experts, %world : index
+      %local_experts = index.assume %local_experts_raw [eq(%local_experts_raw, %expected_local)] : index
+      %expert_offset = index.mul %rank, %local_experts : index
       %h2l_tag, %h2l_bytes = func.call pure @mistral5.shape.expert_latent_down(%layer) : (index) -> (index, index)
       %h2l_raw = template.apply<@mistral5.weight.expert_latent_down>(%layer, %parameters) : (index, buffer) -> (buffer)
       %h2l_w = buffer.view %h2l_raw[%zero_offset] : buffer -> view<[%h2l_bytes]xi8>
       %l2h_tag, %l2h_bytes = func.call pure @mistral5.shape.expert_latent_up(%layer) : (index) -> (index, index)
       %l2h_raw = template.apply<@mistral5.weight.expert_latent_up>(%layer, %parameters) : (index, buffer) -> (buffer)
       %l2h_w = buffer.view %l2h_raw[%zero_offset] : buffer -> view<[%l2h_bytes]xi8>
-      %eu_tag, %eu_bytes = func.call pure @mistral5.shape.expert_up(%layer) : (index) -> (index, index)
+      %eu_tag, %eu_total_bytes = func.call pure @mistral5.shape.expert_up(%layer) : (index) -> (index, index)
+      %eu_bytes = index.div %eu_total_bytes, %world : index
       %eu_raw = template.apply<@mistral5.weight.expert_up>(%layer, %parameters) : (index, buffer) -> (buffer)
       %eu_w = buffer.view %eu_raw[%zero_offset] : buffer -> view<[%eu_bytes]xi8>
-      %ed_tag, %ed_bytes = func.call pure @mistral5.shape.expert_down(%layer) : (index) -> (index, index)
+      %ed_tag, %ed_total_bytes = func.call pure @mistral5.shape.expert_down(%layer) : (index) -> (index, index)
+      %ed_bytes = index.div %ed_total_bytes, %world : index
       %ed_raw = template.apply<@mistral5.weight.expert_down>(%layer, %parameters) : (index, buffer) -> (buffer)
       %ed_w = buffer.view %ed_raw[%zero_offset] : buffer -> view<[%ed_bytes]xi8>
       %su_tag, %su_bytes = func.call pure @mistral5.shape.shared_up(%layer) : (index) -> (index, index)
@@ -410,7 +423,7 @@ command.def @mistral5.block(%layer: index, %rows: index) launch(%parameters: buf
       %expert_latent_norm = template.apply<@mistral5.weight.expert_latent_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
       %router = buffer.view %expert_router[%zero_offset] : buffer -> view<[%experts]x[%hidden]xf32>
       %correction = buffer.view %expert_correction_bias[%zero_offset] : buffer -> view<[%experts]xf32>
-      template.apply<@llm.mistral5.latent_relu2_moe>(%rows, %hidden, %latent, %expert_width, %experts, %top, %h2l_tag, %l2h_tag, %eu_tag, %ed_tag, %su_tag, %sd_tag, %h2l_bytes, %l2h_bytes, %eu_bytes, %ed_bytes, %su_bytes, %sd_bytes, %epoch, %input, %shortcut, %router, %correction, %h2l_w, %expert_latent_norm, %l2h_w, %eu_w, %ed_w, %su_w, %sd_w, %update) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%experts]x[%hidden]xf32>, view<[%experts]xf32>, view<[%h2l_bytes]xi8>, buffer, view<[%l2h_bytes]xi8>, view<[%eu_bytes]xi8>, view<[%ed_bytes]xi8>, view<[%su_bytes]xi8>, view<[%sd_bytes]xi8>, buffer)
+      template.apply<@llm.mistral5.latent_relu2_moe>(%rows, %hidden, %latent, %expert_width, %experts, %local_experts, %expert_offset, %world, %rank, %collective_base, %collective_bytes, %top, %h2l_tag, %l2h_tag, %eu_tag, %ed_tag, %su_tag, %sd_tag, %h2l_bytes, %l2h_bytes, %eu_bytes, %ed_bytes, %su_bytes, %sd_bytes, %epoch, %input, %shortcut, %router, %correction, %h2l_w, %expert_latent_norm, %l2h_w, %eu_w, %ed_w, %su_w, %sd_w, %update) : (index, index, index, index, index, index, index, index, index, i64, offset, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%experts]x[%hidden]xf32>, view<[%experts]xf32>, view<[%h2l_bytes]xi8>, buffer, view<[%l2h_bytes]xi8>, view<[%eu_bytes]xi8>, view<[%ed_bytes]xi8>, view<[%su_bytes]xi8>, view<[%sd_bytes]xi8>, buffer)
     } else {
       %width = index.constant 12288 : index
       %up_tag, %up_bytes = func.call pure @mistral5.shape.ffn_up(%layer) : (index) -> (index, index)

@@ -1,0 +1,70 @@
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:public"])
+
+loom_merge(
+    name = "expert_provider_gfx908",
+    srcs = [
+        "//lib/programs/ffn:latent_relu2_experts_sources",
+        "//lib/platforms/portable/experts:implementation",
+        "//lib/kernels/experts:grouped_geometry.loom",
+        "//lib/kernels/projection:ultralow_codec.loom",
+        "//lib/platforms/amdgpu/gfx908:targets_gfx908",
+    ],
+)
+
+loom_merge(
+    name = "routing_provider_gfx908",
+    srcs = [
+        "//lib/kernels/routing:project_f32.loom",
+        "//lib/kernels/routing:sigmoid_topk.loom",
+        "//lib/kernels/routing:selected_weights.loom",
+        "//lib/kernels/experts:common.loom",
+        "//lib/platforms/amdgpu/gfx908:targets_gfx908",
+    ],
+)
+
+loom_merge(
+    name = "projection_provider_gfx908",
+    srcs = [
+        "//lib/platforms/portable:dense",
+        "//lib/programs/projection:packed",
+        "//lib/programs/projection:prepared_rows",
+        "//lib/programs/projection:matrix",
+        "//lib/kernels/decoder:qkv_bias.loom",
+        "//lib/kernels/elementwise:swiglu_launches.loom",
+        "//lib/kernels/elementwise:swiglu_row.loom",
+        "//lib/platforms/amdgpu/gfx908:targets_gfx908",
+    ],
+)
+
+loom_merge(
+    name = "wide_head_provider_gfx908",
+    declarations = "//lib/serving:model_config.loom",
+    srcs = [
+        "//lib/platforms/portable:dense",
+        "//lib/programs/output:last_greedy.loom",
+        "//lib/programs/output:configured_norm.loom",
+        "//lib/programs/projection:packed",
+        "//lib/programs/projection:prepared_rows",
+        "//lib/programs/projection:matrix",
+        "//lib/kernels/selection:greedy_argmax.loom",
+        "//lib/platforms/amdgpu/gfx908:targets_gfx908",
+    ],
+)
+
+loom_merge(
+    name = "sparse_provider_gfx908",
+    srcs = [
+        "//lib/programs/mistral5:sparse_attention_sources",
+        "//lib/platforms/amdgpu/gfx908:targets_gfx908",
+    ],
+)
+
+loom_merge(
+    name = "gdp_provider_gfx908",
+    srcs = [
+        "//lib/programs/mistral5:gdp_sources",
+        "//lib/platforms/amdgpu/gfx908:targets_gfx908",
+    ],
+)

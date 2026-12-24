@@ -24,6 +24,8 @@ struct GgufBuildOptions {
   // Disable for custom provider fixtures that need the full platform list.
   bool selective_platform_products = true;
   bool prepare_q8_panel16 = false;
+  // Serving package shard count used to specialize numerical facts.
+  uint64_t serving_world_size = 1;
   // Optional immutable GGUF draft for the speculative serving profile.
   std::string dflash_sidecar;
   // When provided, resolves logical product names from this immutable archive.

@@ -191,11 +191,14 @@ bool InvokePackageBuffer(const std::string &path, const char *root,
                     &runtime.invocation),
                 error))
     return false;
-  if (!NativeOk(iree_vm_process_create(runtime.program, runtime.invocation,
-                                       iree_vm_variant_span_empty(),
-                                       iree_allocator_system(),
-                                       &runtime.process),
-                error))
+  iree_vm_error_t *raised = nullptr;
+  iree_status_t status =
+      iree_vm_process_create(runtime.program, runtime.invocation,
+                             iree_vm_variant_span_empty(),
+                             iree_allocator_system(), &runtime.process, &raised);
+  if (iree_status_is_ok(status) && raised)
+    status = iree_vm_error_consume_status(raised);
+  if (!NativeOk(status, error))
     return false;
   iree_vm_function_t fn = iree_vm_function_null();
   bool found = false;
@@ -220,10 +223,12 @@ bool InvokePackageBuffer(const std::string &path, const char *root,
     return false;
   }
   iree_vm_variant_t out{};
-  const bool invoked =
-      NativeOk(iree_vm_invoke(runtime.invocation, fn,
-                              iree_vm_variant_span_empty(), {&out, 1}),
-               error);
+  raised = nullptr;
+  status = iree_vm_invoke(runtime.invocation, fn,
+                          iree_vm_variant_span_empty(), {&out, 1}, &raised);
+  if (iree_status_is_ok(status) && raised)
+    status = iree_vm_error_consume_status(raised);
+  const bool invoked = NativeOk(status, error);
   void *ptr = nullptr;
   const bool typed =
       invoked &&

@@ -34,6 +34,9 @@ struct ArchitectureFiles {
   const char *decode_root = nullptr;
   SourceFactsReader source_facts_reader = nullptr;
   std::vector<const char *> runtime_pool_keys;
+  // Serving-option keys resolved by preparation stage bindings rather than
+  // package-build configuration defaults.
+  std::vector<const char *> late_config_keys;
   const char *execution_backbone = nullptr;
   // These generated roots use min(bucket rows, configured prefill capacity).
   std::vector<ShapeBucket> clamped_prefill_buckets;

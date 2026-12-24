@@ -35,6 +35,18 @@ config.decl @loom_port.model.output_weight_bytes : index
 
 config.decl @loom_port.serving.token_capacity : index
 
+// Multi-device serving options: deployment choices override all four fields
+// on every prepared stage; generated facts seed single-rank defaults.
+config.decl @loom_port.serving.rank : index
+
+config.decl @loom_port.serving.world_size : index
+
+config.decl @loom_port.serving.build_world_size : index
+
+config.decl @loom_port.serving.collective_base : i64
+
+config.decl @loom_port.serving.collective_bytes : offset
+
 config.decl @loom_port.model.query_heads : index
 
 config.decl @loom_port.model.qk_prep_mode : index

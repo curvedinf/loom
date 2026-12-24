@@ -128,13 +128,13 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.latent_mxfp
   kernel.return
 }
 
-template.decl @llm.ffn.latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>)
+template.decl @llm.ffn.latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>)
 
 template.decl @llm.ffn.grouped_generic.extent(%bytes: index, %expected: offset)
 
 kernel.decl @llm.routing.weighted_topk(%tokens: index, %width: index, %top: index) launch(%tokens_arg: index, %width_arg: index, %top_arg: index, %count: buffer, %ys: buffer, %wts: buffer, %y: buffer)
 
-template.def<@llm.ffn.latent_relu2_selected> priority(10) @llm_gfx11_latent_mxfp4_singleton(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>) where [eq(%C, 1), eq(%up_tag, 39), eq(%down_tag, 39), range(%D, 512, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64), range(%X, 16, 512), range(%T, 1, 10)] {
+template.def<@llm.ffn.latent_relu2_selected> priority(10) @llm_gfx11_latent_mxfp4_singleton(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>) where [eq(%C, 1), eq(%expert_offset, 0), eq(%up_tag, 39), eq(%down_tag, 39), range(%D, 512, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64), range(%X, 16, 512), range(%T, 1, 10)] {
   %block_width = index.constant 32 : index
   %block_bytes = index.constant 17 : offset
   %up_row_blocks = index.div %D, %block_width : index
@@ -163,7 +163,7 @@ func.decl pure @llm.experts.grouped_dispatch_rows(%capacity: index, %used: i32) 
 
 func.decl pure @llm.experts.selected_launch_count(%groups: index, %M: index, %minimum: index, %large: i1, %active: i32) -> (index)
 
-template.decl @llm.ffn.grouped_generic.relu2_products(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer)
+template.decl @llm.ffn.grouped_generic.relu2_products(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer)
 
 template.decl @llm.ffn.grouped_generic.launch_large(%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>, %tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>, %activation_limit: f32)
 
@@ -248,7 +248,7 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.prepare_relu2_half(
   kernel.return
 }
 
-template.def<@llm.ffn.grouped_generic.relu2_products> priority(10) @llm_gfx11_grouped_mxfp4_relu2_products(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer) where [range(%C, 1, 512), range(%D, 256, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64)] {
+template.def<@llm.ffn.grouped_generic.relu2_products> priority(10) @llm_gfx11_grouped_mxfp4_relu2_products(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer) where [eq(%expert_offset, 0), range(%C, 1, 512), range(%D, 256, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64)] {
   template.apply<@llm.ffn.grouped_generic.experts_domain>(%X) : (index)
   template.apply<@llm.ffn.grouped_generic.fanout_domain>(%T) : (index)
   %up_row = template.apply<@llm.ffn.grouped_generic.row_bytes>(%up_tag, %D) : (index, index) -> (offset)

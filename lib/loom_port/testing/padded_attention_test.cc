@@ -291,7 +291,7 @@ func.def public @ordinary.state_bytes() -> (offset) {
   %bytes = index.constant 12 : offset
   func.return %bytes : offset
 }
-func.def public @ordinary.prepare_shapes(%state: buffer, %capacity: i64, %fallback: i32, %weights: buffer, %pool: i64) -> (i32) {
+func.def public @ordinary.prepare_shapes(%state: buffer, %capacity: i64, %fallback: i32, %weights: buffer, %pool: i64, %options: buffer) -> (i32) {
   %extra = scalar.constant 0 : i32
   func.return %extra : i32
 }

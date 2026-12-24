@@ -297,9 +297,14 @@ protected:
     if (!iree_status_is_ok(found))
       return found;
     arguments.results.resize(result_count);
-    return iree_vm_invoke(loom_runtime_program_invocation(program_), function,
-                          {arguments.values.data(), arguments.values.size()},
-                          {arguments.results.data(), arguments.results.size()});
+    iree_vm_error_t *raised = nullptr;
+    iree_status_t status = iree_vm_invoke(
+        loom_runtime_program_invocation(program_), function,
+        {arguments.values.data(), arguments.values.size()},
+        {arguments.results.data(), arguments.results.size()}, &raised);
+    if (iree_status_is_ok(status) && raised)
+      status = iree_vm_error_consume_status(raised);
+    return status;
   }
   void Reject(iree_status_t status) {
     EXPECT_EQ(iree_status_code(status), IREE_STATUS_INVALID_ARGUMENT);

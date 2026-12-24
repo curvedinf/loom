@@ -217,8 +217,10 @@ struct Producer {
   Producer() = default;
   explicit Producer(const ConfigurationSettings &s)
       : runtime_pool_keys(s.runtime_pool_keys),
+        late_config_keys(s.late_config_keys),
         resolved_model_(s.resolved_model_), dflash_(s.dflash) {}
   std::vector<std::string> runtime_pool_keys;
+  std::vector<std::string> late_config_keys;
   static constexpr uint64_t kDefaultPoolCapacityLimit = 1u << 22;
   static constexpr uint64_t kWidePoolCapacityLimit = 1u << 23;
   uint64_t pool_capacity_limit = kDefaultPoolCapacityLimit;
@@ -289,15 +291,22 @@ public:
         name.compare(name.size() - 14, 14, ".pool_capacity") == 0 &&
         name != "loom_port.serving.pool_capacity")
       facts.attention_pool_keys.push_back(name);
-    if (std::find(runtime_pool_keys.begin(), runtime_pool_keys.end(), name) !=
-        runtime_pool_keys.end()) {
+    const bool runtime_pool =
+        std::find(runtime_pool_keys.begin(), runtime_pool_keys.end(), name) !=
+        runtime_pool_keys.end();
+    const bool late_config =
+        std::find(late_config_keys.begin(), late_config_keys.end(), name) !=
+        late_config_keys.end();
+    if (runtime_pool || late_config) {
       facts.runtime_pool_defaults.emplace_back(name, std::to_string(value));
       // Serving preparation checks this domain before binding the late pool.
       // Keep those checked facts available during numerical template selection.
-      if (name == "loom_port.attention.pool_capacity")
+      if (runtime_pool && name == "loom_port.attention.pool_capacity")
         text << "config.decl @" << name
              << " : %pool: index where [range(%pool, 0, " << pool_capacity_limit
              << "), multiple_of(%pool, 64)]\n";
+      else if (late_config)
+        text << "config.decl @" << name << " : " << type << '\n';
       return;
     }
     text << "config.def @" << name << " = " << value << " : " << type << '\n';

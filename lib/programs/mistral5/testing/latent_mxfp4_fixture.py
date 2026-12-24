@@ -191,6 +191,7 @@ def case(output, declaration, name, tokens, latent, hidden, active, varied=False
         D=latent,
         F=hidden,
         X=EXPERTS,
+        expert_offset=0,
         T=TOP,
         tag=39,
         UB=up_bytes,
@@ -213,7 +214,7 @@ command.def public @nano.{name}.actual() launch({bindings}) {{
   %origin = index.constant 0 : offset
 {constants}
 {view_ops}
-  template.apply<@llm.ffn.latent_relu2_selected>(%C, %D, %F, %X, %T, %tag, %tag, %UB, %DB, {view_args}) : ({'index, ' * 9}{view_types})
+  template.apply<@llm.ffn.latent_relu2_selected>(%C, %D, %F, %X, %expert_offset, %T, %tag, %tag, %UB, %DB, {view_args}) : ({'index, ' * 10}{view_types})
   command.return
 }}
 check.scenario @nano.{name}.golden {{

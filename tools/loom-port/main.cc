@@ -75,6 +75,9 @@ IREE_FLAG_NAMED(int64_t, context_capacity, "context-capacity", 512,
 IREE_FLAG_NAMED(int64_t, prefill_capacity, "prefill-capacity", 128,
                 "Baked prefill chunk size (model-dependent, up to 2048).");
 
+IREE_FLAG_NAMED(int64_t, serving_world_size, "serving-world-size", 1,
+                "Serving shard count for packages that support multi-device serving.");
+
 IREE_FLAG_NAMED(
     bool, strict_prefill_audit, "strict-prefill-audit", false,
     "Reject potential classified large-prefill fallbacks or incomplete audit; numerical export only.");
@@ -411,8 +414,9 @@ int Run(int argc, char **argv) {
         "tokenizer and chat-template options require package preparation");
   if ((std::strcmp(FLAG_format, "bc") && std::strcmp(FLAG_format, "loom")) ||
       FLAG_prefill_capacity < 1 || FLAG_prefill_capacity > 2048 ||
-      FLAG_context_capacity < FLAG_prefill_capacity)
-    return Error("unsupported format or context/prefill capacities");
+      FLAG_context_capacity < FLAG_prefill_capacity ||
+      FLAG_serving_world_size < 1 || FLAG_serving_world_size > 1024)
+    return Error("unsupported format or context/prefill/world capacities");
   std::string error;
   if (inspect && (module || package) &&
       SameDestination(FLAG_configuration_output,
@@ -449,6 +453,7 @@ int Run(int argc, char **argv) {
   build.platform = platform.profile->selector;
   build.prefill_capacity = FLAG_prefill_capacity;
   build.context_capacity = FLAG_context_capacity;
+  build.serving_world_size = FLAG_serving_world_size;
   if (FLAG_dflash)
     build.dflash_sidecar = FLAG_dflash;
   // Text-inclusive inspection needs the same declared helpers as export;

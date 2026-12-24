@@ -9,3 +9,160 @@ template.def<@ordinary.kv_planes_per_layer> priority(10) @mistral5.cache_planes(
   %planes = scalar.constant 3 : i64
   template.return %planes : i64
 }
+
+func.decl import("json") @parse_i64(%source: buffer, %offset: i64, %length: i64) -> (i64)
+
+func.decl import("json") @members(%json: buffer) -> (buffer, i32, i64)
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
+
+template.decl @ordinary.bind_options(%stage: i32, %options: buffer)
+
+func.def @mistral5.option_key_equal(%json: buffer, %begin: i64, %length: i64, %key: buffer) -> (i1) {
+  %bounded_begin = scalar.assume %begin [range(%begin, 0, 9223372036854775807)] : i64
+  %bounded_length = scalar.assume %length [range(%length, 0, 9223372036854775807)] : i64
+  %start = index.cast %bounded_begin : i64 to offset
+  %size = index.cast %bounded_length : i64 to offset
+  %key_size = buffer.length %key
+  %same_size = index.cmp eq, %size, %key_size : offset
+  %equal = scf.if %same_size -> (i1) {
+    %origin = index.constant 0 : offset
+    %cmp = buffer.compare %json[%start], %key[%origin], %size
+    %zero32 = scalar.constant 0 : i32
+    %same = scalar.cmpi eq, %cmp, %zero32 : i32
+    scf.yield %same : i1
+  } else {
+    %false = scalar.constant false : i1
+    scf.yield %false : i1
+  }
+  func.return %equal : i1
+}
+
+// Returns the raw JSON span and type of one member key, or zeros and false.
+func.def @mistral5.option_span(%options: buffer, %fields: buffer, %count: i64, %key: buffer) -> (i64, i64, i64, i1) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %zero64 = scalar.constant 0 : i64
+  %false = scalar.constant false : i1
+  %bounded = scalar.assume %count [range(%count, 0, 2147483647)] : i64
+  %count_index = index.cast %bounded : i64 to index
+  %records = buffer.view %fields[%origin] : buffer -> view<[%count_index]x5xi64>
+  %row, %found = scf.while(%remaining = %count_index : index, %found = %false : i1) -> (index, i1) {
+    %available = index.cmp ugt, %remaining, %zero : index
+    %absent = scalar.cmpi eq, %found, %false : i1
+    %more = scalar.andi %available, %absent : i1
+    scf.condition %more, %remaining, %found : i1, index, i1
+  } do(%remaining: index, %found: i1) {
+    %row = index.sub %remaining, %one : index
+    %i = index.assume %row [range(%row, 0, 2147483646), lt(%row, %count_index)] : index
+    %key_begin = view.load %records[%i, 0] : view<[%count_index]x5xi64> -> i64
+    %key_length = view.load %records[%i, 1] : view<[%count_index]x5xi64> -> i64
+    %matches = func.call @mistral5.option_key_equal(%options, %key_begin, %key_length, %key) : (buffer, i64, i64, buffer) -> (i1)
+    scf.yield %row, %matches : index, i1
+  }
+  %begin, %length, %kind = scf.if %found -> (i64, i64, i64) {
+    %i = index.assume %row [range(%row, 0, 2147483646), lt(%row, %count_index)] : index
+    %value_begin = view.load %records[%i, 2] : view<[%count_index]x5xi64> -> i64
+    %value_length = view.load %records[%i, 3] : view<[%count_index]x5xi64> -> i64
+    %value_kind = view.load %records[%i, 4] : view<[%count_index]x5xi64> -> i64
+    scf.yield %value_begin, %value_length, %value_kind : i64, i64, i64
+  } else {
+    scf.yield %zero64, %zero64, %zero64 : i64, i64, i64
+  }
+  func.return %begin, %length, %kind, %found : i64, i64, i64, i1
+}
+
+template.def<@ordinary.bind_options> priority(10) @mistral5.bind_options(%stage: i32, %options: buffer) {
+  %object_type = scalar.constant 2 : i32
+  %number_type = scalar.constant 1 : i64
+  %zero64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %four64 = scalar.constant 4 : i64
+  %rank_config_key = buffer.constant utf8("loom_port.serving.rank") : buffer
+  %world_config_key = buffer.constant utf8("loom_port.serving.world_size") : buffer
+  %base_config_key = buffer.constant utf8("loom_port.serving.collective_base") : buffer
+  %bytes_config_key = buffer.constant utf8("loom_port.serving.collective_bytes") : buffer
+  %fields, %options_type, %field_count = func.call @members(%options) : (buffer) -> (buffer, i32, i64)
+  %object = scalar.cmpi eq, %options_type, %object_type : i32
+  %object32 = scalar.extui %object : i1 to i32
+  %object_error = buffer.constant utf8("Mistral5 model options must be a JSON object") : buffer
+  func.call @require(%object32, %object_error) : (i32, buffer)
+  %empty = scalar.cmpi eq, %field_count, %zero64 : i64
+  scf.if %empty {
+    func.call @config_i64(%stage, %rank_config_key, %zero64) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %world_config_key, %one64) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %base_config_key, %zero64) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %bytes_config_key, %zero64) : (i32, buffer, i64)
+  } else {
+    %count_matches = scalar.cmpi eq, %field_count, %four64 : i64
+    %count32 = scalar.extui %count_matches : i1 to i32
+    %count_error = buffer.constant utf8("Mistral5 model options must contain exactly loom_rank, loom_world_size, loom_collective_base and loom_collective_bytes") : buffer
+    func.call @require(%count32, %count_error) : (i32, buffer)
+    %rank_key = buffer.constant utf8("loom_rank") : buffer
+    %world_key = buffer.constant utf8("loom_world_size") : buffer
+    %base_key = buffer.constant utf8("loom_collective_base") : buffer
+    %bytes_key = buffer.constant utf8("loom_collective_bytes") : buffer
+    %rank_begin, %rank_length, %rank_kind, %rank_found = func.call @mistral5.option_span(%options, %fields, %field_count, %rank_key) : (buffer, buffer, i64, buffer) -> (i64, i64, i64, i1)
+    %world_begin, %world_length, %world_kind, %world_found = func.call @mistral5.option_span(%options, %fields, %field_count, %world_key) : (buffer, buffer, i64, buffer) -> (i64, i64, i64, i1)
+    %base_begin, %base_length, %base_kind, %base_found = func.call @mistral5.option_span(%options, %fields, %field_count, %base_key) : (buffer, buffer, i64, buffer) -> (i64, i64, i64, i1)
+    %bytes_begin, %bytes_length, %bytes_kind, %bytes_found = func.call @mistral5.option_span(%options, %fields, %field_count, %bytes_key) : (buffer, buffer, i64, buffer) -> (i64, i64, i64, i1)
+    %rank_number = scalar.cmpi eq, %rank_kind, %number_type : i64
+    %world_number = scalar.cmpi eq, %world_kind, %number_type : i64
+    %base_number = scalar.cmpi eq, %base_kind, %number_type : i64
+    %bytes_number = scalar.cmpi eq, %bytes_kind, %number_type : i64
+    %found_all0 = scalar.andi %rank_found, %world_found : i1
+    %found_all1 = scalar.andi %base_found, %bytes_found : i1
+    %found_all = scalar.andi %found_all0, %found_all1 : i1
+    %number0 = scalar.andi %rank_number, %world_number : i1
+    %number1 = scalar.andi %base_number, %bytes_number : i1
+    %number_all = scalar.andi %number0, %number1 : i1
+    %keys_ok = scalar.andi %found_all, %number_all : i1
+    %keys_ok32 = scalar.extui %keys_ok : i1 to i32
+    %keys_error = buffer.constant utf8("Mistral5 exclusivity options must be four recognized JSON integer fields") : buffer
+    func.call @require(%keys_ok32, %keys_error) : (i32, buffer)
+    %rank = func.call @parse_i64(%options, %rank_begin, %rank_length) : (buffer, i64, i64) -> (i64)
+    %world = func.call @parse_i64(%options, %world_begin, %world_length) : (buffer, i64, i64) -> (i64)
+    %base = func.call @parse_i64(%options, %base_begin, %base_length) : (buffer, i64, i64) -> (i64)
+    %bytes = func.call @parse_i64(%options, %bytes_begin, %bytes_length) : (buffer, i64, i64) -> (i64)
+    %rank_nonnegative = scalar.cmpi sge, %rank, %zero64 : i64
+    %world_positive = scalar.cmpi sgt, %world, %zero64 : i64
+    %rank_below_world = scalar.cmpi slt, %rank, %world : i64
+    %base_nonnegative = scalar.cmpi sge, %base, %zero64 : i64
+    %bytes_nonnegative = scalar.cmpi sge, %bytes, %zero64 : i64
+    %multi_rank = scalar.cmpi sgt, %world, %one64 : i64
+    %base_positive = scalar.cmpi sgt, %base, %zero64 : i64
+    %bytes_positive = scalar.cmpi sgt, %bytes, %zero64 : i64
+    %multi_base = scf.if %multi_rank -> (i1) {
+      scf.yield %base_positive : i1
+    } else {
+      scf.yield %base_nonnegative : i1
+    }
+    %multi_bytes = scf.if %multi_rank -> (i1) {
+      scf.yield %bytes_positive : i1
+    } else {
+      scf.yield %bytes_nonnegative : i1
+    }
+    %valid0 = scalar.andi %rank_nonnegative, %world_positive : i1
+    %valid1 = scalar.andi %rank_below_world, %multi_base : i1
+    %valid2 = scalar.andi %multi_bytes, %valid0 : i1
+    %valid = scalar.andi %valid2, %valid1 : i1
+    %valid32 = scalar.extui %valid : i1 to i32
+    %valid_error = buffer.constant utf8("Mistral5 exclusivity options require 0 <= rank < world_size and a nonzero collective arena for multiple ranks") : buffer
+    func.call @require(%valid32, %valid_error) : (i32, buffer)
+    func.call @config_i64(%stage, %rank_config_key, %rank) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %world_config_key, %world) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %base_config_key, %base) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %bytes_config_key, %bytes) : (i32, buffer, i64)
+  }
+  template.return
+}
+
+template.decl @ordinary.recurrent_after_cache() -> (i64)
+
+template.def<@ordinary.recurrent_after_cache> priority(10) @mistral5.recurrent_after_cache() -> (i64) {
+  %one = scalar.constant 1 : i64
+  template.return %one : i64
+}

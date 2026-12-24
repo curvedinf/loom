@@ -14,6 +14,113 @@ func.decl import("weights") @input_buffer(%data: buffer, %alignment: i64) -> (i6
 
 func.decl import("weights") @input(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64, %offset: i64, %length: i64, %alignment: i64) -> (i64)
 
+// Decode one bounded nonempty decimal field as an unsigned i64.
+func.def @decode_decimal(%key: buffer, %begin: offset, %end: offset) -> (i64, i1) {
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : offset
+  %nine_len = index.constant 9 : offset
+  %zero64 = scalar.constant 0 : i64
+  %ten = scalar.constant 10 : i64
+  %digit_lo = scalar.constant 48 : i32
+  %digit_hi = scalar.constant 57 : i32
+  %true = scalar.constant true : i1
+  %length = index.sub %end, %begin : offset
+  %nonempty = index.cmp ugt, %length, %zero : offset
+  %bounded = index.cmp ule, %length, %nine_len : offset
+  %span_ok = scalar.andi %nonempty, %bounded : i1
+  %value, %digits_ok = scf.for %i = [%begin to %end step %one](%acc = %zero64 : i64, %ok = %true : i1) -> (i64, i1) {
+    %byte = buffer.load.i8.u %key[%i]
+    %ge = scalar.cmpi sge, %byte, %digit_lo : i32
+    %le = scalar.cmpi sle, %byte, %digit_hi : i32
+    %digit_ok = scalar.andi %ge, %le : i1
+    %digit = scalar.subi %byte, %digit_lo : i32
+    %digit64 = scalar.extui %digit : i32 to i64
+    %scaled = scalar.muli %acc, %ten : i64
+    %next = scalar.addi %scaled, %digit64 : i64
+    %valid = scalar.andi %ok, %digit_ok : i1
+    scf.yield %next, %valid : i64, i1
+  }
+  %valid = scalar.andi %span_ok, %digits_ok : i1
+  func.return %value, %valid : i64, i1
+}
+
+// Load one rank shard of a checkpoint tensor. The parameter key carries a
+// generic '#<rank>x<world>' suffix naming one contiguous expert partition;
+// the checkpoint lookup uses only the prefix before '#'. Returns zero when the
+// key has no shard suffix so unchanged snapshots keep the direct path.
+func.def @prepare_shard(%key: buffer) -> (i64) {
+  %key_length = buffer.length %key
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : offset
+  %hash_byte = scalar.constant 35 : i32
+  %x_byte = scalar.constant 120 : i32
+  %false = scalar.constant false : i1
+  %zero64 = scalar.constant 0 : i64
+  %source = scalar.constant 0 : i32
+  %alignment = scalar.constant 256 : i64
+  %hash_pos, %has_hash = scf.for %i = [%zero to %key_length step %one](%pos = %zero : offset, %found = %false : i1) -> (offset, i1) {
+    %byte = buffer.load.i8.u %key[%i]
+    %is_hash = scalar.cmpi eq, %byte, %hash_byte : i32
+    %not_found = scalar.cmpi eq, %found, %false : i1
+    %take = scalar.andi %is_hash, %not_found : i1
+    %next_pos = scf.select %take, %i, %pos : offset
+    %next_found = scalar.ori %found, %is_hash : i1
+    scf.yield %next_pos, %next_found : offset, i1
+  }
+  %result = scf.if %has_hash -> (i64) {
+    %rank_begin = index.add %hash_pos, %one : offset
+    %x_pos, %has_x = scf.for %i = [%rank_begin to %key_length step %one](%pos = %zero : offset, %found = %false : i1) -> (offset, i1) {
+      %byte = buffer.load.i8.u %key[%i]
+      %is_x = scalar.cmpi eq, %byte, %x_byte : i32
+      %not_found = scalar.cmpi eq, %found, %false : i1
+      %take = scalar.andi %is_x, %not_found : i1
+      %next_pos = scf.select %take, %i, %pos : offset
+      %next_found = scalar.ori %found, %is_x : i1
+      scf.yield %next_pos, %next_found : offset, i1
+    }
+    %world_begin = index.add %x_pos, %one : offset
+    %ordered = index.cmp ugt, %x_pos, %hash_pos : offset
+    %rank_nonempty = index.cmp ugt, %x_pos, %rank_begin : offset
+    %world_nonempty = index.cmp ult, %world_begin, %key_length : offset
+    %ok0 = scalar.andi %has_x, %ordered : i1
+    %ok1 = scalar.andi %ok0, %rank_nonempty : i1
+    %key_ok = scalar.andi %ok1, %world_nonempty : i1
+    %key_ok32 = scalar.extui %key_ok : i1 to i32
+    %key_error = buffer.constant utf8("sharded weight key requires a '#<rank>x<world>' suffix") : buffer
+    func.call @require(%key_ok32, %key_error) : (i32, buffer)
+    %rank, %rank_valid = func.call @decode_decimal(%key, %rank_begin, %x_pos) : (buffer, offset, offset) -> (i64, i1)
+    %world, %world_valid = func.call @decode_decimal(%key, %world_begin, %key_length) : (buffer, offset, offset) -> (i64, i1)
+    %digits_ok = scalar.andi %rank_valid, %world_valid : i1
+    %digits_ok32 = scalar.extui %digits_ok : i1 to i32
+    %digits_error = buffer.constant utf8("sharded weight key requires bounded decimal rank and world") : buffer
+    func.call @require(%digits_ok32, %digits_error) : (i32, buffer)
+    %rank_nonnegative = scalar.cmpi sge, %rank, %zero64 : i64
+    %world_positive = scalar.cmpi sgt, %world, %zero64 : i64
+    %rank_below_world = scalar.cmpi slt, %rank, %world : i64
+    %range0 = scalar.andi %rank_nonnegative, %world_positive : i1
+    %range_ok = scalar.andi %range0, %rank_below_world : i1
+    %range_ok32 = scalar.extui %range_ok : i1 to i32
+    %range_error = buffer.constant utf8("sharded weight key requires 0 <= rank < world") : buffer
+    func.call @require(%range_ok32, %range_error) : (i32, buffer)
+    %key_length64 = index.cast %hash_pos : offset to i64
+    %metadata, %total = func.call @parameter(%source, %key, %zero64, %key_length64) : (i32, buffer, i64, i64) -> (buffer, i64)
+    %total_positive = scalar.cmpi sgt, %total, %zero64 : i64
+    %remainder = scalar.remui %total, %world : i64
+    %divides = scalar.cmpi eq, %remainder, %zero64 : i64
+    %total_ok = scalar.andi %total_positive, %divides : i1
+    %total_ok32 = scalar.extui %total_ok : i1 to i32
+    %total_error = buffer.constant utf8("sharded weight tensor length must split evenly across ranks") : buffer
+    func.call @require(%total_ok32, %total_error) : (i32, buffer)
+    %shard_bytes = scalar.divui %total, %world : i64
+    %rank_offset = scalar.muli %rank, %shard_bytes : i64
+    %ignored = func.call @input(%source, %key, %zero64, %key_length64, %rank_offset, %shard_bytes, %alignment) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+    scf.yield %shard_bytes : i64
+  } else {
+    scf.yield %zero64 : i64
+  }
+  func.return %result : i64
+}
+
 // Numerical commands use a distinct private key for eligible Q8_0 matrices.
 // The backing GGUF and the byte length of each destination stay unchanged.
 func.def @prepare_panel16(%key: buffer, %offset: offset, %length: offset) -> (i64) {
@@ -54,11 +161,12 @@ func.def public @prepare_weight(%key: buffer) -> (i64) {
   %prefix = buffer.constant utf8("q8_panel16/") : buffer
   %key_length = buffer.length %key
   %prefix_length = buffer.length %prefix
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : offset
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
   %long = index.cmp ugt, %key_length, %prefix_length : offset
-  %out = scf.if %long -> (i64) {
-    %zero = index.constant 0 : offset
-    %one = index.constant 1 : offset
-    %yes = scalar.constant true : i1
+  %has_prefix = scf.if %long -> (i1) {
     %matches = scf.for %i = [%zero to %prefix_length step %one](%all = %yes : i1) -> (i1) {
       %a = buffer.load.i8.u %key[%i]
       %b = buffer.load.i8.u %prefix[%i]
@@ -66,18 +174,17 @@ func.def public @prepare_weight(%key: buffer) -> (i64) {
       %next = scalar.andi %all, %same : i1
       scf.yield %next : i1
     }
-    %bytes = scf.if %matches -> (i64) {
-      %length = index.sub %key_length, %prefix_length : offset
-      %transformed = func.call @prepare_panel16(%key, %prefix_length, %length) : (buffer, offset, offset) -> (i64)
-      scf.yield %transformed : i64
-    } else {
-      %raw = scalar.constant 0 : i64
-      scf.yield %raw : i64
-    }
-    scf.yield %bytes : i64
+    scf.yield %matches : i1
   } else {
-    %raw = scalar.constant 0 : i64
-    scf.yield %raw : i64
+    scf.yield %no : i1
+  }
+  %out = scf.if %has_prefix -> (i64) {
+    %length = index.sub %key_length, %prefix_length : offset
+    %transformed = func.call @prepare_panel16(%key, %prefix_length, %length) : (buffer, offset, offset) -> (i64)
+    scf.yield %transformed : i64
+  } else {
+    %sharded = func.call @prepare_shard(%key) : (buffer) -> (i64)
+    scf.yield %sharded : i64
   }
   func.return %out : i64
 }

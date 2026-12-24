@@ -20,6 +20,7 @@ filegroup(
         "//lib/programs/ffn:routed_selection_sources",
         "//lib/programs/projection:matrix_sources",
         "//lib/kernels/normalization:rmsnorm_row.loom",
+        "//lib/kernels/collective:allreduce.loom",
     ],
 )
 

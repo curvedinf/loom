@@ -764,6 +764,12 @@ ASSEMBLIES = [
         family = "mistral5",
         resource_stem = "Mistral5",
         unsupported = "Mistral 5 requires the 40-block Nano trunk and bounded target-only serving",
+        late_config_keys = [
+            "loom_port.serving.rank",
+            "loom_port.serving.world_size",
+            "loom_port.serving.collective_base",
+            "loom_port.serving.collective_bytes",
+        ],
         architecture_srcs = [
             "//lib/architectures/mistral5:control.loom",
             "//lib/architectures/mistral5:epoch.loom",

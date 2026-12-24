@@ -26,10 +26,12 @@ struct ConfigurationSettings {
   ConfigurationSettings(uint64_t token_capacity = 128,
                         uint64_t context_capacity = 512,
                         std::vector<std::string> weight_members = {},
-                        std::vector<std::string> runtime_pool_keys = {})
+                        std::vector<std::string> runtime_pool_keys = {},
+                        std::vector<std::string> late_config_keys = {})
       : token_capacity(token_capacity), context_capacity(context_capacity),
         weight_members(std::move(weight_members)),
-        runtime_pool_keys(std::move(runtime_pool_keys)) {}
+        runtime_pool_keys(std::move(runtime_pool_keys)),
+        late_config_keys(std::move(late_config_keys)) {}
 
   uint64_t token_capacity;
   uint64_t context_capacity;
@@ -37,6 +39,10 @@ struct ConfigurationSettings {
   std::vector<std::string> weight_members;
   // Serving-only finite provider keys; direct numerical generation stays fixed.
   std::vector<std::string> runtime_pool_keys;
+  // Serving options kept as late declarations and bound by preparation stages.
+  std::vector<std::string> late_config_keys;
+  // Deployment world size used to specialize package numerical facts.
+  uint64_t serving_world_size = 1;
   // Optional, admitted draft geometry borrowed during configuration.
   const model::DFlashDescriptor *dflash = nullptr;
   bool prepare_q8_panel16 = false;

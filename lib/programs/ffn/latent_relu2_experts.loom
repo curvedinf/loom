@@ -7,7 +7,7 @@ func.decl pure @llm.experts.relu2_bf16(%value: f32) -> (f32)
 
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
 
-template.decl @llm.ffn.grouped_generic.relu2_products(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer)
+template.decl @llm.ffn.grouped_generic.relu2_products(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer)
 
 kernel.decl @llm.experts.group64_scatter_large(%M: index, %G: index, %N: index, %T: index, %minimum: index, %selection_count: view<3xi32>) launch(%M_arg: index, %G_arg: index, %N_arg: index, %T_arg: index, %count: buffer, %forward: buffer, %grouped: buffer, %output: buffer)
 
@@ -38,11 +38,11 @@ kernel.def @llm.ffn.relu2_bf16_rows(%rows: index, %width: index, %repeat: index)
   kernel.return
 }
 
-template.decl @llm.ffn.latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>)
+template.decl @llm.ffn.latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>)
 
-template.def<@llm.ffn.latent_relu2_selected> @llm_ffn_latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>) where [range(%C, 1, 512), range(%D, 256, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64), eq(%X, 512), eq(%T, 10)] {
+template.def<@llm.ffn.latent_relu2_selected> @llm_ffn_latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>) where [range(%C, 1, 512), range(%D, 256, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64), range(%X, 16, 512), eq(%T, 10)] {
   %minimum = index.constant 0 : index
-  %G, %forward, %grouped = template.apply<@llm.ffn.grouped_generic.relu2_products>(%C, %D, %F, %X, %T, %up_tag, %down_tag, %UB, %DB, %minimum, %count, %ids, %input, %up, %down) : (index, index, index, index, index, index, index, index, index, index, view<3xi32>, view<[%C]x[%T]xi32>, view<[%C]x[%D]xf32>, view<[%UB]xi8>, view<[%DB]xi8>) -> (index, buffer, buffer)
+  %G, %forward, %grouped = template.apply<@llm.ffn.grouped_generic.relu2_products>(%C, %D, %F, %X, %expert_offset, %T, %up_tag, %down_tag, %UB, %DB, %minimum, %count, %ids, %input, %up, %down) : (index, index, index, index, index, index, index, index, index, index, index, view<3xi32>, view<[%C]x[%T]xi32>, view<[%C]x[%D]xf32>, view<[%UB]xi8>, view<[%DB]xi8>) -> (index, buffer, buffer)
   %word = index.constant 4 : offset
   %slot_elements0 = index.mul %C, %T : index
   %slot_elements = index.mul %slot_elements0, %D : index

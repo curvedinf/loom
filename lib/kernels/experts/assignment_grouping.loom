@@ -61,9 +61,9 @@ func.def inline @llm.experts.group_effective_id(%X: index, %clamp: i1, %id: i32)
   func.return %value : i32
 }
 
-template.decl @llm.experts.group_counts.body(%X: index, %T: index, %B: index, %clamp: i1, %tokens_arg: index, %count: buffer, %ids: buffer, %counts: buffer)
+template.decl @llm.experts.group_counts.body(%X: index, %T: index, %B: index, %clamp: i1, %base: i32, %tokens_arg: index, %count: buffer, %ids: buffer, %counts: buffer)
 
-template.def<@llm.experts.group_counts.body> device @llm_group_counts_body(%X: index, %T: index, %B: index, %clamp: i1, %tokens_arg: index, %count: buffer, %ids: buffer, %counts: buffer) {
+template.def<@llm.experts.group_counts.body> device @llm_group_counts_body(%X: index, %T: index, %B: index, %clamp: i1, %base: i32, %tokens_arg: index, %count: buffer, %ids: buffer, %counts: buffer) {
   %constant_one = index.constant 1 : index
   %padding = index.sub %B, %constant_one : index
 
@@ -71,6 +71,7 @@ template.def<@llm.experts.group_counts.body> device @llm_group_counts_body(%X: i
   %expert0 = kernel.workgroup.id<x> : index
   %expert = index.assume %expert0 [range(%expert0, 0, 511), lt(%expert0, %X)] : index
   %expert32 = index.cast %expert : index to i32
+  %target = scalar.addi %expert32, %base : i32
   %lane = kernel.subgroup.lane.id : index
   %zero = index.constant 0 : index
   %step = index.constant 32 : index
@@ -85,7 +86,7 @@ template.def<@llm.experts.group_counts.body> device @llm_group_counts_body(%X: i
     %assignment = index.assume %assignment0 [lt(%assignment0, %capacity)] : index
     %raw_id = view.load %selected[%assignment] : view<[%capacity]xi32> -> i32
     %id = func.call @llm.experts.group_effective_id(%X, %clamp, %raw_id) : (index, i1, i32) -> (i32)
-    %match = scalar.cmpi eq, %id, %expert32 : i32
+    %match = scalar.cmpi eq, %id, %target : i32
     %increment = scf.select %match, %one32, %zero32 : i32
     %next = scalar.addi %sum, %increment : i32
     scf.yield %next : i32
@@ -169,9 +170,9 @@ template.def<@llm.experts.group_offsets.body> device @llm_group_offsets_body(%X:
   template.return
 }
 
-template.decl @llm.experts.group_pack.body(%X: index, %T: index, %B: index, %clamp: i1, %tokens_arg: index, %rows_arg: index, %count: buffer, %ids: buffer, %counts: buffer, %offsets: buffer, %inverse_map: buffer, %forward_map: buffer, %tile_experts: buffer)
+template.decl @llm.experts.group_pack.body(%X: index, %T: index, %B: index, %clamp: i1, %base: i32, %tokens_arg: index, %rows_arg: index, %count: buffer, %ids: buffer, %counts: buffer, %offsets: buffer, %inverse_map: buffer, %forward_map: buffer, %tile_experts: buffer)
 
-template.def<@llm.experts.group_pack.body> device @llm_group_pack_body(%X: index, %T: index, %B: index, %clamp: i1, %tokens_arg: index, %rows_arg: index, %count: buffer, %ids: buffer, %counts: buffer, %offsets: buffer, %inverse_map: buffer, %forward_map: buffer, %tile_experts: buffer) {
+template.def<@llm.experts.group_pack.body> device @llm_group_pack_body(%X: index, %T: index, %B: index, %clamp: i1, %base: i32, %tokens_arg: index, %rows_arg: index, %count: buffer, %ids: buffer, %counts: buffer, %offsets: buffer, %inverse_map: buffer, %forward_map: buffer, %tile_experts: buffer) {
   %constant_one = index.constant 1 : index
   %padding = index.sub %B, %constant_one : index
 
@@ -181,6 +182,7 @@ template.def<@llm.experts.group_pack.body> device @llm_group_pack_body(%X: index
   %expert0 = kernel.workgroup.id<x> : index
   %expert = index.assume %expert0 [range(%expert0, 0, 511), lt(%expert0, %X)] : index
   %expert32 = index.cast %expert : index to i32
+  %target = scalar.addi %expert32, %base : i32
   %lane0 = kernel.subgroup.lane.id : index
   %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
   %lane32 = index.cast %lane : index to i32
@@ -221,7 +223,7 @@ template.def<@llm.experts.group_pack.body> device @llm_group_pack_body(%X: index
       %assignment = index.assume %assignment0 [lt(%assignment0, %capacity)] : index
       %raw_id = view.load %selected[%assignment] : view<[%capacity]xi32> -> i32
       %id = func.call @llm.experts.group_effective_id(%X, %clamp, %raw_id) : (index, i1, i32) -> (i32)
-      %equal = scalar.cmpi eq, %id, %expert32 : i32
+      %equal = scalar.cmpi eq, %id, %target : i32
       scf.yield %equal : i1
     } else {
       %no = scalar.constant false : i1
@@ -262,7 +264,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_counts(%tokens
   %T = index.constant 8 : index
   %B = index.constant 16 : index
   %clamp = scalar.constant false : i1
-  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, index, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, i32, index, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -290,7 +293,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_pack(%tokens: 
   %T = index.constant 8 : index
   %B = index.constant 16 : index
   %clamp = scalar.constant false : i1
-  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -304,7 +308,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_counts_g64_x32
   %T = index.constant 4 : index
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, index, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, i32, index, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -332,7 +337,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_pack_g64_x32_t
   %T = index.constant 4 : index
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -346,7 +352,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_counts_g64_x12
   %T = index.constant 8 : index
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, index, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, i32, index, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -374,7 +381,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_pack_g64_x128_
   %T = index.constant 8 : index
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -457,7 +465,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_counts_g64_x32
   %T = index.constant 4 : index
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, index, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, i32, index, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -493,7 +502,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_pack_g64_x32_t
   %T = index.constant 4 : index
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -511,7 +521,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_counts_g64_x12
   %T = index.constant 8 : index
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, index, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %count, %ids, %counts) : (index, index, index, i1, i32, index, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -547,7 +558,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group_pack_g64_x128_
   %T = index.constant 8 : index
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %zero_base, %tokens_arg, %rows_arg, %count, %ids, %counts, %offsets, %inverse_map, %forward_map, %tile_experts) : (index, index, index, i1, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -588,7 +600,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group64_counts(%M: i
 } launch(%M_arg: index, %X: index, %T: index, %count: buffer, %ids: buffer, %counts: buffer) {
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %M_arg, %count, %ids, %counts) : (index, index, index, i1, index, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_counts.body>(%X, %T, %B, %clamp, %zero_base, %M_arg, %count, %ids, %counts) : (index, index, index, i1, i32, index, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -612,6 +625,7 @@ kernel.def target(@llm.platform.target.wave32) @llm.experts.group64_pack(%M: ind
 } launch(%M_arg: index, %G_arg: index, %X: index, %T: index, %count: buffer, %ids: buffer, %counts: buffer, %offsets: buffer, %inverse: buffer, %forward: buffer, %tiles: buffer) {
   %B = index.constant 64 : index
   %clamp = scalar.constant true : i1
-  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %M_arg, %G_arg, %count, %ids, %counts, %offsets, %inverse, %forward, %tiles) : (index, index, index, i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %zero_base = scalar.constant 0 : i32
+  template.apply<@llm.experts.group_pack.body>(%X, %T, %B, %clamp, %zero_base, %M_arg, %G_arg, %count, %ids, %counts, %offsets, %inverse, %forward, %tiles) : (index, index, index, i1, i32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }

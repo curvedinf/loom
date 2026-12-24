@@ -83,9 +83,12 @@ bool DeriveConfiguration(const model::ModelDescriptor &m,
       std::string_view(architecture->execution_backbone) != spec->backbone)
     return Fail(error, "architecture spec and execution backbone disagree");
   // The shared attention core assumes context positions below 262144.
-  // Inkling uses a separate kernel that supports the entire page-map range.
+  // Inkling and Mistral5 use separate attention kernels that support the
+  // entire page-map range within their training context limit.
   const auto provider_limit =
-      spec->mixer.repeated_loop ? internal::kPagedCacheContextLimit : 262144;
+      (spec->mixer.repeated_loop || m.mistral5)
+          ? internal::kPagedCacheContextLimit
+          : 262144;
   const auto kernel_limit =
       std::min(provider_limit, spec->context_limit.value_or(provider_limit));
   // The decision provider uses the capacity as a whole-question row count.
@@ -103,6 +106,21 @@ bool DeriveConfiguration(const model::ModelDescriptor &m,
     if (s.runtime_pool_keys != expected)
       return Fail(error,
                   "runtime pool keys do not match architecture provider");
+  }
+  {
+    std::vector<std::string> expected;
+    for (const auto *key : architecture->late_config_keys)
+      expected.emplace_back(key);
+    if (s.late_config_keys != expected)
+      return Fail(error,
+                  "late configuration keys do not match architecture provider");
+    for (const auto &key : s.late_config_keys)
+      if (std::find(s.runtime_pool_keys.begin(), s.runtime_pool_keys.end(),
+                    key) != s.runtime_pool_keys.end()) {
+        if (error)
+          *error = "configuration key is both runtime pool and late: " + key;
+        return false;
+      }
   }
   ConfigurationFacts facts;
   const auto emit =
@@ -123,8 +141,9 @@ bool DeriveConfiguration(const model::ModelDescriptor &m,
                std::to_string(INT64_MAX);
     return false;
   }
-  if (facts.runtime_pool_defaults.size() != s.runtime_pool_keys.size())
-    return Fail(error, "runtime pool metadata does not match generated facts");
+  if (facts.runtime_pool_defaults.size() !=
+      s.runtime_pool_keys.size() + s.late_config_keys.size())
+    return Fail(error, "late configuration metadata does not match generated facts");
   facts.source += EmitWeightSourceConfiguration(s.weight_members);
   *out = std::move(facts);
   return true;

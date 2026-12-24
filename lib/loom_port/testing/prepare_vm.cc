@@ -381,6 +381,13 @@ bool RunPreparation(loomc_target_environment_t *environment,
   const auto artifact_bytes = image.bytes;
   Runtime runtime;
   auto ok = [&](iree_status_t s) { return NativeStatus(s, error); };
+  auto call = [&](auto invoke) {
+    iree_vm_error_t* raised = nullptr;
+    iree_status_t status = invoke(&raised);
+    if (iree_status_is_ok(status) && raised)
+      status = iree_vm_error_consume_status(raised);
+    return NativeStatus(status, error);
+  };
   if (!ok(iree_vm_environment_allocate(iree_allocator_system(),
                                        &runtime.environment)))
     return false;
@@ -434,9 +441,11 @@ bool RunPreparation(loomc_target_environment_t *environment,
       !ok(iree_vm_invocation_initialize(
           iree_make_byte_span(runtime.storage.data(), runtime.storage.size()),
           &runtime.invocation)) ||
-      !ok(iree_vm_process_create(runtime.program, runtime.invocation,
-                                 iree_vm_variant_span_empty(),
-                                 iree_allocator_system(), &runtime.process)))
+      !call([&](iree_vm_error_t** raised) {
+        return iree_vm_process_create(
+            runtime.program, runtime.invocation, iree_vm_variant_span_empty(),
+            iree_allocator_system(), &runtime.process, raised);
+      }))
     return false;
   auto &args = runtime.arguments;
   args[0] = iree_vm_variant_from_i64(request.prefill);
@@ -473,9 +482,11 @@ bool RunPreparation(loomc_target_environment_t *environment,
   iree_vm_function_t function = iree_vm_function_null();
   if (!ok(iree_vm_process_lookup_function(runtime.process, IREE_SV("compiled"),
                                           entry.export_name, &function)) ||
-      !ok(iree_vm_invoke(runtime.invocation, function,
-                         {args.data(), args.size()},
-                         {runtime.results.data(), runtime.results.size()})))
+      !call([&](iree_vm_error_t** raised) {
+        return iree_vm_invoke(
+            runtime.invocation, function, {args.data(), args.size()},
+            {runtime.results.data(), runtime.results.size()}, raised);
+      }))
     return false;
   if (!ok(iree_vm_i64_from_variant(runtime.results[0],
                                    &out->effective_prefill)) ||

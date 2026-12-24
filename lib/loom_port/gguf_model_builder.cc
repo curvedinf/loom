@@ -213,6 +213,7 @@ bool GgufModelBuilder::ConfigureNumericalImpl(
                                                     options.context_capacity)
                            : options.prefill_capacity;
   ConfigurationSettings settings{prefill, options.context_capacity};
+  settings.serving_world_size = options.serving_world_size;
   if (options.prepare_q8_panel16) {
     if (!serving || m.family != "qwen4exp" ||
         options.platform != "amdgpu:gfx1151" || !options.dflash_sidecar.empty())
@@ -223,9 +224,12 @@ bool GgufModelBuilder::ConfigureNumericalImpl(
   }
   if (impl_->has_resolved_bindings)
     settings.resolved_model_ = &m;
-  if (serving)
+  if (serving) {
     for (const auto *key : architecture->runtime_pool_keys)
       settings.runtime_pool_keys.emplace_back(key);
+    for (const auto *key : architecture->late_config_keys)
+      settings.late_config_keys.emplace_back(key);
+  }
   for (const auto &member : impl_->members)
     settings.weight_members.push_back(member.alias);
   DFlashAttachment attachment;
