@@ -102,69 +102,238 @@ template.def<@llm.experts.group_counts.body> device @llm_group_counts_body(%X: i
 template.decl @llm.experts.group_offsets.body(%X: index, %T: index, %B: index, %clamp: i1, %publish_occupied: i1, %occupied: buffer, %tokens_arg: index, %rows_arg: index, %counts: buffer, %offsets: buffer, %inverse_map: buffer, %forward_map: buffer, %tile_experts: buffer)
 
 template.def<@llm.experts.group_offsets.body> device @llm_group_offsets_body(%X: index, %T: index, %B: index, %clamp: i1, %publish_occupied: i1, %occupied: buffer, %tokens_arg: index, %rows_arg: index, %counts: buffer, %offsets: buffer, %inverse_map: buffer, %forward_map: buffer, %tile_experts: buffer) {
-  %constant_one = index.constant 1 : index
-  %padding = index.sub %B, %constant_one : index
-
+  %one = index.constant 1 : index
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %padding = index.sub %B, %one : index
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 2048)] : index
-  %required_rows = func.call @llm.experts.group_capacity_for(%tokens, %X, %T, %B) : (index, index, index, index) -> (index)
+  %Xv = index.assume %X [range(%X, 16, 512)] : index
+  %required_rows = func.call @llm.experts.group_capacity_for(%tokens, %Xv, %T, %B) : (index, index, index, index) -> (index)
   %rows = index.assume %rows_arg [range(%rows_arg, 16, 37376), multiple_of(%rows_arg, 16), eq(%rows_arg, %required_rows)] : index
-  %lane = kernel.workitem.id<x> : index
+  %tid = kernel.workitem.id<x> : index
   %stride = kernel.workgroup.size<x> : index
-  // Larger banks give each lane multiple expert partitions. Each partition
-  // owns disjoint map entries and the final expert publishes the occupied size.
-  scf.for %expert = [%lane to %X step %stride] {
-    %thread = index.assume %expert [range(%expert, 0, 511), lt(%expert, %X)] : index
-    %zero = index.constant 0 : index
-    %one = index.constant 1 : index
-    %capacity = index.mul %tokens, %T : index
-    %tiles = index.div %rows, %B : index
-    %origin = index.constant 0 : offset
-    %source = buffer.view %counts[%origin] : buffer -> view<[%X]xi32>
-    %destination = buffer.view %offsets[%origin] : buffer -> view<[%X]xi32>
-    %inverse = buffer.view %inverse_map[%origin] : buffer -> view<[%rows]xi32>
-    %forward = buffer.view %forward_map[%origin] : buffer -> view<[%capacity]xi32>
-    %tile_map = buffer.view %tile_experts[%origin] : buffer -> view<[%tiles]xi32>
-    %start = scf.for %e0 = [%zero to %thread step %one](%sum = %zero : index) -> (index) {
-      %e = index.assume %e0 [range(%e0, 0, 511), lt(%e0, %X)] : index
-      %n32 = view.load %source[%e] : view<[%X]xi32> -> i32
-      %n0 = index.cast %n32 : i32 to index
-      %n = index.assume %n0 [range(%n0, 0, 16384)] : index
-      %rounded = index.add %n, %padding : index
-      %chunks = index.div %rounded, %B : index
-      %padded = index.mul %chunks, %B : index
-      %next = index.add %sum, %padded : index
-      scf.yield %next : index
+  %capacity = index.mul %tokens, %T : index
+  %tiles = index.div %rows, %B : index
+  %hole = scalar.constant -1 : i32
+  %inverse = buffer.view %inverse_map[%origin] : buffer -> view<[%rows]xi32>
+  %forward = buffer.view %forward_map[%origin] : buffer -> view<[%capacity]xi32>
+  %tile_map = buffer.view %tile_experts[%origin] : buffer -> view<[%tiles]xi32>
+  scf.for %r0 = [%tid to %rows step %stride] {
+    %r = index.assume %r0 [lt(%r0, %rows)] : index
+    view.store %hole, %inverse[%r] : i32, view<[%rows]xi32>
+  }
+  scf.for %a0 = [%tid to %capacity step %stride] {
+    %a = index.assume %a0 [lt(%a0, %capacity)] : index
+    view.store %hole, %forward[%a] : i32, view<[%capacity]xi32>
+  }
+  scf.for %t0 = [%tid to %tiles step %stride] {
+    %t = index.assume %t0 [lt(%t0, %tiles)] : index
+    view.store %hole, %tile_map[%t] : i32, view<[%tiles]xi32>
+  }
+  %source = buffer.view %counts[%origin] : buffer -> view<[%Xv]xi32>
+  %destination = buffer.view %offsets[%origin] : buffer -> view<[%Xv]xi32>
+  %c4o = index.constant 4 : offset
+  %scan_bytes = index.scale %Xv, %c4o : index, offset -> offset
+  %scan_a_mem = buffer.alloca<workgroup> align(16) %scan_bytes : buffer
+  %scan_b_mem = buffer.alloca<workgroup> align(16) %scan_bytes : buffer
+  %scan_a = buffer.view %scan_a_mem[%origin] : buffer -> view<[%Xv]xi32>
+  %scan_b = buffer.view %scan_b_mem[%origin] : buffer -> view<[%Xv]xi32>
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %n32 = view.load %source[%e] : view<[%Xv]xi32> -> i32
+    %n0 = index.cast %n32 : i32 to index
+    %n = index.assume %n0 [range(%n0, 0, 16384)] : index
+    %rounded = index.add %n, %padding : index
+    %chunks = index.div %rounded, %B : index
+    %padded0 = index.mul %chunks, %B : index
+    %padded32 = index.cast %padded0 : index to i32
+    view.store %padded32, %scan_a[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c1 = index.constant 1 : index
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %v = view.load %scan_a[%e] : view<[%Xv]xi32> -> i32
+    %ge = index.cmp uge, %e, %c1 : index
+    %prior = scf.if %ge -> (i32) {
+      %ep = index.sub %e, %c1 : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_a[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    } else {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
     }
-    %start32 = index.cast %start : index to i32
-    view.store %start32, %destination[%thread] : i32, view<[%X]xi32>
-    %hole = scalar.constant -1 : i32
-    scf.for %r0 = [%thread to %rows step %X] {
-      %r = index.assume %r0 [lt(%r0, %rows)] : index
-      view.store %hole, %inverse[%r] : i32, view<[%rows]xi32>
+    %sum = scalar.addi %v, %prior : i32
+    view.store %sum, %scan_b[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c2 = index.constant 2 : index
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %v = view.load %scan_b[%e] : view<[%Xv]xi32> -> i32
+    %ge = index.cmp uge, %e, %c2 : index
+    %prior = scf.if %ge -> (i32) {
+      %ep = index.sub %e, %c2 : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_b[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    } else {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
     }
-    scf.for %a0 = [%thread to %capacity step %X] {
-      %a = index.assume %a0 [lt(%a0, %capacity)] : index
-      view.store %hole, %forward[%a] : i32, view<[%capacity]xi32>
+    %sum = scalar.addi %v, %prior : i32
+    view.store %sum, %scan_a[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c4 = index.constant 4 : index
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %v = view.load %scan_a[%e] : view<[%Xv]xi32> -> i32
+    %ge = index.cmp uge, %e, %c4 : index
+    %prior = scf.if %ge -> (i32) {
+      %ep = index.sub %e, %c4 : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_a[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    } else {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
     }
-    scf.for %t0 = [%thread to %tiles step %X] {
-      %t = index.assume %t0 [lt(%t0, %tiles)] : index
-      view.store %hole, %tile_map[%t] : i32, view<[%tiles]xi32>
+    %sum = scalar.addi %v, %prior : i32
+    view.store %sum, %scan_b[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c8 = index.constant 8 : index
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %v = view.load %scan_b[%e] : view<[%Xv]xi32> -> i32
+    %ge = index.cmp uge, %e, %c8 : index
+    %prior = scf.if %ge -> (i32) {
+      %ep = index.sub %e, %c8 : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_b[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    } else {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
     }
-    scf.if %publish_occupied {
-      %last = index.sub %X, %one : index
-      %writer = index.cmp eq, %thread, %last : index
-      scf.if %writer {
-        %n32 = view.load %source[%thread] : view<[%X]xi32> -> i32
-        %n0 = index.cast %n32 : i32 to index
-        %n = index.assume %n0 [range(%n0, 0, 16384)] : index
-        %rounded = index.add %n, %padding : index
-        %groups = index.div %rounded, %B : index
-        %padded = index.mul %groups, %B : index
-        %end = index.add %start, %padded : index
-        %end32 = index.cast %end : index to i32
-        %result = buffer.view %occupied[%origin] : buffer -> view<1xi32>
-        view.store %end32, %result[%zero] : i32, view<1xi32>
-      }
+    %sum = scalar.addi %v, %prior : i32
+    view.store %sum, %scan_a[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c16 = index.constant 16 : index
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %v = view.load %scan_a[%e] : view<[%Xv]xi32> -> i32
+    %ge = index.cmp uge, %e, %c16 : index
+    %prior = scf.if %ge -> (i32) {
+      %ep = index.sub %e, %c16 : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_a[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    } else {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
+    }
+    %sum = scalar.addi %v, %prior : i32
+    view.store %sum, %scan_b[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c32 = index.constant 32 : index
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %v = view.load %scan_b[%e] : view<[%Xv]xi32> -> i32
+    %ge = index.cmp uge, %e, %c32 : index
+    %prior = scf.if %ge -> (i32) {
+      %ep = index.sub %e, %c32 : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_b[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    } else {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
+    }
+    %sum = scalar.addi %v, %prior : i32
+    view.store %sum, %scan_a[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c64 = index.constant 64 : index
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %v = view.load %scan_a[%e] : view<[%Xv]xi32> -> i32
+    %ge = index.cmp uge, %e, %c64 : index
+    %prior = scf.if %ge -> (i32) {
+      %ep = index.sub %e, %c64 : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_a[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    } else {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
+    }
+    %sum = scalar.addi %v, %prior : i32
+    view.store %sum, %scan_b[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c128 = index.constant 128 : index
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %v = view.load %scan_b[%e] : view<[%Xv]xi32> -> i32
+    %ge = index.cmp uge, %e, %c128 : index
+    %prior = scf.if %ge -> (i32) {
+      %ep = index.sub %e, %c128 : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_b[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    } else {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
+    }
+    %sum = scalar.addi %v, %prior : i32
+    view.store %sum, %scan_a[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %c256 = index.constant 256 : index
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %v = view.load %scan_a[%e] : view<[%Xv]xi32> -> i32
+    %ge = index.cmp uge, %e, %c256 : index
+    %prior = scf.if %ge -> (i32) {
+      %ep = index.sub %e, %c256 : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_a[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    } else {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
+    }
+    %sum = scalar.addi %v, %prior : i32
+    view.store %sum, %scan_b[%e] : i32, view<[%Xv]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %last = index.sub %Xv, %one : index
+  %last_safe = index.assume %last [lt(%last, %Xv)] : index
+  %total_i32 = view.load %scan_b[%last_safe] : view<[%Xv]xi32> -> i32
+  scf.for %e0 = [%tid to %Xv step %stride] {
+    %e = index.assume %e0 [lt(%e0, %Xv)] : index
+    %is_first = index.cmp eq, %e, %zero : index
+    %prev32 = scf.if %is_first -> (i32) {
+      %z32 = scalar.constant 0 : i32
+      scf.yield %z32 : i32
+    } else {
+      %ep = index.sub %e, %one : index
+      %ep_safe = index.assume %ep [lt(%ep, %Xv)] : index
+      %p = view.load %scan_b[%ep_safe] : view<[%Xv]xi32> -> i32
+      scf.yield %p : i32
+    }
+    view.store %prev32, %destination[%e] : i32, view<[%Xv]xi32>
+  }
+  scf.if %publish_occupied {
+    %writer = index.cmp eq, %tid, %zero : index
+    scf.if %writer {
+      %result = buffer.view %occupied[%origin] : buffer -> view<1xi32>
+      view.store %total_i32, %result[%zero] : i32, view<1xi32>
     }
   }
   template.return
