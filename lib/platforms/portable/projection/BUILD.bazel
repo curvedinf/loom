@@ -19,6 +19,24 @@ loom_merge(
     visibility = ["//lib/platforms/portable:__pkg__"],
 )
 
+# Wave64 CDNA1 dense projection closure. The shared portable rows/composition
+# sources stay common; only the matrix MMA provider is replaced with MFMA
+# fragments that occupy one 64-lane wave.
+loom_merge(
+    name = "dense_composition_wave64",
+    srcs = [
+        "composition.loom",
+        "gated_decode.loom",
+        "qkv_decode.loom",
+        "small_batch.loom",
+        "vec_decode.loom",
+        "wide_head.loom",
+        "//lib/platforms/portable/mma:gate_up.loom",
+        "//lib/platforms/portable/mma:macro_tile_wave64.loom",
+    ],
+    visibility = ["//lib/platforms/portable:__pkg__"],
+)
+
 genrule(
     name = "codebooks",
     srcs = [

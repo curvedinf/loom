@@ -135,9 +135,13 @@ const auto &RegisteredPlatforms() {
                                         resources::kGfx908Targets);
     gfx908.isa = {.wave64 = true};
     gfx908.capabilities.required_isa = {.wave64 = true};
+    gfx908.products.clear();
+    gfx908.products.push_back(resources::kPortableDenseWave64);
+    gfx908.products.push_back(resources::kPortableRecurrent);
+    gfx908.tuning.early_bindings.push_back(
+        {"llm.platform.projection.opaque_mma"});
     gfx908.capabilities.grouped_experts =
         resources::kPortableCooperativeExpertsWave64;
-    gfx908.products.push_back(resources::kPortableRecurrent);
     auto spirv = PortableDensePlatform("spirv:vulkan1.3", "spirv",
                                        resources::kSpirvTargets);
     spirv.isa.wave64 = true;

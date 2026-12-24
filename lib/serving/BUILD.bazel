@@ -109,6 +109,7 @@ _PRODUCTS = {
     "//lib/platforms/amdgpu/gfx908:targets_gfx908": "kGfx908Targets",
     "//lib/platforms/amdgpu/gfx12:wmma_abi": "kWmmaGfx12",
     "//lib/platforms/portable:dense": "kPortableDense",
+    "//lib/platforms/portable:dense_wave64": "kPortableDenseWave64",
     "//lib/platforms/spirv:targets": "kSpirvTargets",
     "//lib/platforms/portable/experts:implementation": "kPortableExperts",
     "//lib/platforms/portable/experts:cooperative": "kPortableCooperativeExperts",

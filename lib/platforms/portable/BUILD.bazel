@@ -44,3 +44,20 @@ loom_merge(
         "//lib/platforms/portable/projection:dense_composition",
     ],
 )
+
+# Dense projection closure with the 64-lane CDNA1 MFMA matrix provider.
+loom_merge(
+    name = "dense_wave64",
+    srcs = [
+        ":projection",
+        ":bookends",
+        "dflash.loom",
+        "normalization.loom",
+        "//lib/kernels/attention:descriptor.loom",
+        "//lib/kernels/experts:grouped_geometry.loom",
+        "//lib/platforms/portable/attention:minicpm3_latent.loom",
+        "//lib/platforms/portable/attention:implementation",
+        "//lib/platforms/portable/attention:ordinary_rope",
+        "//lib/platforms/portable/projection:dense_composition_wave64",
+    ],
+)

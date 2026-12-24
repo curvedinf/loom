@@ -38,6 +38,23 @@ _EXPERT_SOURCES = [
     "//lib/kernels/projection:ultralow_codec.loom",
 ]
 
+# Dense projection composition closure with the 64-lane CDNA1 MFMA provider.
+_MMA_WAVE64_SOURCES = [
+    "//lib/platforms/portable:dense_wave64",
+    "//lib/kernels/projection:q8_f16_staging.loom",
+    "//lib/kernels/projection:q8_values.loom",
+    "//lib/kernels/projection:q4k_q8_common.loom",
+    "//lib/kernels/projection:q4k.loom",
+    "//lib/kernels/projection:q5k_q8_common.loom",
+    "//lib/kernels/projection:q5k.loom",
+    "//lib/kernels/projection:q5k_codec.loom",
+    "//lib/kernels/projection:q6k.loom",
+    "//lib/kernels/embedding:q6k_rows.loom",
+    "//lib/kernels/projection:qk_common.loom",
+    "//lib/kernels/projection:storage_geometry.loom",
+    "//lib/kernels/quantization:q8_1_x4.loom",
+]
+
 [
     loom_merge(
         name = name + "_checks_" + form,
@@ -53,6 +70,11 @@ _EXPERT_SOURCES = [
         ),
         ("routing", ":routing_fixtures", _ROUTING_SOURCES),
         ("expert", ":expert_fixtures", _EXPERT_SOURCES),
+        (
+            "projection_mma",
+            "//lib/platforms/portable/mma:wave64_fixture",
+            _MMA_WAVE64_SOURCES,
+        ),
     ]
     for form in [
         "text",
@@ -108,6 +130,7 @@ genrule(
         ("projection", 102),
         ("routing", 2),
         ("expert", 2),
+        ("projection_mma", 20),
     ]
     for form in [
         "bc",

@@ -473,8 +473,142 @@ def gated_witnesses(vulkan):
     )
 
 
+def matrix_witness(tag, m, k, n, active):
+    """Projection-matrix witness for the wave64 composition path.
+
+    Exercises @llm.projection.matrix with opaque MMA enabled so the test
+    covers template selection through the composition, not only the direct
+    macro-tile kernels.
+    """
+    codec, _ = (LOWBIT if tag in LOWBIT else CODECS)[tag]
+    name = f"matrix_{codec}_{m}_{k}_{n}"
+    weights, values = bank(tag, k, n)
+    columns = [[half(v) for v in col[:k]] for col in values]
+    inputs = [[((r * 7 + i * 3) % 17 - 8) / 32 for i in range(k)] for r in range(m)]
+    act = pack("f", [v for row in inputs for v in row])
+    numerical = [
+        math.fsum(x * y for x, y in zip(row, col, strict=True)) if r < active else -99.0
+        for r, row in enumerate(inputs)
+        for col in columns
+    ]
+    expected = pack("f", numerical)
+    owner = m * n + 8
+    wt = f"tensor<{len(weights)}xi8>"
+    at = f"tensor<{len(act)}xi8>"
+    ot = f"tensor<{m*n}xf32>"
+    tail_setup = tail_check = ""
+    if active < m:
+        tail_type = f"tensor<{(m-active)*n}xf32>"
+        tail_setup = f"    %inactive = check.tensor.view %out offset({active*n*4}) : {ot} -> {tail_type}\n"
+        tail_check = f"      check.expect.bitwise actual(%inactive) expected(%inactive) : {tail_type}\n"
+    return f"""
+global.rodata.def @{name}.act = bytes("{act.hex()}")
+global.rodata.def @{name}.weight = bytes("{weights.hex()}")
+global.rodata.def @{name}.gold = bytes("{expected.hex()}")
+
+func.def @{name}.init(%input: buffer, %weight: buffer) {{
+  %zero = index.constant 0 : offset
+  %ab = index.constant {len(act)} : offset
+  %wb = index.constant {len(weights)} : offset
+  %a = global.load @{name}.act : buffer
+  %w = global.load @{name}.weight : buffer
+  buffer.copy %a[%zero], %input[%zero], %ab
+  buffer.copy %w[%zero], %weight[%zero], %wb
+  func.return
+}}
+
+func.def @{name}.reference(%count: buffer, %input: buffer, %weight: buffer, %out: buffer) {{
+  %zero = index.constant 0 : offset
+  %bytes = index.constant {len(expected)} : offset
+  %gold = global.load @{name}.gold : buffer
+  buffer.copy %gold[%zero], %out[%zero], %bytes
+  func.return
+}}
+
+command.def public @{name}.dispatch() launch(%count: buffer, %a: buffer, %w: buffer, %out: buffer) {{
+  %m = index.constant {m} : index
+  %k = index.constant {k} : index
+  %n = index.constant {n} : index
+  %tag = index.constant {tag} : index
+  %bytes = index.constant {len(weights)} : index
+  %origin = index.constant 0 : offset
+  %weight = buffer.view %w[%origin] : buffer -> view<[%bytes]xi8>
+  template.apply<@llm.projection.matrix>(%m, %k, %n, %tag, %bytes, %count, %a, %weight, %out) : (index, index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  command.return
+}}
+
+check.scenario @{name} {{
+  check.trial[1](%trial: index, %entropy: check.entropy) {{
+    %count = check.generate.fill value({active}) : tensor<1xi32>
+    %a = check.generate.fill value(127) : {at}
+    %w = check.generate.fill value(127) : {wt}
+    %storage = check.generate.fill value(-99.0) : tensor<{owner}xf32>
+    %out = check.tensor.view %storage offset(16) : tensor<{owner}xf32> -> {ot}
+    %before = check.tensor.view %storage offset(0) : tensor<{owner}xf32> -> tensor<4xf32>
+    %after = check.tensor.view %storage offset({(m*n+4)*4}) : tensor<{owner}xf32> -> tensor<4xf32>
+{tail_setup}    check.generate<@{name}.init>(%a, %w) : ({at}, {wt}) -> ()
+    check.compare<@{name}.dispatch, @{name}.reference>(%count, %a, %w, %out) : (tensor<1xi32>, {at}, {wt}, {ot}) -> () {{
+      check.expect.approximate actual(%out) expected(%out) atol(0.00002) rtol(0.000002) nan(same) : {ot}, {ot}
+{tail_check}      check.expect.bitwise actual(%before) expected(%before) : tensor<4xf32>
+      check.expect.bitwise actual(%after) expected(%after) : tensor<4xf32>
+    }}
+  }}
+  check.return
+}}
+"""
+
+
+def wave64_witnesses():
+    """gfx908 wave64 dense projection regression witnesses."""
+    declarations = {
+        "config.def @llm.platform.projection.opaque_mma = 1 : index",
+        "template.decl @llm.projection.matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)",
+        "template.decl @llm.portable.projection.codebooks(%tag: index, %weight: buffer) -> (buffer, buffer)",
+    }
+    sources = []
+    macro_cases = (
+        (1, 512, 64, 128, 512, False, 64, False),
+        (1, 32, 65, 67, 29, True, 32, False),
+        (8, 129, 101, 65, 110, False, 64, False),
+        (8, 35, 96, 67, 33, True, 32, False),
+        (8, 63, 288, 79, 61, False, 32, False),
+        (8, 65, 128, 69, 63, False, 64, False),
+        (12, 33, 269, 69, 32, False, 32, False),
+        (13, 65, 519, 96, 64, False, 64, False),
+        (14, 64, 259, 81, 59, True, 64, False),
+        (8, 64, 288, 71, 62, False, 64, True),
+        (12, 64, 512, 71, 62, False, 64, True),
+        (8, 32, 272, 67, 31, False, 32, True),
+    )
+    for tag, m, k, n, active, use_half, tile, packed in macro_cases:
+        source = witness(
+            tag, m, k, n, active, use_half, macro_rows=tile, vulkan=False, use_packed=packed
+        )
+        declaration, body = source.strip().split("\n", 1)
+        declarations.add(declaration)
+        sources.append(body)
+    for tag, m, k, n, active in ((8, 32, 256, 257, 18), (8, 33, 288, 258, 0), (12, 32, 256, 257, 18)):
+        source = witness(
+            tag, m, k, n, active, False, vulkan=False, use_packed=True, staged=True
+        )
+        declaration, body = source.strip().split("\n", 1)
+        declarations.add(declaration)
+        sources.append(body)
+    for tag, m, k, n, active in (
+        (8, 129, 128, 69, 110),
+        (8, 256, 256, 256, 250),
+        (8, 17, 128, 65, 15),
+        (12, 64, 256, 128, 64),
+        (8, 32, 288, 65, 31),
+    ):
+        sources.append(matrix_witness(tag, m, k, n, active))
+    return "\n".join([*sorted(declarations), *sources, ""])
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 3:
+    if len(sys.argv) == 3 and sys.argv[2] == "wave64":
+        Path(sys.argv[1]).write_text(wave64_witnesses())
+    elif len(sys.argv) == 3:
         for name, vulkan in zip(sys.argv[1:], (False, True), strict=True):
             Path(name).write_text(
                 macro_witnesses(vulkan=vulkan) + gated_witnesses(vulkan)
