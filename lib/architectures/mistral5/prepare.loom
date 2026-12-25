@@ -20,6 +20,12 @@ func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
 
 func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
 
+func.decl import("prepare") @parameter(%stage: i32, %binding: i32, %input: i32, %source: i32, %policy: buffer)
+
+func.decl @loom_port.config.weight_source(%primary: buffer) -> (i32)
+
+global.rodata.def @mistral5.mtp_weight_policy = bytes("776569676874732e6c6f6f6d")
+
 template.decl @ordinary.bind_options(%stage: i32, %options: buffer)
 
 func.def @mistral5.option_key_equal(%json: buffer, %begin: i64, %length: i64, %key: buffer) -> (i1) {
@@ -210,6 +216,11 @@ template.def<@ordinary.prepare_draft> priority(10) @mistral5.prepare_draft(%stat
     %depth64 = scalar.extui %draft_depth : i32 to i64
     func.call @config_i64(%propose_stage, %depth_key, %depth64) : (i32, buffer, i64)
     func.call @config_i64(%accept_stage, %depth_key, %depth64) : (i32, buffer, i64)
+    // Bind the target weight root to the verification/acceptance stage so its
+    // numerical producer executes the same trunk and head as target epochs.
+    %policy = global.load @mistral5.mtp_weight_policy : buffer
+    %registered_source = func.call @loom_port.config.weight_source(%weights) : (buffer) -> (i32)
+    func.call @parameter(%accept_stage, %zero32, %zero32, %registered_source, %policy) : (i32, i32, i32, i32, buffer)
     %propose_entry = buffer.view %state[%propose_origin] : buffer -> view<1xi32>
     %depth_entry = buffer.view %state[%depth_origin] : buffer -> view<1xi32>
     view.store %propose_stage, %propose_entry[0] : i32, view<1xi32>

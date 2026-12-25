@@ -10,6 +10,8 @@ func.decl @generation.full_packet_transfers(%metadata: buffer, %tokens: buffer) 
 
 func.decl import("runner") @execute_6(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>) -> (i64)
 
+func.decl import("runner") @execute_7(%stage: i32, %b0: ptr<@HalBuffer>, %b1: ptr<@HalBuffer>, %b2: ptr<@HalBuffer>, %b3: ptr<@HalBuffer>, %b4: ptr<@HalBuffer>, %b5: ptr<@HalBuffer>, %b6: ptr<@HalBuffer>) -> (i64)
+
 func.decl import("runner") @feedback(%slot: i32, %source: ptr<@HalBuffer>, %offset: i64, %length: i64) -> (i64)
 
 func.decl @loom_port.request.check(%condition: i1)
@@ -128,7 +130,9 @@ func.def @mistral5_control.encode_epoch(%control_state: buffer, %plan: buffer, %
     %source_value = index.cast %input_begin : i32 to index
     %source_offset = index.scale %source_value, %four : index, offset -> offset
     scf.if %proposes {
-      %dest_offset = index.scale %is, %four : index, offset -> offset
+      %row_value = index.cast %row : i32 to index
+      %row_bounded = index.assume %row_value [range(%row_value, 0, 15)] : index
+      %dest_offset = index.scale %row_bounded, %four : index, offset -> offset
       buffer.copy %inputs[%source_offset], %tokens[%dest_offset], %four
     } else {
       %span_extent = index.cast %span_inputs : i32 to index
@@ -311,25 +315,28 @@ template.def<@ordinary.speculation_epoch> priority(10) @mistral5.speculation_epo
     %no_next_media = scalar.cmpi eq, %next_media_count, %zero32 : i32
     %spans_ok0 = scalar.cmpi sge, %span_count, %one32 : i32
     %spans_ok1 = scalar.cmpi sle, %span_count, %sixteen32 : i32
+    %single_span = scalar.cmpi eq, %span_count, %one32 : i32
     %spans_ok = scalar.andi %spans_ok0, %spans_ok1 : i1
+    %batch_ok = scalar.andi %spans_ok, %single_span : i1
     %ok0 = scalar.andi %no_next_span, %no_next_load : i1
     %ok1 = scalar.andi %no_first_media, %no_next_media : i1
     %ok2 = scalar.andi %ok0, %ok1 : i1
-    %valid = scalar.andi %ok2, %spans_ok : i1
+    %valid = scalar.andi %ok2, %batch_ok : i1
     func.call @loom_port.request.check(%valid) : (i1)
     %propose_origin = index.constant 64 : offset
     %propose_view = buffer.view %control_state[%propose_origin] : buffer -> view<1xi32>
     %propose_stage = view.load %propose_view[0] : view<1xi32> -> i32
     %accept_stage = scalar.addi %propose_stage, %one32 : i32
     %proposed = func.call @execute_6(%propose_stage, %residual, %metadata, %origins, %state, %tokens, %committed) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
-    %accepted = func.call @execute_6(%accept_stage, %residual, %metadata, %draft_cache, %draft_origins, %committed, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+    %accepted = func.call @execute_7(%accept_stage, %residual, %metadata, %origins, %state, %tokens, %committed, %results) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
     %counts_length = scalar.constant 64 : i64
     %tokens_length = scalar.constant 1024 : i64
     %counts_slot = scalar.constant 1 : i32
     %tokens_slot = scalar.constant 2 : i32
     %zero64 = scalar.constant 0 : i64
+    %token_bank_offset = scalar.constant 64 : i64
     %counts_feedback = func.call @feedback(%counts_slot, %results, %zero64, %counts_length) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
-    %tokens_feedback = func.call @feedback(%tokens_slot, %draft_cache, %zero64, %tokens_length) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
+    %tokens_feedback = func.call @feedback(%tokens_slot, %results, %token_bank_offset, %tokens_length) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
     %yes = scalar.constant true : i1
     scf.yield %yes, %accepted : i1, i64
   } else {

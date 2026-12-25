@@ -35,6 +35,8 @@ config.decl @loom_port.model.output_weight_bytes : index
 
 config.decl @loom_port.serving.token_capacity : index
 
+config.decl @loom_port.serving.recurrent_origin : offset
+
 // Multi-device serving options: deployment choices override all four fields
 // on every prepared stage; generated facts seed single-rank defaults.
 config.decl @loom_port.serving.rank : index

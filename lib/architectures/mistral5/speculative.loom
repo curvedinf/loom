@@ -1,30 +1,116 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 // Package stage seams for the Mistral5 drafter proposal and greedy
-// acceptance-vector kernels. Preparation configures @mistral5.mtp.depth on
-// each stage; the command bodies stay independent of host configuration.
+// verification/acceptance. Preparation configures @mistral5.mtp.depth on each
+// stage; the command bodies stay independent of host configuration.
 config.decl @mistral5.mtp.depth : index
+
+func.decl pure @loom_port.model.output_policy() -> (index)
+
+command.decl @loom_port.model.trunk(%rows: index) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %row_table: buffer, %state: buffer, %ids: buffer)
+
+template.decl @llm.output.last_greedy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
 
 kernel.decl @mistral5.propose_repeat_anchor(%rows: index, %drafts: index) launch(%rows_arg: index, %drafts_arg: index, %anchor: buffer, %drafts_out: buffer)
 
 kernel.decl @mistral5.accept_greedy_vector(%rows: index, %candidates: index) launch(%rows_arg: index, %candidates_arg: index, %target: buffer, %drafts: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %accepted_offsets: buffer)
 
+kernel.decl @mistral5.verify_prepare() launch(%depth_arg: index, %shadow_origin: offset, %paged: i1, %epoch: buffer, %origins: buffer, %tokens: buffer, %committed: buffer, %verify_meta: buffer, %replay_meta: buffer, %local_rows: buffer, %seq_ids: buffer, %pred_control: buffer, %map_origin: offset, %map_words: index)
+
+kernel.decl @mistral5.verify_store_prediction() launch(%pred_token: buffer, %target_preds: buffer, %slot_arg: index)
+
+kernel.decl @mistral5.verify_accept_prepare() launch(%depth_arg: index, %epoch: buffer, %committed: buffer, %draft_row: buffer, %accepted_count: buffer, %accepted_offsets: buffer)
+
+kernel.decl @mistral5.verify_replay_plan() launch(%depth_arg: index, %epoch: buffer, %origins: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %results: buffer, %replay_meta: buffer, %local_rows: buffer)
+
 // Proposal stage: expand up to 16 compact row anchors into depth draft slots.
-// The anchor packet is compacted by the draft package encoder into ids[0..n).
+// Anchors are addressed by resident row in the compact token packet.
 command.def public @mistral5_mtp_propose() launch(%residual: buffer, %epoch: buffer, %origins: buffer, %state: buffer, %ids: buffer, %committed: buffer) {
   %rows = index.constant 16 : index
-  %depth = config.get @mistral5.mtp.depth : index
+  %depth_raw = config.get @mistral5.mtp.depth : index
+  %depth = index.assume %depth_raw [range(%depth_raw, 1, 16)] : index
   kernel.launch @mistral5.propose_repeat_anchor[%rows, %depth](%rows, %depth, %ids, %committed) : [index, index](index, index, buffer, buffer)
   command.return
 }
 
-// Acceptance-vector stage: compare target predictions against compact draft
-// slots and publish the accepted prefix plus one replacement token per row.
-// Target predictions are expected in the residual packet supplied by the
-// verification producer; accepted tokens and offsets use dedicated buffers.
-command.def public @mistral5_mtp_accept() launch(%predictions: buffer, %epoch: buffer, %accepted_tokens: buffer, %accepted_offsets: buffer, %drafts: buffer, %accepted_counts: buffer) {
-  %rows = index.constant 16 : index
-  %candidates = config.get @mistral5.mtp.depth : index
-  kernel.launch @mistral5.accept_greedy_vector[%rows, %candidates](%rows, %candidates, %predictions, %drafts, %accepted_counts, %accepted_tokens, %accepted_offsets) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+// Verification producer and acceptance stage for one speculative span.
+// Pass 1 writes the GDP recurrent state into the reserved shadow region while
+// the real committed state remains untouched. Target predictions are read from
+// the shared trunk for every candidate position, greedy acceptance selects the
+// longest matched draft prefix, and pass 2 replays only the admitted prefix
+// into the committed state before publishing counts and tokens.
+command.def public @mistral5_mtp_accept() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %origins: buffer, %state: buffer, %tokens: buffer, %committed: buffer, %results: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %sixteen = index.constant 16 : index
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %minus_one32 = scalar.constant -1 : i32
+  %true = scalar.constant true : i1
+  %false = scalar.constant false : i1
+
+  %depth_raw = config.get @mistral5.mtp.depth : index
+  %depth = index.assume %depth_raw [range(%depth_raw, 1, 16)] : index
+  %width = index.add %depth, %one : index
+  %width32 = index.cast %width : index to i32
+  %rows_capacity = config.get @loom_port.serving.token_capacity : index
+  %hidden = config.get @loom_port.model.hidden_size : index
+  %vocab = config.get @loom_port.model.vocabulary_size : index
+  %weight_bytes = config.get @loom_port.model.output_weight_bytes : index
+  %output_tag = config.get @loom_port.model.output_tag : index
+  %policy = func.call pure @loom_port.model.output_policy() : () -> (index)
+  %gamma = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>
+  %weight = command.parameter %parameters, "output.weight" : view<[%weight_bytes]xi8>
+
+  %meta_bytes = index.constant 64 : offset
+  %context = config.get @loom_port.attention.cache_capacity : index
+  %pool = config.get @loom_port.attention.pool_capacity : index
+  %paged = index.cmp ne, %pool, %zero : index
+  %map_origin = config.get @loom_port.attention.map_origin : offset
+  %page_size = index.constant 64 : index
+  %page_bias = index.constant 63 : index
+  %padded_context = index.add %context, %page_bias : index
+  %map_words = index.div %padded_context, %page_size : index
+  %map_word_bytes = index.constant 4 : offset
+  %map_extent = index.scale %map_words, %map_word_bytes : index, offset -> offset
+  %map_bytes = index.add %map_origin, %map_extent : offset
+  %table_min = index.constant 512 : offset
+  %use_map = index.cmp ugt, %map_bytes, %table_min : offset
+  %table_bytes = scf.select %use_map, %map_bytes, %table_min : offset
+  %seq_bytes = index.constant 64 : offset
+  %control_bytes = index.constant 12 : offset
+  %word_bytes = index.constant 4 : offset
+  %verify_meta = buffer.alloca<global> align(256) %meta_bytes : buffer
+  %replay_meta = buffer.alloca<global> align(256) %meta_bytes : buffer
+  %local_rows = buffer.alloca<global> align(256) %table_bytes : buffer
+  %seq_ids = buffer.alloca<global> align(256) %seq_bytes : buffer
+  %target_preds = buffer.alloca<global> align(256) %seq_bytes : buffer
+  %draft_row = buffer.alloca<global> align(256) %seq_bytes : buffer
+  %accepted_tokens = buffer.alloca<global> align(256) %seq_bytes : buffer
+  %accepted_count = buffer.alloca<global> align(256) %word_bytes : buffer
+  %accepted_offsets = buffer.alloca<global> align(256) %word_bytes : buffer
+  %pred_control = buffer.alloca<global> align(256) %control_bytes : buffer
+  %pred_token = buffer.alloca<global> align(256) %word_bytes : buffer
+
+  %shadow_origin = config.get @loom_port.serving.recurrent_origin : offset
+  kernel.launch @mistral5.verify_prepare(%depth, %shadow_origin, %paged, %epoch, %origins, %tokens, %committed, %verify_meta, %replay_meta, %local_rows, %seq_ids, %pred_control, %map_origin, %map_words) : (index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, index)
+
+  // Pass 1: target forward over the full candidate window into shadow state.
+  command.launch @loom_port.model.trunk[%rows_capacity](%parameters, %residual, %verify_meta, %local_rows, %state, %seq_ids) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+
+  // Greedy target prediction for each position in the candidate window.
+  scf.for %j = [%zero to %width step %one] {
+    %js = index.assume %j [range(%j, 0, 15)] : index
+    template.apply<@llm.output.last_greedy>(%rows_capacity, %js, %origin, %hidden, %vocab, %weight_bytes, %policy, %output_tag, %residual, %pred_control, %gamma, %weight, %pred_token) : (index, index, offset, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%weight_bytes]xi8>, buffer)
+    kernel.launch @mistral5.verify_store_prediction(%pred_token, %target_preds, %js) : (buffer, buffer, index)
+  }
+
+  kernel.launch @mistral5.verify_accept_prepare(%depth, %epoch, %committed, %draft_row, %accepted_count, %accepted_offsets) : (index, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @mistral5.accept_greedy_vector[%one, %depth](%one, %depth, %target_preds, %draft_row, %accepted_count, %accepted_tokens, %accepted_offsets) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @mistral5.verify_replay_plan(%depth, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+  // Pass 2: replay the admitted prefix into the real committed state.
+  command.launch @loom_port.model.trunk[%rows_capacity](%parameters, %residual, %replay_meta, %local_rows, %state, %seq_ids) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }

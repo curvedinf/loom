@@ -782,6 +782,7 @@ ASSEMBLIES = [
             "//lib/kernels/embedding:ordinary_f32_sources",
             "//lib/kernels/mistral5:accept.loom",
             "//lib/kernels/mistral5:propose.loom",
+            "//lib/kernels/mistral5:verify.loom",
             "//lib/kernels/publication:epoch_two_stops.loom",
             "//lib/programs/mistral5:ffn_sources",
             "//lib/programs/mistral5:gdp_sources",

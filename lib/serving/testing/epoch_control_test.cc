@@ -49,6 +49,15 @@ constexpr Field kExecuteIn[] = {{IREE_VM_SCALAR_TYPE_I32, 0},
                                 {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0},
                                 {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0},
                                 {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0}};
+constexpr Field kExecute7In[] = {
+    {IREE_VM_SCALAR_TYPE_I32, 0},
+    {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0},
+    {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0},
+    {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0},
+    {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0},
+    {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0},
+    {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0},
+    {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_PTR, 0}};
 constexpr Field kCompletion[] = {{IREE_VM_SCALAR_TYPE_I64, 0}};
 // Canonical type order is independent of alphabetically ordered exports.
 const iree_vm_module_callable_type_declaration_t kRunnerTypes[] = {
@@ -59,9 +68,15 @@ const iree_vm_module_callable_type_declaration_t kRunnerTypes[] = {
     {{{kExecuteIn, 7, 1, 6, 0}, {kCompletion, 1, 1, 0, 0}},
      IREE_VM_CALLABLE_TYPE_FLAG_NONE,
      0,
+     0},
+    {{{kExecute7In, 8, 1, 7, 0}, {kCompletion, 1, 1, 0, 0}},
+     IREE_VM_CALLABLE_TYPE_FLAG_NONE,
+     0,
      0}};
 const iree_vm_module_export_declaration_t kRunnerExports[] = {
-    {IREE_SVL("execute_6"), 1, 0, 0}, {IREE_SVL("feedback"), 0, 1, 0}};
+    {IREE_SVL("execute_6"), 1, 0, 0},
+    {IREE_SVL("execute_7"), 2, 1, 0},
+    {IREE_SVL("feedback"), 0, 2, 0}};
 struct Runner {
   iree_vm_module_t module{};
   iree_vm_module_descriptor_t descriptor{};
@@ -71,6 +86,7 @@ struct Runner {
   int32_t stage = -1, slot = -1;
   int64_t offset = -1, length = -1;
   std::vector<int32_t> stages;
+  std::vector<uint32_t> execute_arities;
   std::vector<int32_t> feedback_slots;
   std::vector<int64_t> feedback_lengths;
   void Reset(bool execute = false, bool feedback = false) {
@@ -80,6 +96,7 @@ struct Runner {
     stage = slot = -1;
     offset = length = -1;
     stages.clear();
+    execute_arities.clear();
     feedback_slots.clear();
     feedback_lengths.clear();
   }
@@ -89,16 +106,19 @@ iree_status_t Start(iree_vm_module_t *module,
                     iree_vm_execution_outcome_t *outcome) {
   auto &runner = *reinterpret_cast<Runner *>(module);
   const auto &call = params->call;
-  if (params->function_ordinal == 0) {
+  if (params->function_ordinal == 0 || params->function_ordinal == 1) {
     ++runner.executes;
     runner.stage =
         static_cast<int32_t>(iree_vm_call_value_argument_load(&call, 0));
     runner.stages.push_back(runner.stage);
+    runner.execute_arities.push_back(params->function_ordinal == 0 ? 6 : 7);
     if (!runner.allow_execute)
-      return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
-                              "unexpected host execute_6");
+      return iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          params->function_ordinal == 0 ? "unexpected host execute_6"
+                                        : "unexpected host execute_7");
     iree_vm_call_value_result_store(&call, 0, 77);
-  } else if (params->function_ordinal == 1) {
+  } else if (params->function_ordinal == 2) {
     ++runner.feedbacks;
     runner.slot =
         static_cast<int32_t>(iree_vm_call_value_argument_load(&call, 0));
@@ -218,7 +238,7 @@ protected:
     runner_.descriptor = {IREE_SVL("runner"),
                           IREE_VM_MODULE_FLAG_LINKABLE,
                           {&hal_.buffer, 1},
-                          {2, 2, 0, 0, 2, 0, {6, 7, 0}},
+                          {3, 3, 0, 0, 3, 0, {8, 14, 0}},
                           0};
     ASSERT_TRUE(Ok(iree_vm_module_initialize(
         &kRunnerVtable, &runner_.descriptor, &runner_.module)));
@@ -788,6 +808,7 @@ TEST_P(EpochControlTest, Mistral5SpeculativeEpochDispatchesProposalAndAcceptance
   EXPECT_EQ(runner_.executes, 2);
   EXPECT_EQ(runner_.feedbacks, 2);
   EXPECT_EQ(runner_.stages, (std::vector<int32_t>{101, 102}));
+  EXPECT_EQ(runner_.execute_arities, (std::vector<uint32_t>{6, 7}));
   EXPECT_EQ(runner_.feedback_slots, (std::vector<int32_t>{1, 2}));
   EXPECT_EQ(runner_.feedback_lengths, (std::vector<int64_t>{64, 1024}));
 }

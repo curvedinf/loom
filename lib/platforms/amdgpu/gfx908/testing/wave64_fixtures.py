@@ -796,6 +796,133 @@ def experts_file(prep):
             "  kernel.launch @mistral5.accept_greedy_vector[%R, %D](%R, %D, %target, %draft_cache, %count, %tokens, %offsets) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)\n",
         )
     )
+    # Mistral5 verification packet transactions: prepare builds the shadow row
+    # table and candidate sequence, replay_plan applies credit truncation,
+    # publishes host results and restores the committed replay row origin.
+    words = lambda n, value: [value] * n
+    epoch = words(516, -77)
+    epoch[0], epoch[1], epoch[2] = 4, 1, 1
+    epoch[3], epoch[4], epoch[5], epoch[6], epoch[7] = 4, 17, 0, 2, -1
+    epoch[388] = 2  # output credit
+    epoch[515] = 99  # eos
+    origins = words(128, -7)
+    origins[16], origins[18], origins[20], origins[22] = 1000, 2000, 3000, 17
+    origins[17] = origins[19] = origins[21] = origins[23] = 0
+    tokens = words(16, -3)
+    tokens[2] = 42
+    committed = words(48, -4)
+    committed[6], committed[7], committed[8] = 7, 8, 9
+    local_rows = words(128, -9)
+    local_rows[16], local_rows[18], local_rows[20], local_rows[22] = 1000, 2000, 3000, 17
+    local_rows[17] = local_rows[19] = local_rows[21] = local_rows[23] = 0
+    seq_ids = words(16, -9)
+    seq_ids[0], seq_ids[1], seq_ids[2], seq_ids[3] = 42, 7, 8, 9
+    verify_meta = [4, 1, 1, 4, 17, 0, 2, -1, 0, 0, 0, 0, 0, 0, 0, 0]
+    pred_control = [1, 0, 0]
+    replay_meta = [2, 1, 1, 2, 17, 0, 2, -1, 0, 0, 0, 0, 0, 0, 0, 0]
+    results = words(512, -9)
+    for index in range(272):
+        results[index] = 0
+    results[0] = 1
+    results[16], results[17] = 7, 8
+    accepted_tokens = [7, 8, 9, 50] + words(12, -9)
+    lines.insert(
+        0,
+        "kernel.decl @mistral5.verify_prepare() launch(%depth_arg: index, %shadow_origin: offset, %paged: i1, %epoch: buffer, %origins: buffer, %tokens: buffer, %committed: buffer, %verify_meta: buffer, %replay_meta: buffer, %local_rows: buffer, %seq_ids: buffer, %pred_control: buffer, %map_origin: offset, %map_words: index)\n",
+    )
+    lines.insert(
+        0,
+        "kernel.decl @mistral5.verify_replay_plan() launch(%depth_arg: index, %epoch: buffer, %origins: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %results: buffer, %replay_meta: buffer, %local_rows: buffer)\n",
+    )
+    lines.append(
+        prep.scenario(
+            "gfx908.mtp_verify_transaction",
+            [
+                ("epoch", "i32", len(epoch), -77),
+                ("origins", "i32", len(origins), -7),
+                ("tokens", "i32", len(tokens), -3),
+                ("committed", "i32", len(committed), -4),
+                ("accepted_count", "i32", 1, -99),
+                ("accepted_tokens", "i32", 16, -9),
+                ("verify_meta", "i32", 16, -9),
+                ("replay_meta", "i32", 16, -9),
+                ("local_rows", "i32", 128, -9),
+                ("seq_ids", "i32", 16, -9),
+                ("pred_control", "i32", 3, -9),
+                ("results", "i32", 512, -9),
+            ],
+            {
+                "epoch": prep.bytes_of(epoch, "i"),
+                "origins": prep.bytes_of(origins, "i"),
+                "tokens": prep.bytes_of(tokens, "i"),
+                "committed": prep.bytes_of(committed, "i"),
+                "accepted_count": prep.bytes_of([2], "i"),
+                "accepted_tokens": prep.bytes_of(accepted_tokens, "i"),
+            },
+            {
+                "verify_meta": prep.bytes_of(verify_meta, "i"),
+                "replay_meta": prep.bytes_of(replay_meta, "i"),
+                "local_rows": prep.bytes_of(local_rows, "i"),
+                "seq_ids": prep.bytes_of(seq_ids, "i"),
+                "pred_control": prep.bytes_of(pred_control, "i"),
+                "results": prep.bytes_of(results, "i"),
+            },
+            "  %D = index.constant 3 : index\n"
+            "  %S = index.constant 256 : offset\n"
+            "  %M = index.constant 2048 : offset\n"
+            "  %W = index.constant 8 : index\n"
+            "  %P = scalar.constant false : i1\n"
+            "  kernel.launch @mistral5.verify_prepare(%D, %S, %P, %epoch, %origins, %tokens, %committed, %verify_meta, %replay_meta, %local_rows, %seq_ids, %pred_control, %M, %W) : (index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, index)\n"
+            "  kernel.launch @mistral5.verify_replay_plan(%D, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)\n",
+        )
+    )
+    # EOS truncation: the same accepted tokens stop at the second emitted
+    # token even though credit would allow all three candidates.
+    eos_epoch = list(epoch)
+    eos_epoch[388] = 4
+    eos_epoch[515] = 8
+    lines.append(
+        prep.scenario(
+            "gfx908.mtp_verify_eos_stop",
+            [
+                ("epoch", "i32", len(eos_epoch), -77),
+                ("origins", "i32", len(origins), -7),
+                ("tokens", "i32", len(tokens), -3),
+                ("committed", "i32", len(committed), -4),
+                ("accepted_count", "i32", 1, -99),
+                ("accepted_tokens", "i32", 16, -9),
+                ("verify_meta", "i32", 16, -9),
+                ("replay_meta", "i32", 16, -9),
+                ("local_rows", "i32", 128, -9),
+                ("seq_ids", "i32", 16, -9),
+                ("pred_control", "i32", 3, -9),
+                ("results", "i32", 512, -9),
+            ],
+            {
+                "epoch": prep.bytes_of(eos_epoch, "i"),
+                "origins": prep.bytes_of(origins, "i"),
+                "tokens": prep.bytes_of(tokens, "i"),
+                "committed": prep.bytes_of(committed, "i"),
+                "accepted_count": prep.bytes_of([2], "i"),
+                "accepted_tokens": prep.bytes_of(accepted_tokens, "i"),
+            },
+            {
+                "verify_meta": prep.bytes_of(verify_meta, "i"),
+                "replay_meta": prep.bytes_of(replay_meta, "i"),
+                "local_rows": prep.bytes_of(local_rows, "i"),
+                "seq_ids": prep.bytes_of(seq_ids, "i"),
+                "pred_control": prep.bytes_of(pred_control, "i"),
+                "results": prep.bytes_of(results, "i"),
+            },
+            "  %D = index.constant 3 : index\n"
+            "  %S = index.constant 256 : offset\n"
+            "  %M = index.constant 2048 : offset\n"
+            "  %W = index.constant 8 : index\n"
+            "  %P = scalar.constant false : i1\n"
+            "  kernel.launch @mistral5.verify_prepare(%D, %S, %P, %epoch, %origins, %tokens, %committed, %verify_meta, %replay_meta, %local_rows, %seq_ids, %pred_control, %M, %W) : (index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, index)\n"
+            "  kernel.launch @mistral5.verify_replay_plan(%D, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)\n",
+        )
+    )
     return "".join(lines)
 
 
