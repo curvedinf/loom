@@ -325,8 +325,7 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %expected_pool = index.cast %expected_pool_fact : index to i64
   %pool_matches = scalar.cmpi uge, %pool, %expected_pool : i64
   %bounded_profile0 = scalar.andi %context_matches, %prefill_matches : i1
-  %bounded_profile1 = scalar.andi %single_row, %pool_matches : i1
-  %bounded_profile2 = scalar.andi %bounded_profile0, %bounded_profile1 : i1
+  %bounded_profile2 = scalar.andi %bounded_profile0, %pool_matches : i1
   %after_mode = template.apply<@ordinary.recurrent_after_cache>() : () -> (i64)
   %after_enabled = scalar.cmpi ne, %after_mode, %zero64 : i64
   %pins_allowed = scalar.ori %no_pins, %after_enabled : i1

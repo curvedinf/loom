@@ -660,12 +660,12 @@ def experts_file(prep):
     # temperature scaling, top-p/top-k threshold and token publication.
     sampler_words = [0] * (2064 // 4)
     sampler_words[16 // 4] = 0  # descriptor position used as RNG nonce.
-    sampler_words[1556 // 4 + 0] = struct.unpack("<I", struct.pack("<f", 0.8))[0]
-    sampler_words[1556 // 4 + 1] = struct.unpack("<I", struct.pack("<f", 0.9))[0]
-    sampler_words[1556 // 4 + 2] = 1  # top_k
-    sampler_words[1556 // 4 + 3] = 0  # min_p
-    sampler_words[1556 // 4 + 4] = 1  # seed
-    sampler_words[1556 // 4 + 7] = 1  # sampling enabled
+    sampler_words[1804 // 4 + 0] = struct.unpack("<I", struct.pack("<f", 0.8))[0]
+    sampler_words[1804 // 4 + 1] = struct.unpack("<I", struct.pack("<f", 0.9))[0]
+    sampler_words[1804 // 4 + 2] = 1  # top_k
+    sampler_words[1804 // 4 + 3] = 0  # min_p
+    sampler_words[1804 // 4 + 4] = 1  # seed
+    sampler_words[1804 // 4 + 7] = 1  # sampling enabled
     sampler_logits = [-4.0] * 32
     sampler_logits[7] = 2.0
     sampler_logits[11] = 1.5

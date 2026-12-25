@@ -52,20 +52,23 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
   %no_first_media = scalar.cmpi eq, %first_media_count, %zero32 : i32
   %no_next_media = scalar.cmpi eq, %next_media_count, %zero32 : i32
   %no_media = scalar.andi %no_first_media, %no_next_media : i1
-  %single = scalar.cmpi eq, %first_count, %one32 : i32
-  %ordinary = scalar.andi %no_next, %single : i1
+  %thirtytwo32 = scalar.constant 32 : i32
+  %count_positive = scalar.cmpi sge, %first_count, %one32 : i32
+  %count_bounded = scalar.cmpi sle, %first_count, %thirtytwo32 : i32
+  %count_valid = scalar.andi %count_positive, %count_bounded : i1
+  %ordinary = scalar.andi %no_next, %count_valid : i1
   %valid = scalar.andi %ordinary, %no_media : i1
   func.call @loom_port.request.check(%valid) : (i1)
   %bytes = buffer.length %tokens
   buffer.fill %zero32, %tokens[%origin], %bytes : i32
-  %bounded = scalar.assume %first_count [range(%first_count, 1, 1)] : i32
+  %bounded = scalar.assume %first_count [range(%first_count, 1, 32)] : i32
   %count = index.cast %bounded : i32 to index
   %outputs = func.call @loom_port.request.encode_ordinary_plan(%plan, %inputs, %count, %zero, %metadata, %origin, %tokens, %origin) : (buffer, buffer, index, index, buffer, offset, buffer, offset) -> (i32)
   %eos_origin = index.constant 2060 : offset
   %terminal = buffer.view %metadata[%eos_origin] : buffer -> view<1xi32>
   view.store %eos, %terminal[0] : i32, view<1xi32>
   %sample_origin = index.constant 44 : offset
-  %sample_dest = index.constant 1556 : offset
+  %sample_dest = index.constant 1804 : offset
   %sample_bytes = index.constant 32 : offset
   %sample_required = index.constant 76 : offset
   %control_bytes = buffer.length %control_state
@@ -91,7 +94,7 @@ func.def public @publish_epoch(%control_state: buffer, %plan: buffer, %media_pla
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   func.call @loom_port.request.begin_ordinary_publication(%count, %first_media_count, %next_media_count, %verified, %continues, %next_speculative, %proposal_counts, %progress) : (i32, i32, i32, i32, i32, buffer, buffer, buffer)
-  %bounded = scalar.assume %count [range(%count, 1, 1)] : i32
+  %bounded = scalar.assume %count [range(%count, 1, 32)] : i32
   %extent = index.cast %bounded : i32 to index
   %requests = buffer.view %plan[%origin] : buffer -> view<32x9xi32>
   %ordinary_ids = buffer.view %ordinary[%origin] : buffer -> view<16xi32>

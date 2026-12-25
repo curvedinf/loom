@@ -529,8 +529,8 @@ TEST_P(EpochControlTest, ActualRequireEnforcesOrdinaryHostContract) {
   expected_rows[1] = 768;
   expected_rows[3] = 11;
   EXPECT_EQ(rows, expected_rows);
-  Reject(EncodeState(2, 0, &rows));
-  Reject(EncodeState(1, 1, &rows));
+  ASSERT_TRUE(Ok(EncodeState(2, 0, &rows)));
+  Reject(EncodeState(1, 16, &rows));
   const int32_t terminal = GetParam().family == Family::kGemma ? 106 : 93;
   const std::array<int32_t, 8> encode = {1, 0, 3, 0, 0, 8, 8, terminal};
   ASSERT_TRUE(Ok(Encode(encode)));
@@ -540,12 +540,12 @@ TEST_P(EpochControlTest, ActualRequireEnforcesOrdinaryHostContract) {
   stops = {1, 72, 0, 0, 0};
   Reject(Encode(encode, 0, 1, 0, &stops));
   for (const auto &change : std::vector<std::pair<size_t, int32_t>>{
-           {0, 2}, {1, 1}, {3, 1}, {4, 1}}) {
+           {0, 0}, {0, 33}, {1, 1}, {3, 1}, {4, 1}}) {
     auto bad = encode;
     bad[change.first] = change.second;
     Reject(Encode(bad));
   }
-  Reject(Encode(encode, 1));
+  Reject(Encode(encode, 16));
   Reject(Encode(encode, 0, 2));
   Reject(Encode(encode, 0, 4));
   Reject(Encode(encode, 0, 1, 1));
@@ -554,7 +554,7 @@ TEST_P(EpochControlTest, ActualRequireEnforcesOrdinaryHostContract) {
   ASSERT_TRUE(Ok(Publish(publish, 0)));
   for (size_t i = 0; i < publish.size(); ++i) {
     auto bad = publish;
-    bad[i] = i == 0 ? 2 : 1;
+    bad[i] = i == 0 ? 33 : 1;
     Reject(Publish(bad));
   }
   if (GetParam().family == Family::kGemma) {
@@ -606,7 +606,8 @@ TEST_P(EpochControlTest, ActualRequireEnforcesOrdinaryHostContract) {
                                                                     {0, 9},
                                                                     {1, 1},
                                                                     {2, 1},
-                                                                    {3, 2},
+                                                                    {3, 0},
+                                                                    {3, 33},
                                                                     {4, 2},
                                                                     {4, -1},
                                                                     {5, 1},

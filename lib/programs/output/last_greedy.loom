@@ -45,8 +45,8 @@ template.def<@llm.output.last_greedy> @llm_output_last_greedy(%capacity: index, 
   %normalized_bytes = index.scale %hidden, %word : index, offset -> offset
   %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
   template.apply<@llm.output.norm_last>(%capacity, %begin, %origin, %hidden, %control, %input, %gamma, %normalized) : (index, index, offset, index, buffer, buffer, view<[%hidden]xf32>, buffer)
-  %params_origin = index.constant 1556 : offset
-  %sample_bytes = index.constant 1588 : offset
+  %params_origin = index.constant 1804 : offset
+  %sample_bytes = index.constant 1836 : offset
   %control_bytes = buffer.length %control
   %has_params = index.cmp uge, %control_bytes, %sample_bytes : offset
   %flag = scf.if %has_params -> (i32) {
@@ -152,7 +152,7 @@ kernel.def @llm.output.sample_logits_f32(%vocab: index) {
 } launch(%vocab_arg: index, %logits: buffer, %control: buffer, %token: buffer) {
   %vocab = index.assume %vocab_arg [range(%vocab_arg, 1, 262208)] : index
   %origin = index.constant 0 : offset
-  %params_origin = index.constant 1556 : offset
+  %params_origin = index.constant 1804 : offset
   %position_origin = index.constant 16 : offset
   %threads = index.constant 256 : index
   %tid0 = kernel.workitem.id<x> : index

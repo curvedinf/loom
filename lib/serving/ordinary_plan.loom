@@ -10,19 +10,26 @@ func.def inline @loom_port.request.encode_ordinary_state(%bindings: buffer, %cou
   %origin = index.constant 0 : offset
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
+  %zero32 = scalar.constant 0 : i32
   %one32 = scalar.constant 1 : i32
-  %single = scalar.cmpi eq, %count, %one32 : i32
-  func.call @loom_port.request.check(%single) : (i1)
-  %bounded_count = scalar.assume %count [range(%count, 1, 1)] : i32
+  %sixteen32 = scalar.constant 16 : i32
+  %zero64 = scalar.constant 0 : i64
+  %fifteen64 = scalar.constant 15 : i64
+  %one_ok = scalar.cmpi sge, %count, %zero32 : i32
+  %many_ok = scalar.cmpi sle, %count, %sixteen32 : i32
+  %valid_count = scalar.andi %one_ok, %many_ok : i1
+  func.call @loom_port.request.check(%valid_count) : (i1)
+  %bounded_count = scalar.assume %count [range(%count, 0, 16)] : i32
   %length = index.cast %bounded_count : i32 to index
   %records = buffer.view %bindings[%origin] : buffer -> view<16x4xi64>
   %rows = buffer.view %origins[%origin] : buffer -> view<16x4xi64>
   scf.for %i = [%zero to %length step %one] {
     %row_word = view.load %records[%i, 0] : view<16x4xi64> -> i64
-    %zero64 = scalar.constant 0 : i64
-    %resident_zero = scalar.cmpi eq, %row_word, %zero64 : i64
-    func.call @loom_port.request.check(%resident_zero) : (i1)
-    %bounded_row = scalar.assume %row_word [range(%row_word, 0, 0)] : i64
+    %row_nonneg = scalar.cmpi sge, %row_word, %zero64 : i64
+    %row_bounded = scalar.cmpi sle, %row_word, %fifteen64 : i64
+    %row_valid = scalar.andi %row_nonneg, %row_bounded : i1
+    func.call @loom_port.request.check(%row_valid) : (i1)
+    %bounded_row = scalar.assume %row_word [range(%row_word, 0, 15)] : i64
     %row = index.cast %bounded_row : i64 to index
     %read = view.load %records[%i, 1] : view<16x4xi64> -> i64
     %write = view.load %records[%i, 2] : view<16x4xi64> -> i64
@@ -52,14 +59,19 @@ func.def @loom_port.request.encode_ordinary_plan(%plan: buffer, %inputs: buffer,
   %zero32 = scalar.constant 0 : i32
   %one32 = scalar.constant 1 : i32
   %two32 = scalar.constant 2 : i32
+  %fifteen32 = scalar.constant 15 : i32
   %absent = scalar.constant -1 : i32
-  %bounded_count = index.assume %count [range(%count, 1, 1)] : index
+  %bounded_count = index.assume %count [range(%count, 1, 32)] : index
   %token_count, %output_count = scf.for %i = [%zero to %bounded_count step %one](%cursor = %zero32 : i32, %outputs = %zero32 : i32) -> (i32, i32) {
     %record_value = index.add %first, %i : index
     %record = index.assume %record_value [range(%record_value, 0, 31)] : index
     %length = view.load %requests[%record, 0] : view<32x9xi32> -> i32
     %position = view.load %requests[%record, 1] : view<32x9xi32> -> i32
     %row = view.load %requests[%record, 3] : view<32x9xi32> -> i32
+    %row_lo = scalar.cmpi sge, %row, %zero32 : i32
+    %row_hi = scalar.cmpi sle, %row, %fifteen32 : i32
+    %row_valid = scalar.andi %row_lo, %row_hi : i1
+    func.call @loom_port.request.check(%row_valid) : (i1)
     %input_begin = view.load %requests[%record, 4] : view<32x9xi32> -> i32
     %input_count = view.load %requests[%record, 5] : view<32x9xi32> -> i32
     %flags = view.load %requests[%record, 6] : view<32x9xi32> -> i32
@@ -124,9 +136,12 @@ func.def inline @loom_port.request.begin_ordinary_publication(%count: i32, %firs
   %origin = index.constant 0 : offset
   %no_verified = scalar.cmpi eq, %verified, %zero32 : i32
   %no_next = scalar.cmpi eq, %continues, %zero32 : i32
-  %single = scalar.cmpi eq, %count, %one32 : i32
+  %thirtytwo32 = scalar.constant 32 : i32
+  %count_positive = scalar.cmpi sge, %count, %one32 : i32
+  %count_bounded = scalar.cmpi sle, %count, %thirtytwo32 : i32
+  %count_valid = scalar.andi %count_positive, %count_bounded : i1
   %ordinary_mode = scalar.andi %no_verified, %no_next : i1
-  %ordinary_single = scalar.andi %ordinary_mode, %single : i1
+  %ordinary_single = scalar.andi %ordinary_mode, %count_valid : i1
   %no_first_media = scalar.cmpi eq, %first_media_count, %zero32 : i32
   %no_next_media = scalar.cmpi eq, %next_media_count, %zero32 : i32
   %no_media = scalar.andi %no_first_media, %no_next_media : i1
@@ -152,8 +167,11 @@ func.def inline @loom_port.request.require_ordinary_epoch(%control_state: buffer
   %no_next_span = scalar.cmpi eq, %next_span_count, %zero : i32
   %no_next_workload = scalar.cmpi eq, %next_workload, %zero : i32
   %no_next_proposal = scalar.cmpi eq, %next_proposes, %zero : i32
-  %one_span = scalar.cmpi eq, %span_count, %one : i32
-  %outputs_fit = scalar.cmpi ule, %output_count, %one : i32
+  %thirtytwo = scalar.constant 32 : i32
+  %span_positive = scalar.cmpi sge, %span_count, %one : i32
+  %span_bounded = scalar.cmpi sle, %span_count, %thirtytwo : i32
+  %one_span = scalar.andi %span_positive, %span_bounded : i1
+  %outputs_fit = scalar.cmpi ule, %output_count, %span_count : i32
   %first_text = scalar.cmpi eq, %first_media_count, %zero : i32
   %next_text = scalar.cmpi eq, %next_media_count, %zero : i32
   %ordinary = scalar.andi %no_proposal, %no_verify : i1
