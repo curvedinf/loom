@@ -3,6 +3,8 @@
 // Non-gated clamped-ReLU-squared experts. The projection provider owns the
 // stored codec; this composition owns routing-slot order and weighted combine.
 
+target.decl @llm.platform.target.wave32
+
 func.decl pure @llm.experts.relu2_bf16(%value: f32) -> (f32)
 
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
@@ -12,6 +14,69 @@ template.decl @llm.ffn.grouped_generic.relu2_products(%C: index, %D: index, %F: 
 kernel.decl @llm.experts.group64_scatter_large(%M: index, %G: index, %N: index, %T: index, %minimum: index, %selection_count: view<3xi32>) launch(%M_arg: index, %G_arg: index, %N_arg: index, %T_arg: index, %count: buffer, %forward: buffer, %grouped: buffer, %output: buffer)
 
 kernel.decl @llm.routing.weighted_topk(%tokens: index, %width: index, %top: index) launch(%tokens_arg: index, %width_arg: index, %top_arg: index, %count: buffer, %ys: buffer, %wts: buffer, %y: buffer)
+
+// Fuses grouped-product scatter and weighted top-k combine in one dispatch.
+// Each workgroup owns one latent row and folds the forward group map in the
+// same slot order as scatter followed by weighted_topk.
+kernel.def target(@llm.platform.target.wave32) @llm.ffn.latent_grouped_weighted_topk(%C: index, %G: index, %L: index, %T: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%C, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%C_arg: index, %G_arg: index, %L_arg: index, %T_arg: index, %count: buffer, %forward: buffer, %grouped: buffer, %weights: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %zero32 = scalar.constant 0 : i32
+  %one = index.constant 1 : index
+  %eight = index.constant 8 : index
+  %origin = index.constant 0 : offset
+  %rows = index.assume %C_arg [range(%C_arg, 1, 512)] : index
+  %grouped_rows = index.assume %G_arg [range(%G_arg, 1, 37376)] : index
+  %width = index.assume %L_arg [range(%L_arg, 8, 8192), multiple_of(%L_arg, 8)] : index
+  %top = index.assume %T_arg [range(%T_arg, 1, 16)] : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %thread0 = kernel.workitem.id<x> : index
+  %thread = index.assume %thread0 [range(%thread0, 0, 127)] : index
+  %channel = index.mul %thread, %eight : index
+  %last = index.sub %width, %eight : index
+  %fits = index.cmp ule, %channel, %last : index
+  scf.if %fits {
+    %ch = index.assume %channel [lt(%channel, %width)] : index
+    %active = func.call @llm.experts.active(%rows, %one, %row, %count) : (index, index, index, buffer) -> (i1)
+    %sum = scf.if %active -> (vector<8xf32>) {
+      %initial = vector.splatf 0.0 : vector<8xf32>
+      %map = buffer.view %forward[%origin] : buffer -> view<[%rows]x[%top]xi32>
+      %expert = buffer.view %grouped[%origin] : buffer -> view<[%grouped_rows]x[%width]xf32>
+      %routing = buffer.view %weights[%origin] : buffer -> view<[%rows]x[%top]xf32>
+      %combined = scf.for %slot = [%zero to %top step %one](%acc = %initial : vector<8xf32>) -> (vector<8xf32>) unroll {
+        %slot_safe = index.assume %slot [lt(%slot, %top)] : index
+        %mapped = view.load %map[%row, %slot_safe] : view<[%rows]x[%top]xi32> -> i32
+        %nonnegative = scalar.cmpi sge, %mapped, %zero32 : i32
+        %group = index.cast %mapped : i32 to index
+        %inside = index.cmp ult, %group, %grouped_rows : index
+        %valid = scalar.andi %nonnegative, %inside : i1
+        %x = scf.if %valid -> (vector<8xf32>) {
+          %g = index.assume %group [lt(%group, %grouped_rows)] : index
+          %loaded = vector.load %expert[%g, %ch] : view<[%grouped_rows]x[%width]xf32> -> vector<8xf32>
+          scf.yield %loaded : vector<8xf32>
+        } else {
+          %zeros = vector.splatf 0.0 : vector<8xf32>
+          scf.yield %zeros : vector<8xf32>
+        }
+        %w = view.load %routing[%row, %slot_safe] : view<[%rows]x[%top]xf32> -> f32
+        %wide = vector.splat %w : vector<8xf32>
+        %next = vector.fmaf %wide, %x, %acc : vector<8xf32>
+        scf.yield %next : vector<8xf32>
+      }
+      scf.yield %combined : vector<8xf32>
+    } else {
+      %zeros = vector.splatf 0.0 : vector<8xf32>
+      scf.yield %zeros : vector<8xf32>
+    }
+    %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%width]xf32>
+    vector.store %sum, %out[%row, %ch] : vector<8xf32>, view<[%rows]x[%width]xf32>
+  }
+  kernel.return
+}
 
 kernel.def @llm.ffn.relu2_bf16_rows(%rows: index, %width: index, %repeat: index) {
   %one = index.constant 1 : index
@@ -43,12 +108,6 @@ template.decl @llm.ffn.latent_relu2_selected(%C: index, %D: index, %F: index, %X
 template.def<@llm.ffn.latent_relu2_selected> @llm_ffn_latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>) where [range(%C, 1, 512), range(%D, 256, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64), range(%X, 16, 512), eq(%T, 10)] {
   %minimum = index.constant 0 : index
   %G, %forward, %grouped = template.apply<@llm.ffn.grouped_generic.relu2_products>(%C, %D, %F, %X, %expert_offset, %T, %up_tag, %down_tag, %UB, %DB, %minimum, %count, %ids, %input, %up, %down) : (index, index, index, index, index, index, index, index, index, index, index, view<3xi32>, view<[%C]x[%T]xi32>, view<[%C]x[%D]xf32>, view<[%UB]xi8>, view<[%DB]xi8>) -> (index, buffer, buffer)
-  %word = index.constant 4 : offset
-  %slot_elements0 = index.mul %C, %T : index
-  %slot_elements = index.mul %slot_elements0, %D : index
-  %slot_bytes = index.scale %slot_elements, %word : index, offset -> offset
-  %slots = buffer.alloca<global> align(256) %slot_bytes : buffer
-  kernel.launch @llm.experts.group64_scatter_large[%C, %G, %D, %T, %minimum, %count](%C, %G, %D, %T, %count, %forward, %grouped, %slots) : [index, index, index, index, index, view<3xi32>](index, index, index, index, view<3xi32>, buffer, buffer, buffer)
-  kernel.launch @llm.routing.weighted_topk[%C, %D, %T](%C, %D, %T, %count, %slots, %weights, %output) : [index, index, index](index, index, index, view<3xi32>, buffer, view<[%C]x[%T]xf32>, view<[%C]x[%D]xf32>)
+  kernel.launch @llm.ffn.latent_grouped_weighted_topk[%C, %G, %D, %T](%C, %G, %D, %T, %count, %forward, %grouped, %weights, %output) : [index, index, index, index](index, index, index, index, view<3xi32>, buffer, buffer, view<[%C]x[%T]xf32>, view<[%C]x[%D]xf32>)
   template.return
 }

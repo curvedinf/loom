@@ -602,6 +602,59 @@ def experts_file(prep):
             tolerances={"output": (1e-5, 1e-5)},
         )
     )
+    # Direct regression for the fused latent-expert weighted combine used by
+    # Mistral5 latent_relu2_selected on gfx908: read grouped rows through the
+    # forward map in slot order, emit zero for an inactive token.
+    C_latent, G_latent, L_latent, T_latent = 2, 64, 16, 3
+    assignments = C_latent * T_latent
+    forward = [5, 17, 63, 0, -1, 30]
+    forward_left = forward[:assignments]
+    weights = [(row * 7 + slot + 1) / 32.0 for row in range(C_latent) for slot in range(T_latent)]
+    grouped = [((row * 13 + ch * 3) % 29 - 14) / 8.0 for row in range(G_latent) for ch in range(L_latent)]
+    latent_output = []
+    for row in range(C_latent):
+        for ch in range(L_latent):
+            if row >= 1:
+                latent_output.append(0.0)
+                continue
+            acc = 0.0
+            for slot in range(T_latent):
+                group = forward_left[row * T_latent + slot]
+                if 0 <= group < G_latent:
+                    acc += (weights[row * T_latent + slot] * grouped[group * L_latent + ch])
+            latent_output.append(f32(acc))
+    lines.insert(
+        0,
+        "kernel.decl @llm.ffn.latent_grouped_weighted_topk(%C: index, %G: index, %L: index, %T: index) launch(%C_arg: index, %G_arg: index, %L_arg: index, %T_arg: index, %count: buffer, %forward: buffer, %grouped: buffer, %weights: buffer, %output: buffer)\n",
+    )
+    latent_command = f"""  %C = index.constant {C_latent} : index
+  %G = index.constant {G_latent} : index
+  %L = index.constant {L_latent} : index
+  %T = index.constant {T_latent} : index
+  kernel.launch @llm.ffn.latent_grouped_weighted_topk[%C, %G, %L, %T](%C, %G, %L, %T, %count, %forward, %grouped, %weights, %output) : [index, index, index, index](index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+"""
+    lines.append(
+        prep.scenario(
+            "gfx908.latent_grouped_weighted_topk",
+            [
+                ("count", "i32", 3, -99),
+                ("forward", "i32", assignments, -99),
+                ("grouped", "f32", G_latent * L_latent, -777.0),
+                ("weights", "f32", assignments, -777.0),
+                ("output", "f32", C_latent * L_latent, -991.0),
+            ],
+            {
+                "count": prep.bytes_of([1, 0, 0], "i"),
+                "forward": prep.bytes_of(forward_left, "i"),
+                "grouped": prep.bytes_of(grouped, "f"),
+                "weights": prep.bytes_of(weights, "f"),
+            },
+            {"output": prep.bytes_of(latent_output, "f")},
+            latent_command,
+            approximate=("output",),
+            tolerances={"output": (2e-5, 2e-5)},
+        )
+    )
     return "".join(lines)
 
 

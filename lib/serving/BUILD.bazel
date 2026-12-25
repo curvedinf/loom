@@ -13,6 +13,7 @@ exports_files([
     "model_config.loom",
     "greedy.loom",
     "greedy_defaults.loom",
+    "sampling.loom",
     "request_check.loom",
     "control_interface.loom",
     "fixed_epoch_abi.loom",
@@ -30,8 +31,8 @@ exports_files([
 loom_merge(
     name = "greedy",
     srcs = [
-        ":greedy_sampling",
         "greedy_defaults.loom",
+        ":greedy_sampling",
     ],
 )
 
@@ -40,6 +41,14 @@ loom_merge(
     srcs = [
         "greedy.loom",
         "request_check.loom",
+    ],
+)
+
+loom_merge(
+    name = "sampling_policy",
+    srcs = [
+        "request_check.loom",
+        "sampling.loom",
     ],
 )
 
@@ -57,8 +66,8 @@ loom_merge(
 loom_merge(
     name = "qwen_speculation",
     srcs = [
-        ":qwen_speculation_core",
         "speculative_control_abi.loom",
+        ":qwen_speculation_core",
     ],
 )
 
@@ -67,8 +76,8 @@ loom_merge(
     testonly = True,
     srcs = [
         "control_interface.loom",
-        ":qwen_speculation",
         "request_check.loom",
+        ":qwen_speculation",
     ],
 )
 
@@ -129,6 +138,7 @@ _PRODUCTS = {
     "//lib/platforms/amdgpu/gfx11:wmma_abi": "kWmmaGfx11",
     ":greedy": "kGreedy",
     ":greedy_sampling": "kGreedySampling",
+    ":sampling_policy": "kSamplingPolicy",
     ":weights.loom": "kWeights",
 }
 
@@ -184,9 +194,9 @@ iree_cc_library(
     name = "library_resources",
     hdrs = [":library_resources_header"],
     visibility = [
-        "//lib/text/testing:__pkg__",
         "//lib/loom_port:__pkg__",
         "//lib/loom_port/testing:__pkg__",
+        "//lib/text/testing:__pkg__",
         "//tools/loom-port:__pkg__",
     ],
 )

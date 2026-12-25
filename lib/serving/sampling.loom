@@ -1,0 +1,129 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+//
+// Request policy for the opt-in sampling path. Validation is intentionally
+// independent of the output implementation so a deployment cannot admit
+// out-of-range temperature/top-p/top-k/min-p/seed values.
+
+func.decl @loom_port.request.check(%condition: i1)
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+func.decl import("json") @members(%text: buffer) -> (buffer, i32, i64)
+
+func.decl import("json") @unescape(%source: buffer, %offset: i64, %length: i64, %target: buffer, %target_offset: i64) -> (i64)
+
+func.decl import("json") @parse_i64(%source: buffer, %offset: i64, %length: i64) -> (i64)
+
+func.decl import("json") @parse_f64(%source: buffer, %offset: i64, %length: i64) -> (f64)
+
+func.decl @text.equal(%a: buffer, %b: buffer) -> (i1)
+
+global.rodata.def @sampling.request_temperature = bytes("74656d7065726174757265")
+global.rodata.def @sampling.request_top_p = bytes("746f705f70")
+global.rodata.def @sampling.request_top_k = bytes("746f705f6b")
+global.rodata.def @sampling.request_min_p = bytes("6d696e5f70")
+global.rodata.def @sampling.request_seed = bytes("73656564")
+global.rodata.def @sampling.request_error = bytes("73616d706c696e6720726571756573742072657175697265732074656d70657261747572653e3d302c20303c746f705f703c3d312c20746f705f6b3e3d302c20303c3d6d696e5f703c3120616e6420616e20696e74656765722073656564")
+
+func.def public @request_defaults(%options: buffer) -> (buffer) {
+  %empty = buffer.constant utf8("") : buffer
+  func.return %empty : buffer
+}
+
+func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i64) -> (buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %zero64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %max_top_k = scalar.constant 262208 : i64
+  %zero_f = scalar.constant 0.0 : f64
+  %one_f = scalar.constant 1.0 : f64
+  %max_temperature = scalar.constant 1000000.0 : f64
+  %fields, %type, %count = func.call @members(%request) : (buffer) -> (buffer, i32, i64)
+  %object = scalar.constant 2 : i32
+  %is_object = scalar.cmpi eq, %type, %object : i32
+  func.call @loom_port.request.check(%is_object) : (i1)
+  %bounded = scalar.assume %count [range(%count, 0, 2147483647)] : i64
+  %extent = index.cast %bounded : i64 to index
+  %records = buffer.view %fields[%origin] : buffer -> view<[%extent]x5xi64>
+  %capacity = buffer.length %request
+  %storage = buffer.alloca<private> align(1) %capacity : buffer
+  %temperature_key = global.load @sampling.request_temperature : buffer
+  %top_p_key = global.load @sampling.request_top_p : buffer
+  %top_k_key = global.load @sampling.request_top_k : buffer
+  %min_p_key = global.load @sampling.request_min_p : buffer
+  %seed_key = global.load @sampling.request_seed : buffer
+  scf.for %i = [%c0 to %extent step %c1] {
+    %begin = view.load %records[%i, 0] : view<[%extent]x5xi64> -> i64
+    %length = view.load %records[%i, 1] : view<[%extent]x5xi64> -> i64
+    %used = func.call @unescape(%request, %begin, %length, %storage, %zero64) : (buffer, i64, i64, buffer, i64) -> (i64)
+    %bounded_used = scalar.assume %used [range(%used, 0, 9223372036854775807)] : i64
+    %key_length = index.cast %bounded_used : i64 to offset
+    %key = buffer.alloca<private> align(1) %key_length : buffer
+    buffer.copy %storage[%origin], %key[%origin], %key_length
+    %is_temperature = func.call @text.equal(%key, %temperature_key) : (buffer, buffer) -> (i1)
+    %is_top_p = func.call @text.equal(%key, %top_p_key) : (buffer, buffer) -> (i1)
+    %is_top_k = func.call @text.equal(%key, %top_k_key) : (buffer, buffer) -> (i1)
+    %is_min_p = func.call @text.equal(%key, %min_p_key) : (buffer, buffer) -> (i1)
+    %is_seed = func.call @text.equal(%key, %seed_key) : (buffer, buffer) -> (i1)
+    %value_begin = view.load %records[%i, 2] : view<[%extent]x5xi64> -> i64
+    %value_length = view.load %records[%i, 3] : view<[%extent]x5xi64> -> i64
+    %valid = scf.if %is_temperature -> (i1) {
+      %value = func.call @parse_f64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (f64)
+      %lower = scalar.cmpf oge, %value, %zero_f : f64
+      %upper = scalar.cmpf ole, %value, %max_temperature : f64
+      %ok = scalar.andi %lower, %upper : i1
+      scf.yield %ok : i1
+    } else {
+      %p_valid = scf.if %is_top_p -> (i1) {
+        %value = func.call @parse_f64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (f64)
+        %lower = scalar.cmpf ogt, %value, %zero_f : f64
+        %upper = scalar.cmpf ole, %value, %one_f : f64
+        %ok = scalar.andi %lower, %upper : i1
+        scf.yield %ok : i1
+      } else {
+        %k_valid = scf.if %is_top_k -> (i1) {
+          %value = func.call @parse_i64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (i64)
+          %lower = scalar.cmpi sge, %value, %zero64 : i64
+          %upper = scalar.cmpi sle, %value, %max_top_k : i64
+          %ok = scalar.andi %lower, %upper : i1
+          scf.yield %ok : i1
+        } else {
+          %min_valid = scf.if %is_min_p -> (i1) {
+            %value = func.call @parse_f64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (f64)
+            %lower = scalar.cmpf oge, %value, %zero_f : f64
+            %upper = scalar.cmpf olt, %value, %one_f : f64
+            %ok = scalar.andi %lower, %upper : i1
+            scf.yield %ok : i1
+          } else {
+            %seed_valid = scf.if %is_seed -> (i1) {
+              %value = func.call @parse_i64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (i64)
+              %ok = scalar.cmpi sge, %value, %zero64 : i64
+              scf.yield %ok : i1
+            } else {
+              %true = scalar.constant true : i1
+              scf.yield %true : i1
+            }
+            scf.yield %seed_valid : i1
+          }
+          scf.yield %min_valid : i1
+        }
+        scf.yield %k_valid : i1
+      }
+      scf.yield %p_valid : i1
+    }
+    %condition = scalar.extui %valid : i1 to i32
+    %error = global.load @sampling.request_error : buffer
+    func.call @require(%condition, %error) : (i32, buffer)
+  }
+  // The validated request remains owned by the policy caller and is returned
+  // intact; consumers may parse canonical parameters without a second policy
+  // pass or mutate shared defaults.
+  func.return %request : buffer
+}
+
+func.def public @bind_request(%state: buffer, %row: i32, %options: buffer) {
+  func.return
+}
