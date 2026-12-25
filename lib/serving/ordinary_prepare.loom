@@ -200,7 +200,8 @@ func.def @ordinary_storage(%pool: i64, %rows: i64, %pins: i64) -> (buffer, buffe
   %page_bias = scalar.constant 63 : i64
   %rounded = scalar.addi %context, %page_bias : i64
   %pages = scalar.divui %rounded, %page_size : i64
-  %map_words = scalar.muli %pages, %four64 : i64
+  %page_words = scalar.muli %pages, %four64 : i64
+  %map_words = scalar.muli %page_words, %rows : i64
   %map_bytes = scalar.addi %map, %map_words : i64
   %metadata = scalar.constant 2064 : i64
   %output = scalar.constant 64 : i64
@@ -221,21 +222,42 @@ func.def @ordinary_storage(%pool: i64, %rows: i64, %pins: i64) -> (buffer, buffe
   func.call @ordinary_allocation(%allocations, %slot3, %map_bytes, %zero64) : (buffer, index, i64, i64)
   func.call @ordinary_allocation(%allocations, %slot4, %history_bytes, %zero64) : (buffer, index, i64, i64)
   func.call @ordinary_allocation(%allocations, %slot5, %output, %zero64) : (buffer, index, i64, i64)
-  %views_bytes = index.constant 64 : offset
+  %rows_bounded = scalar.assume %rows [range(%rows, 1, 16)] : i64
+  %rows_index = index.cast %rows_bounded : i64 to index
+  %sixty_four64 = scalar.constant 64 : i64
+  %views_bytes64 = scalar.muli %rows_bounded, %sixty_four64 : i64
+  %views_bytes_nonneg = scalar.assume %views_bytes64 [range(%views_bytes64, 1, 1024)] : i64
+  %views_bytes = index.cast %views_bytes_nonneg : i64 to offset
   %views = buffer.alloca<private> align(8) %views_bytes : buffer
-  %views_view = buffer.view %views[%origin] : buffer -> view<8xi64>
+  %views_view = buffer.view %views[%origin] : buffer -> view<[%rows_index]x4x2xi64>
   %twelve = scalar.constant 12 : i64
   %row_base = scalar.constant 512 : i64
   %progress_bytes = scalar.constant 32 : i64
-  %progress_origin = scalar.addi %row_base, %history_bytes : i64
-  view.store %zero64, %views_view[0] : i64, view<8xi64>
-  view.store %twelve, %views_view[1] : i64, view<8xi64>
-  view.store %row_base, %views_view[2] : i64, view<8xi64>
-  view.store %zero64, %views_view[3] : i64, view<8xi64>
-  view.store %row_base, %views_view[4] : i64, view<8xi64>
-  view.store %history_bytes, %views_view[5] : i64, view<8xi64>
-  view.store %progress_origin, %views_view[6] : i64, view<8xi64>
-  view.store %progress_bytes, %views_view[7] : i64, view<8xi64>
+  %align_bias = scalar.constant 255 : i64
+  %align_bytes = scalar.constant 256 : i64
+  %row_tail = scalar.addi %row_base, %history_bytes : i64
+  %row_used = scalar.addi %row_tail, %progress_bytes : i64
+  %row_biased = scalar.addi %row_used, %align_bias : i64
+  %row_pages = scalar.divui %row_biased, %align_bytes : i64
+  %row_stride = scalar.muli %row_pages, %align_bytes : i64
+  %zero_view_index = index.constant 0 : index
+  %one_view_index = index.constant 1 : index
+  %two_view_index = index.constant 2 : index
+  %three_view_index = index.constant 3 : index
+  scf.for %view_row = [%zero to %rows_index step %one] {
+    %row_index64 = index.cast %view_row : index to i64
+    %row_start = scalar.muli %row_index64, %row_stride : i64
+    %tokens_origin = scalar.addi %row_start, %row_base : i64
+    %progress_origin = scalar.addi %tokens_origin, %history_bytes : i64
+    view.store %row_start, %views_view[%view_row, %zero_view_index, 0] : i64, view<[%rows_index]x4x2xi64>
+    view.store %twelve, %views_view[%view_row, %zero_view_index, 1] : i64, view<[%rows_index]x4x2xi64>
+    view.store %tokens_origin, %views_view[%view_row, %one_view_index, 0] : i64, view<[%rows_index]x4x2xi64>
+    view.store %zero64, %views_view[%view_row, %one_view_index, 1] : i64, view<[%rows_index]x4x2xi64>
+    view.store %tokens_origin, %views_view[%view_row, %two_view_index, 0] : i64, view<[%rows_index]x4x2xi64>
+    view.store %history_bytes, %views_view[%view_row, %two_view_index, 1] : i64, view<[%rows_index]x4x2xi64>
+    view.store %progress_origin, %views_view[%view_row, %three_view_index, 0] : i64, view<[%rows_index]x4x2xi64>
+    view.store %progress_bytes, %views_view[%view_row, %three_view_index, 1] : i64, view<[%rows_index]x4x2xi64>
+  }
   %origins_bytes = index.constant 512 : offset
   %origins = buffer.alloca<private> align(8) %origins_bytes : buffer
   %origins_view = buffer.view %origins[%origin] : buffer -> view<64xi64>
@@ -326,7 +348,32 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %pooled = scalar.cmpi ne, %pool, %zero64 : i64
   %valid_pins = scalar.ori %no_pins, %pooled : i1
   %valid_epochs = scalar.andi %pool_options, %has_epochs : i1
-  %supported = scalar.andi %valid_epochs, %valid_pins : i1
+  %single_row = scalar.cmpi eq, %rows, %one64 : i64
+  %after_mode = template.apply<@ordinary.recurrent_after_cache>() : () -> (i64)
+  %after_enabled = scalar.cmpi ne, %after_mode, %zero64 : i64
+  %history_fact_bounded = config.get @loom_port.serving.history_capacity : index
+  %history_nonneg = index.assume %history_fact_bounded [range(%history_fact_bounded, 1, 1048576)] : index
+  %history_i = index.cast %history_nonneg : index to i64
+  %four64 = scalar.constant 4 : i64
+  %row_history_bytes = scalar.muli %history_i, %four64 : i64
+  %row_base_const = scalar.constant 512 : i64
+  %row_progress_const = scalar.constant 32 : i64
+  %row_align_bias = scalar.constant 255 : i64
+  %row_align_bytes = scalar.constant 256 : i64
+  %row_tail = scalar.addi %row_base_const, %row_history_bytes : i64
+  %row_used = scalar.addi %row_tail, %row_progress_const : i64
+  %row_biased = scalar.addi %row_used, %row_align_bias : i64
+  %row_pages = scalar.divui %row_biased, %row_align_bytes : i64
+  %row_stride = scalar.muli %row_pages, %row_align_bytes : i64
+  %rows_extent = scalar.muli %rows, %row_stride : i64
+  %base_fact = config.get @loom_port.serving.cache_base : offset
+  %base_nonneg = index.assume %base_fact [range(%base_fact, 0, 9223372036854775807)] : offset
+  %base_i64 = index.cast %base_nonneg : offset to i64
+  %views_fit = scalar.cmpi ule, %rows_extent, %base_i64 : i64
+  %multi_row_ok = scalar.andi %after_enabled, %views_fit : i1
+  %rows_ok = scalar.ori %single_row, %multi_row_ok : i1
+  %supported0 = scalar.andi %valid_epochs, %valid_pins : i1
+  %supported = scalar.andi %supported0, %rows_ok : i1
   %supported32 = scalar.extui %supported : i1 to i32
   %diagnostic = func.call @ordinary.unsupported() : () -> (buffer)
   func.call @require(%supported32, %diagnostic) : (i32, buffer)
@@ -336,14 +383,11 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %expected_prefill = index.cast %expected_prefill_fact : index to i64
   %context_matches = scalar.cmpi eq, %context, %expected_context : i64
   %prefill_matches = scalar.cmpi eq, %prefill, %expected_prefill : i64
-  %single_row = scalar.cmpi eq, %rows, %one64 : i64
   %expected_pool_fact = config.get @loom_port.serving.pool_capacity : index
   %expected_pool = index.cast %expected_pool_fact : index to i64
   %pool_matches = scalar.cmpi uge, %pool, %expected_pool : i64
   %bounded_profile0 = scalar.andi %context_matches, %prefill_matches : i1
   %bounded_profile2 = scalar.andi %bounded_profile0, %pool_matches : i1
-  %after_mode = template.apply<@ordinary.recurrent_after_cache>() : () -> (i64)
-  %after_enabled = scalar.cmpi ne, %after_mode, %zero64 : i64
   %pins_allowed = scalar.ori %no_pins, %after_enabled : i1
   %bounded_profile = scalar.andi %bounded_profile2, %pins_allowed : i1
   %bounded_profile32 = scalar.extui %bounded_profile : i1 to i32

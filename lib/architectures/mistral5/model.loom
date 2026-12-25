@@ -152,6 +152,8 @@ template.decl @llm.embedding.ordinary_f32(%rows: index, %hidden: index, %vocabul
 
 template.decl @llm.output.last_greedy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
 
+template.decl @llm.output.last_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
+
 command.decl @mistral5.gdp(%tokens: index, %spans: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %q_weight_at: offset, %k_weight_at: offset, %v_weight_at: offset, %epsilon: f32, %baked_decay: i1) launch(%epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %gate: buffer, %q_weight: buffer, %k_weight: buffer, %v_weight: buffer, %a: buffer, %bias: buffer, %norm: buffer, %state: buffer, %output: buffer)
 
 template.decl @mistral5.projected_sparse_attention(%rows: index, %hidden: index, %capacity: index, %pool: index, %stride: index, %control_origin: offset, %map_origin: offset, %index_origin: offset, %key_origin: offset, %value_origin: offset, %q_tag: index, %q_bytes: index, %k_tag: index, %k_bytes: index, %w_tag: index, %w_bytes: index, %control: buffer, %count: buffer, %map: buffer, %input: buffer, %q_gamma: buffer, %q_bias: buffer, %k_gamma: buffer, %k_bias: buffer, %wq: view<[%q_bytes]xi8>, %wk: view<[%k_bytes]xi8>, %ww: view<[%w_bytes]xi8>, %query: buffer, %key: buffer, %value: buffer, %arena: buffer, %selected: buffer, %output: buffer)
@@ -484,6 +486,6 @@ command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %
   %gamma = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>
   %weight = command.parameter %parameters, "output.weight" : view<[%bytes]xi8>
   %policy = func.call pure @loom_port.model.output_policy() : () -> (index)
-  template.apply<@llm.output.last_greedy>(%rows, %zero, %zero_offset, %hidden, %vocab, %bytes, %policy, %tag, %residual, %epoch, %gamma, %weight, %selected) : (index, index, offset, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%bytes]xi8>, buffer)
+  template.apply<@llm.output.last_policy>(%rows, %zero, %zero_offset, %hidden, %vocab, %bytes, %policy, %tag, %residual, %epoch, %gamma, %weight, %selected) : (index, index, offset, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%bytes]xi8>, buffer)
   command.return
 }
