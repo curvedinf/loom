@@ -200,6 +200,14 @@ template.def<@ordinary.speculation_encode_epoch_stops> priority(10) @mistral5.sp
   %enabled = scalar.cmpi ne, %depth, %zero32 : i32
   %handled, %outputs, %transfers, %offset, %length = scf.if %enabled -> (i1, i32, buffer, i64, i64) {
     %o, %t, %off, %len = func.call @mistral5_control.encode_epoch(%control_state, %plan, %inputs, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %eos, %metadata, %tokens) : (buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, buffer, buffer) -> (i32, buffer, i64, i64)
+    // Carry per-span verification stop records in the unused descriptor rows
+    // 16..63 (byte offset 332, 5 i32 words per span).
+    %metadata_origin = index.constant 0 : offset
+    %stop_destination = index.constant 332 : offset
+    %stop_stride = index.constant 20 : offset
+    %span_extent = index.cast %first_count : i32 to index
+    %stop_extent = index.scale %span_extent, %stop_stride : index, offset -> offset
+    buffer.copy %stops[%metadata_origin], %metadata[%stop_destination], %stop_extent
     %yes = scalar.constant true : i1
     scf.yield %yes, %o, %t, %off, %len : i1, i32, buffer, i64, i64
   } else {
@@ -315,13 +323,11 @@ template.def<@ordinary.speculation_epoch> priority(10) @mistral5.speculation_epo
     %no_next_media = scalar.cmpi eq, %next_media_count, %zero32 : i32
     %spans_ok0 = scalar.cmpi sge, %span_count, %one32 : i32
     %spans_ok1 = scalar.cmpi sle, %span_count, %sixteen32 : i32
-    %single_span = scalar.cmpi eq, %span_count, %one32 : i32
     %spans_ok = scalar.andi %spans_ok0, %spans_ok1 : i1
-    %batch_ok = scalar.andi %spans_ok, %single_span : i1
     %ok0 = scalar.andi %no_next_span, %no_next_load : i1
     %ok1 = scalar.andi %no_first_media, %no_next_media : i1
     %ok2 = scalar.andi %ok0, %ok1 : i1
-    %valid = scalar.andi %ok2, %batch_ok : i1
+    %valid = scalar.andi %ok2, %spans_ok : i1
     func.call @loom_port.request.check(%valid) : (i1)
     %propose_origin = index.constant 64 : offset
     %propose_view = buffer.view %control_state[%propose_origin] : buffer -> view<1xi32>

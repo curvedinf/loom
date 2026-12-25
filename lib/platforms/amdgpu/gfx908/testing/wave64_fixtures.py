@@ -690,6 +690,36 @@ def experts_file(prep):
             "  kernel.launch @llm.output.sample_logits_f32[%V](%V, %logits, %control, %token) : [index](index, buffer, buffer, buffer)\n",
         )
     )
+    # Recipe-sampling execution: nonzero temperature, top_p=0.95 and top_k=20
+    # select the overwhelming-probability token independent of RNG reduction
+    # order, covering the recipe policy rather than the top-1 shortcut.
+    recipe_words = [0] * (2064 // 4)
+    recipe_words[4] = 0  # descriptor position used as RNG nonce
+    recipe_words[1804 // 4 + 0] = struct.unpack("<I", struct.pack("<f", 1.0))[0]
+    recipe_words[1804 // 4 + 1] = struct.unpack("<I", struct.pack("<f", 0.95))[0]
+    recipe_words[1804 // 4 + 2] = 20  # top_k
+    recipe_words[1804 // 4 + 3] = 0  # min_p
+    recipe_words[1804 // 4 + 4] = 7  # seed
+    recipe_words[1804 // 4 + 7] = 1  # sampling enabled
+    recipe_logits = [-4.0] * 32
+    recipe_logits[9] = 30.0
+    lines.append(
+        prep.scenario(
+            "gfx908.sample_logits_recipe",
+            [
+                ("logits", "f32", 32, -7.0),
+                ("control", "i32", len(recipe_words), -99),
+                ("token", "i32", 1, -99),
+            ],
+            {
+                "logits": prep.bytes_of(recipe_logits, "f"),
+                "control": prep.bytes_of(recipe_words, "i"),
+            },
+            {"token": prep.bytes_of([9], "i")},
+            "  %V = index.constant 32 : index\n"
+            "  kernel.launch @llm.output.sample_logits_f32[%V](%V, %logits, %control, %token) : [index](index, buffer, buffer, buffer)\n",
+        )
+    )
     # Greedy MTP/speculative acceptance-vector execution scenario.
     mtp_rows, mtp_candidates = 3, 4
     mtp_target = [
@@ -828,11 +858,11 @@ def experts_file(prep):
     accepted_tokens = [7, 8, 9, 50] + words(12, -9)
     lines.insert(
         0,
-        "kernel.decl @mistral5.verify_prepare() launch(%depth_arg: index, %shadow_origin: offset, %paged: i1, %epoch: buffer, %origins: buffer, %tokens: buffer, %committed: buffer, %verify_meta: buffer, %replay_meta: buffer, %local_rows: buffer, %seq_ids: buffer, %pred_control: buffer, %map_origin: offset, %map_words: index)\n",
+        "kernel.decl @mistral5.verify_prepare() launch(%span_arg: index, %depth_arg: index, %shadow_origin: offset, %paged: i1, %epoch: buffer, %origins: buffer, %tokens: buffer, %committed: buffer, %verify_meta: buffer, %replay_meta: buffer, %local_rows: buffer, %seq_ids: buffer, %pred_control: buffer, %map_origin: offset, %map_words: index)\nkernel.decl @mistral5.verify_results_clear() launch(%results: buffer)\n",
     )
     lines.insert(
         0,
-        "kernel.decl @mistral5.verify_replay_plan() launch(%depth_arg: index, %epoch: buffer, %origins: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %results: buffer, %replay_meta: buffer, %local_rows: buffer)\n",
+        "kernel.decl @mistral5.verify_replay_plan() launch(%span_arg: index, %depth_arg: index, %epoch: buffer, %origins: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %results: buffer, %replay_meta: buffer, %local_rows: buffer)\n",
     )
     lines.append(
         prep.scenario(
@@ -867,13 +897,15 @@ def experts_file(prep):
                 "pred_control": prep.bytes_of(pred_control, "i"),
                 "results": prep.bytes_of(results, "i"),
             },
+            "  %X = index.constant 0 : index\n"
             "  %D = index.constant 3 : index\n"
             "  %S = index.constant 256 : offset\n"
             "  %M = index.constant 2048 : offset\n"
             "  %W = index.constant 8 : index\n"
             "  %P = scalar.constant false : i1\n"
-            "  kernel.launch @mistral5.verify_prepare(%D, %S, %P, %epoch, %origins, %tokens, %committed, %verify_meta, %replay_meta, %local_rows, %seq_ids, %pred_control, %M, %W) : (index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, index)\n"
-            "  kernel.launch @mistral5.verify_replay_plan(%D, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)\n",
+            "  kernel.launch @mistral5.verify_results_clear(%results) : (buffer)\n"
+            "  kernel.launch @mistral5.verify_prepare(%X, %D, %S, %P, %epoch, %origins, %tokens, %committed, %verify_meta, %replay_meta, %local_rows, %seq_ids, %pred_control, %M, %W) : (index, index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, index)\n"
+            "  kernel.launch @mistral5.verify_replay_plan(%X, %D, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)\n",
         )
     )
     # EOS truncation: the same accepted tokens stop at the second emitted
@@ -914,13 +946,140 @@ def experts_file(prep):
                 "pred_control": prep.bytes_of(pred_control, "i"),
                 "results": prep.bytes_of(results, "i"),
             },
+            "  %X = index.constant 0 : index\n"
             "  %D = index.constant 3 : index\n"
             "  %S = index.constant 256 : offset\n"
             "  %M = index.constant 2048 : offset\n"
             "  %W = index.constant 8 : index\n"
             "  %P = scalar.constant false : i1\n"
-            "  kernel.launch @mistral5.verify_prepare(%D, %S, %P, %epoch, %origins, %tokens, %committed, %verify_meta, %replay_meta, %local_rows, %seq_ids, %pred_control, %M, %W) : (index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, index)\n"
-            "  kernel.launch @mistral5.verify_replay_plan(%D, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)\n",
+            "  kernel.launch @mistral5.verify_results_clear(%results) : (buffer)\n"
+            "  kernel.launch @mistral5.verify_prepare(%X, %D, %S, %P, %epoch, %origins, %tokens, %committed, %verify_meta, %replay_meta, %local_rows, %seq_ids, %pred_control, %M, %W) : (index, index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, index)\n"
+            "  kernel.launch @mistral5.verify_replay_plan(%X, %D, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)\n",
+        )
+    )
+    # Per-span verification stop truncation: stop token 8 ends the prefix at
+    # the same boundary without EOS or credit pressure.
+    stop_epoch = list(epoch)
+    stop_epoch[388] = 4
+    stop_epoch[515] = 99
+    stop_epoch[83] = 1
+    stop_epoch[84] = 8
+    lines.append(
+        prep.scenario(
+            "gfx908.mtp_verify_span_stop",
+            [
+                ("epoch", "i32", len(stop_epoch), -77),
+                ("origins", "i32", len(origins), -7),
+                ("tokens", "i32", len(tokens), -3),
+                ("committed", "i32", len(committed), -4),
+                ("accepted_count", "i32", 1, -99),
+                ("accepted_tokens", "i32", 16, -9),
+                ("verify_meta", "i32", 16, -9),
+                ("replay_meta", "i32", 16, -9),
+                ("local_rows", "i32", 128, -9),
+                ("seq_ids", "i32", 16, -9),
+                ("pred_control", "i32", 3, -9),
+                ("results", "i32", 512, -9),
+            ],
+            {
+                "epoch": prep.bytes_of(stop_epoch, "i"),
+                "origins": prep.bytes_of(origins, "i"),
+                "tokens": prep.bytes_of(tokens, "i"),
+                "committed": prep.bytes_of(committed, "i"),
+                "accepted_count": prep.bytes_of([2], "i"),
+                "accepted_tokens": prep.bytes_of(accepted_tokens, "i"),
+            },
+            {
+                "verify_meta": prep.bytes_of(verify_meta, "i"),
+                "replay_meta": prep.bytes_of(replay_meta, "i"),
+                "local_rows": prep.bytes_of(local_rows, "i"),
+                "seq_ids": prep.bytes_of(seq_ids, "i"),
+                "pred_control": prep.bytes_of(pred_control, "i"),
+                "results": prep.bytes_of(results, "i"),
+            },
+            "  %X = index.constant 0 : index\n"
+            "  %D = index.constant 3 : index\n"
+            "  %S = index.constant 256 : offset\n"
+            "  %M = index.constant 2048 : offset\n"
+            "  %W = index.constant 8 : index\n"
+            "  %P = scalar.constant false : i1\n"
+            "  kernel.launch @mistral5.verify_results_clear(%results) : (buffer)\n"
+            "  kernel.launch @mistral5.verify_prepare(%X, %D, %S, %P, %epoch, %origins, %tokens, %committed, %verify_meta, %replay_meta, %local_rows, %seq_ids, %pred_control, %M, %W) : (index, index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, index)\n"
+            "  kernel.launch @mistral5.verify_replay_plan(%X, %D, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)\n",
+        )
+    )
+    # Second-span packet routing: descriptor, origin row, per-span option and
+    # result row all address span 1 without disturbing span 0's entry.
+    span1_epoch = list(epoch)
+    span1_epoch[0] = 8
+    span1_epoch[1] = 2
+    span1_epoch[2] = 2
+    span1_epoch[8], span1_epoch[9], span1_epoch[10] = 4, 9, 4
+    span1_epoch[11], span1_epoch[12] = 3, -1
+    span1_epoch[390] = 4
+    span1_origins = list(origins)
+    span1_origins[24], span1_origins[26] = 1000, 2000
+    span1_origins[28], span1_origins[30] = 3000, 17
+    span1_origins[25] = span1_origins[27] = span1_origins[29] = span1_origins[31] = 0
+    span1_tokens = list(tokens)
+    span1_tokens[3] = 55
+    span1_committed = list(committed)
+    span1_committed[9], span1_committed[10], span1_committed[11] = 7, 8, 9
+    span1_local_rows = words(128, -9)
+    span1_local_rows[24], span1_local_rows[26] = 1000, 2000
+    span1_local_rows[28], span1_local_rows[30] = 3000, 9
+    span1_local_rows[25] = span1_local_rows[27] = span1_local_rows[29] = span1_local_rows[31] = 0
+    span1_seq_ids = words(16, -9)
+    span1_seq_ids[0], span1_seq_ids[1], span1_seq_ids[2], span1_seq_ids[3] = 55, 7, 8, 9
+    span1_verify_meta = [4, 1, 1, 4, 9, 0, 3, -1, 0, 0, 0, 0, 0, 0, 0, 0]
+    span1_replay_meta = [3, 1, 1, 3, 9, 0, 3, -1, 0, 0, 0, 0, 0, 0, 0, 0]
+    span1_results = words(512, -9)
+    for index in range(272):
+        span1_results[index] = 0
+    span1_results[1] = 2
+    span1_results[32], span1_results[33], span1_results[34] = 7, 8, 9
+    lines.append(
+        prep.scenario(
+            "gfx908.mtp_verify_second_span",
+            [
+                ("epoch", "i32", len(span1_epoch), -77),
+                ("origins", "i32", len(span1_origins), -7),
+                ("tokens", "i32", len(span1_tokens), -3),
+                ("committed", "i32", len(span1_committed), -4),
+                ("accepted_count", "i32", 1, -99),
+                ("accepted_tokens", "i32", 16, -9),
+                ("verify_meta", "i32", 16, -9),
+                ("replay_meta", "i32", 16, -9),
+                ("local_rows", "i32", 128, -9),
+                ("seq_ids", "i32", 16, -9),
+                ("pred_control", "i32", 3, -9),
+                ("results", "i32", 512, -9),
+            ],
+            {
+                "epoch": prep.bytes_of(span1_epoch, "i"),
+                "origins": prep.bytes_of(span1_origins, "i"),
+                "tokens": prep.bytes_of(span1_tokens, "i"),
+                "committed": prep.bytes_of(span1_committed, "i"),
+                "accepted_count": prep.bytes_of([2], "i"),
+                "accepted_tokens": prep.bytes_of(accepted_tokens, "i"),
+            },
+            {
+                "verify_meta": prep.bytes_of(span1_verify_meta, "i"),
+                "replay_meta": prep.bytes_of(span1_replay_meta, "i"),
+                "local_rows": prep.bytes_of(span1_local_rows, "i"),
+                "seq_ids": prep.bytes_of(span1_seq_ids, "i"),
+                "pred_control": prep.bytes_of(pred_control, "i"),
+                "results": prep.bytes_of(span1_results, "i"),
+            },
+            "  %X = index.constant 1 : index\n"
+            "  %D = index.constant 3 : index\n"
+            "  %S = index.constant 256 : offset\n"
+            "  %M = index.constant 2048 : offset\n"
+            "  %W = index.constant 8 : index\n"
+            "  %P = scalar.constant false : i1\n"
+            "  kernel.launch @mistral5.verify_results_clear(%results) : (buffer)\n"
+            "  kernel.launch @mistral5.verify_prepare(%X, %D, %S, %P, %epoch, %origins, %tokens, %committed, %verify_meta, %replay_meta, %local_rows, %seq_ids, %pred_control, %M, %W) : (index, index, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, offset, index)\n"
+            "  kernel.launch @mistral5.verify_replay_plan(%X, %D, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)\n",
         )
     )
     return "".join(lines)

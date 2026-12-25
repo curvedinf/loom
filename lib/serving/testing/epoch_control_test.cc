@@ -732,6 +732,83 @@ TEST_P(EpochControlTest, Mistral5DraftEncoderCompactsAnchors) {
   EXPECT_EQ(metadata[457], 3);
 }
 
+TEST_P(EpochControlTest, Mistral5DraftEncoderCarriesMultipleSpansAndStops) {
+  if (GetParam().family != Family::kMistral5)
+    GTEST_SKIP();
+  std::vector<int32_t> state(19, 0);
+  state[16] = 101;
+  state[17] = 3;
+  std::vector<int32_t> plan(32 * 9, 0);
+  plan[0] = 4;
+  plan[1] = 0;
+  plan[2] = 3;
+  plan[3] = 0;
+  plan[4] = 0;
+  plan[5] = 1;
+  plan[6] = 3;
+  plan[7] = 4;
+  plan[9] = 4;
+  plan[10] = 4;
+  plan[11] = 3;
+  plan[12] = 1;
+  plan[13] = 1;
+  plan[14] = 1;
+  plan[15] = 3;
+  plan[16] = 4;
+  std::vector<int32_t> inputs{42, 43};
+  std::vector<int32_t> media;
+  std::vector<int32_t> metadata(516, -8);
+  std::vector<int32_t> tokens(16, -9);
+  std::vector<int32_t> stops(10, 0);
+  stops[0] = 1;
+  stops[1] = 77;
+  stops[5] = 2;
+  stops[6] = 88;
+  stops[7] = 99;
+  Arguments args;
+  ASSERT_TRUE(args.Buffer(types_, state, true));
+  ASSERT_TRUE(args.Buffer(types_, plan));
+  ASSERT_TRUE(args.Buffer(types_, inputs));
+  ASSERT_TRUE(args.Buffer(types_, media));
+  args.I32(2);
+  args.I32(0);
+  args.I32(2);
+  args.I32(0);
+  args.I32(0);
+  args.I32(4);
+  args.I32(4);
+  args.I32(2);
+  ASSERT_TRUE(args.Buffer(types_, metadata, true));
+  ASSERT_TRUE(args.Buffer(types_, tokens, true));
+  ASSERT_TRUE(args.Buffer(types_, stops));
+  ASSERT_TRUE(Ok(Call("encode_epoch_stops", args, 4)));
+  int32_t output_count = -1;
+  int64_t offset = -1, length = -1;
+  ASSERT_TRUE(Ok(iree_vm_i32_from_variant(args.results[0], &output_count)));
+  ASSERT_TRUE(Ok(iree_vm_i64_from_variant(args.results[2], &offset)));
+  ASSERT_TRUE(Ok(iree_vm_i64_from_variant(args.results[3], &length)));
+  EXPECT_EQ(output_count, 2);
+  EXPECT_EQ(offset, 0);
+  EXPECT_EQ(length, 80);
+  EXPECT_EQ(tokens[0], 42);
+  EXPECT_EQ(tokens[1], 43);
+  EXPECT_EQ(metadata[0], 8);
+  EXPECT_EQ(metadata[1], 2);
+  EXPECT_EQ(metadata[2], 2);
+  EXPECT_EQ(metadata[3], 4);
+  EXPECT_EQ(metadata[4], 0);
+  EXPECT_EQ(metadata[6], 0);
+  EXPECT_EQ(metadata[8], 4);
+  EXPECT_EQ(metadata[9], 4);
+  EXPECT_EQ(metadata[11], 1);
+  EXPECT_EQ(metadata[83], 1);
+  EXPECT_EQ(metadata[84], 77);
+  EXPECT_EQ(metadata[88], 2);
+  EXPECT_EQ(metadata[89], 88);
+  EXPECT_EQ(metadata[90], 99);
+  EXPECT_EQ(metadata[515], 2);
+}
+
 TEST_P(EpochControlTest, Mistral5DraftPublicationPublishesAcceptedPrefix) {
   if (GetParam().family != Family::kMistral5)
     GTEST_SKIP();

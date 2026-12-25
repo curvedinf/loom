@@ -4,21 +4,26 @@
 // orchestrates target passes; these kernels own deterministic packet and
 // result publication.
 
-// Builds the single-row shadow verification packet from control metadata,
-// committed row origins, the compact anchor and proposed draft slots. All
-// arithmetic is deterministic; the real committed GDP state is not touched.
+// Builds one row's shadow verification packet from control metadata, committed
+// row origins, the compact anchor and proposed draft slots. All arithmetic is
+// deterministic; the real committed GDP state is not touched.
 kernel.def @mistral5.verify_prepare() {
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
-} launch(%depth_arg: index, %shadow_origin: offset, %paged: i1, %epoch: buffer, %origins: buffer, %tokens: buffer, %committed: buffer, %verify_meta: buffer, %replay_meta: buffer, %local_rows: buffer, %seq_ids: buffer, %pred_control: buffer, %map_origin: offset, %map_words: index) {
+} launch(%span_arg: index, %depth_arg: index, %shadow_origin: offset, %paged: i1, %epoch: buffer, %origins: buffer, %tokens: buffer, %committed: buffer, %verify_meta: buffer, %replay_meta: buffer, %local_rows: buffer, %seq_ids: buffer, %pred_control: buffer, %map_origin: offset, %map_words: index) {
   %origin = index.constant 0 : offset
-  %descriptor_origin = index.constant 12 : offset
+  %descriptor_base = index.constant 12 : offset
+  %descriptor_stride = index.constant 20 : offset
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
+  %three = index.constant 3 : index
   %sixteen = index.constant 16 : index
   %zero32 = scalar.constant 0 : i32
   %one32 = scalar.constant 1 : i32
   %minus_one32 = scalar.constant -1 : i32
+  %span = index.assume %span_arg [range(%span_arg, 0, 15)] : index
+  %span_bytes = index.scale %span, %descriptor_stride : index, offset -> offset
+  %descriptor_origin = index.add %descriptor_base, %span_bytes : offset
   %width = index.add %depth_arg, %one : index
   %width32 = index.cast %width : index to i32
   %descriptor = buffer.view %epoch[%descriptor_origin] : buffer -> view<5xi32>
@@ -62,7 +67,7 @@ kernel.def @mistral5.verify_prepare() {
   view.store %width32, %verify_header[0] : i32, view<3xi32>
   view.store %one32, %verify_header[1] : i32, view<3xi32>
   view.store %one32, %verify_header[2] : i32, view<3xi32>
-  %verify_descriptor = buffer.view %verify_meta[%descriptor_origin] : buffer -> view<5xi32>
+  %verify_descriptor = buffer.view %verify_meta[%descriptor_base] : buffer -> view<5xi32>
   view.store %width32, %verify_descriptor[0] : i32, view<5xi32>
   view.store %position_word, %verify_descriptor[1] : i32, view<5xi32>
   view.store %zero32, %verify_descriptor[2] : i32, view<5xi32>
@@ -70,7 +75,6 @@ kernel.def @mistral5.verify_prepare() {
   view.store %minus_one32, %verify_descriptor[4] : i32, view<5xi32>
 
   %control = buffer.view %pred_control[%origin] : buffer -> view<3xi32>
-  %three = index.constant 3 : index
   scf.for %i = [%zero to %three step %one] unroll {
     view.store %zero32, %control[%i] : i32, view<3xi32>
   }
@@ -86,6 +90,31 @@ kernel.def @mistral5.verify_prepare() {
     %draft = view.load %proposed[%row, %js] : view<[%sixteen]x[%depth_arg]xi32> -> i32
     %slot = index.add %js, %one : index
     view.store %draft, %seq[%slot] : i32, view<16xi32>
+  }
+  kernel.return
+}
+
+kernel.def @mistral5.verify_results_clear() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%results: buffer) {
+  %origin = index.constant 0 : offset
+  %token_origin = index.constant 64 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %sixteen = index.constant 16 : index
+  %zero32 = scalar.constant 0 : i32
+  %counts = buffer.view %results[%origin] : buffer -> view<16xi32>
+  scf.for %i = [%zero to %sixteen step %one] unroll {
+    view.store %zero32, %counts[%i] : i32, view<16xi32>
+  }
+  %token_bank = buffer.view %results[%token_origin] : buffer -> view<16x16xi32>
+  scf.for %r = [%zero to %sixteen step %one] unroll {
+    %ri = index.assume %r [range(%r, 0, 15)] : index
+    scf.for %c = [%zero to %sixteen step %one] unroll {
+      %ci = index.assume %c [range(%c, 0, 15)] : index
+      view.store %zero32, %token_bank[%ri, %ci] : i32, view<16x16xi32>
+    }
   }
   kernel.return
 }
@@ -106,13 +135,17 @@ kernel.def @mistral5.verify_store_prediction() {
 kernel.def @mistral5.verify_accept_prepare() {
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
-} launch(%depth_arg: index, %epoch: buffer, %committed: buffer, %draft_row: buffer, %accepted_count: buffer, %accepted_offsets: buffer) {
+} launch(%span_arg: index, %depth_arg: index, %epoch: buffer, %committed: buffer, %draft_row: buffer, %accepted_count: buffer, %accepted_offsets: buffer) {
   %origin = index.constant 0 : offset
-  %descriptor_origin = index.constant 12 : offset
+  %descriptor_base = index.constant 12 : offset
+  %descriptor_stride = index.constant 20 : offset
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %sixteen = index.constant 16 : index
   %zero32 = scalar.constant 0 : i32
+  %span = index.assume %span_arg [range(%span_arg, 0, 15)] : index
+  %span_bytes = index.scale %span, %descriptor_stride : index, offset -> offset
+  %descriptor_origin = index.add %descriptor_base, %span_bytes : offset
   %descriptor = buffer.view %epoch[%descriptor_origin] : buffer -> view<5xi32>
   %row_word = view.load %descriptor[3] : view<5xi32> -> i32
   %row_raw = index.cast %row_word : i32 to index
@@ -131,22 +164,34 @@ kernel.def @mistral5.verify_accept_prepare() {
   kernel.return
 }
 
-// Applies output credit and EOS truncation, writes host-visible result counts
-// and token bank, and builds the committed-prefix replay packet.
+// Applies output credit, EOS and per-span verification stops, writes
+// host-visible result counts/token row, and builds the committed replay packet.
 kernel.def @mistral5.verify_replay_plan() {
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
-} launch(%depth_arg: index, %epoch: buffer, %origins: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %results: buffer, %replay_meta: buffer, %local_rows: buffer) {
+} launch(%span_arg: index, %depth_arg: index, %epoch: buffer, %origins: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %results: buffer, %replay_meta: buffer, %local_rows: buffer) {
   %origin = index.constant 0 : offset
-  %descriptor_origin = index.constant 12 : offset
-  %credit_origin = index.constant 1552 : offset
+  %descriptor_base = index.constant 12 : offset
+  %descriptor_stride = index.constant 20 : offset
+  %option_base = index.constant 1552 : offset
+  %option_stride = index.constant 8 : offset
   %eos_origin = index.constant 2060 : offset
+  %stop_base = index.constant 332 : offset
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
   %sixteen = index.constant 16 : index
   %zero32 = scalar.constant 0 : i32
   %one32 = scalar.constant 1 : i32
   %minus_one32 = scalar.constant -1 : i32
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %span = index.assume %span_arg [range(%span_arg, 0, 15)] : index
+  %span_bytes = index.scale %span, %descriptor_stride : index, offset -> offset
+  %descriptor_origin = index.add %descriptor_base, %span_bytes : offset
+  %option_bytes = index.scale %span, %option_stride : index, offset -> offset
+  %credit_origin = index.add %option_base, %option_bytes : offset
   %width = index.add %depth_arg, %one : index
   %width32 = index.cast %width : index to i32
   %descriptor = buffer.view %epoch[%descriptor_origin] : buffer -> view<5xi32>
@@ -156,6 +201,11 @@ kernel.def @mistral5.verify_replay_plan() {
   %credit = view.load %credit_view[0] : view<1xi32> -> i32
   %eos_view = buffer.view %epoch[%eos_origin] : buffer -> view<1xi32>
   %eos = view.load %eos_view[0] : view<1xi32> -> i32
+  %stop_origin = index.add %stop_base, %span_bytes : offset
+  %stop_record = buffer.view %epoch[%stop_origin] : buffer -> view<5xi32>
+  %stop_count_word = view.load %stop_record[0] : view<5xi32> -> i32
+  %stop_count_raw = index.cast %stop_count_word : i32 to index
+  %stop_count = index.assume %stop_count_raw [range(%stop_count_raw, 0, 4)] : index
   %count_view = buffer.view %accepted_count[%origin] : buffer -> view<1xi32>
   %accepted = view.load %count_view[0] : view<1xi32> -> i32
   %accepted_plus_one = scalar.addi %accepted, %one32 : i32
@@ -171,43 +221,45 @@ kernel.def @mistral5.verify_replay_plan() {
   %pre_extent_raw = index.cast %pre_eos : i32 to index
   %pre_extent = index.assume %pre_extent_raw [range(%pre_extent_raw, 1, 16)] : index
   %accepted_words = buffer.view %accepted_tokens[%origin] : buffer -> view<16xi32>
-  %false = scalar.constant false : i1
-  %true = scalar.constant true : i1
-  %seen_eos, %emitted = scf.for %j = [%zero to %pre_extent step %one](%seen = %false : i1, %cap = %pre_eos : i32) -> (i1, i32) {
+  %seen_stop, %emitted = scf.for %j = [%zero to %pre_extent step %one](%seen = %false : i1, %cap = %pre_eos : i32) -> (i1, i32) {
     %js = index.assume %j [range(%j, 0, 15)] : index
     %token = view.load %accepted_words[%js] : view<16xi32> -> i32
     %is_eos = scalar.cmpi eq, %token, %eos : i32
+    %is_stop = scf.for %s = [%zero to %four step %one](%hit = %false : i1) -> (i1) {
+      %within = index.cmp ult, %s, %stop_count : index
+      %slot = index.add %s, %one : index
+      %id = view.load %stop_record[%slot] : view<5xi32> -> i32
+      %same = scalar.cmpi eq, %token, %id : i32
+      %match = scalar.andi %within, %same : i1
+      %next = scalar.ori %hit, %match : i1
+      scf.yield %next : i1
+    }
+    %terminal = scalar.ori %is_eos, %is_stop : i1
     %active = scalar.xori %seen, %true : i1
-    %hit = scalar.andi %active, %is_eos : i1
+    %hit_here = scalar.andi %active, %terminal : i1
     %j32 = index.cast %js : index to i32
     %j_plus_one = scalar.addi %j32, %one32 : i32
-    %next_cap = scf.select %hit, %j_plus_one, %cap : i32
-    %next_seen = scalar.ori %seen, %hit : i1
+    %next_cap = scf.select %hit_here, %j_plus_one, %cap : i32
+    %next_seen = scalar.ori %seen, %hit_here : i1
     scf.yield %next_seen, %next_cap : i1, i32
   }
   %published = scalar.subi %emitted, %one32 : i32
 
-  // Host-visible results: word 0 count, then the 16x16 token bank at +64 bytes.
+  // Host-visible results: per-span count and 16x16 token bank at +64 bytes.
   %counts = buffer.view %results[%origin] : buffer -> view<16xi32>
-  scf.for %i = [%zero to %sixteen step %one] unroll {
-    view.store %zero32, %counts[%i] : i32, view<16xi32>
-  }
-  view.store %published, %counts[0] : i32, view<16xi32>
+  view.store %published, %counts[%span] : i32, view<16xi32>
   %token_origin = index.constant 64 : offset
   %token_bank = buffer.view %results[%token_origin] : buffer -> view<16x16xi32>
-  scf.for %r = [%zero to %sixteen step %one] unroll {
-    %ri = index.assume %r [range(%r, 0, 15)] : index
-    scf.for %c = [%zero to %sixteen step %one] unroll {
-      %ci = index.assume %c [range(%c, 0, 15)] : index
-      view.store %zero32, %token_bank[%ri, %ci] : i32, view<16x16xi32>
-    }
+  scf.for %c = [%zero to %sixteen step %one] unroll {
+    %ci = index.assume %c [range(%c, 0, 15)] : index
+    view.store %zero32, %token_bank[%span, %ci] : i32, view<16x16xi32>
   }
   %emitted_raw = index.cast %emitted : i32 to index
   %emitted_extent = index.assume %emitted_raw [range(%emitted_raw, 1, 16)] : index
   scf.for %j = [%zero to %emitted_extent step %one] {
     %js = index.assume %j [range(%j, 0, 15)] : index
     %token = view.load %accepted_words[%js] : view<16xi32> -> i32
-    view.store %token, %token_bank[0, %js] : i32, view<16x16xi32>
+    view.store %token, %token_bank[%span, %js] : i32, view<16x16xi32>
   }
 
   // Replay packet writes the admitted prefix into the committed origin.
@@ -232,7 +284,7 @@ kernel.def @mistral5.verify_replay_plan() {
   view.store %emitted, %header[0] : i32, view<3xi32>
   view.store %one32, %header[1] : i32, view<3xi32>
   view.store %one32, %header[2] : i32, view<3xi32>
-  %replay_descriptor = buffer.view %replay_meta[%descriptor_origin] : buffer -> view<5xi32>
+  %replay_descriptor = buffer.view %replay_meta[%descriptor_base] : buffer -> view<5xi32>
   view.store %emitted, %replay_descriptor[0] : i32, view<5xi32>
   view.store %position_word, %replay_descriptor[1] : i32, view<5xi32>
   view.store %zero32, %replay_descriptor[2] : i32, view<5xi32>
@@ -240,4 +292,3 @@ kernel.def @mistral5.verify_replay_plan() {
   view.store %minus_one32, %replay_descriptor[4] : i32, view<5xi32>
   kernel.return
 }
-
