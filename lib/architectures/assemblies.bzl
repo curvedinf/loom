@@ -772,6 +772,7 @@ ASSEMBLIES = [
         ],
         architecture_srcs = [
             "//lib/architectures/mistral5:control.loom",
+            "//lib/architectures/mistral5:drafter.loom",
             "//lib/architectures/mistral5:epoch.loom",
             "//lib/architectures/mistral5:model.loom",
         ],

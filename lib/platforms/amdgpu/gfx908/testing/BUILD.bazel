@@ -132,7 +132,7 @@ genrule(
     for name, expected in [
         ("projection", 102),
         ("routing", 6),
-        ("expert", 6),
+        ("expert", 7),
         ("projection_mma", 20),
     ]
     for form in [

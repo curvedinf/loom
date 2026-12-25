@@ -7,6 +7,7 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "control.loom",
+    "drafter.loom",
     "epoch.loom",
     "model.loom",
     "prepare.loom",

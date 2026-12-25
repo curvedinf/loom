@@ -760,6 +760,42 @@ def experts_file(prep):
             "  kernel.launch @mistral5.propose_repeat_anchor[%R, %D](%R, %D, %anchor, %drafts) : [index, index](index, index, buffer, buffer)\n",
         )
     )
+    # Combined proposal -> acceptance pipeline: repeat anchors 4 and 9 for
+    # two draft positions, then verify against target predictions that accept
+    # both tokens on row 0 and stop at the first draft on row 1.
+    pipe_rows, pipe_drafts = 2, 2
+    pipe_anchor = [4, 9]
+    pipe_target = [4, 4, 99, 77, 80, 81]
+    pipe_counts = [2, 0]
+    pipe_tokens_expected = [4, 4, 99, 77, -99, -99]
+    pipe_offsets = [0, 3]
+    lines.append(
+        prep.scenario(
+            "gfx908.mtp_propose_accept_pipeline",
+            [
+                ("anchor", "i32", pipe_rows, -99),
+                ("target", "i32", pipe_rows * (pipe_drafts + 1), -99),
+                ("draft_cache", "i32", pipe_rows * pipe_drafts, -99),
+                ("count", "i32", pipe_rows, -99),
+                ("tokens", "i32", pipe_rows * (pipe_drafts + 1), -99),
+                ("offsets", "i32", pipe_rows, -99),
+            ],
+            {
+                "anchor": prep.bytes_of(pipe_anchor, "i"),
+                "target": prep.bytes_of(pipe_target, "i"),
+            },
+            {
+                "draft_cache": prep.bytes_of([4, 4, 9, 9], "i"),
+                "count": prep.bytes_of(pipe_counts, "i"),
+                "tokens": prep.bytes_of(pipe_tokens_expected, "i"),
+                "offsets": prep.bytes_of(pipe_offsets, "i"),
+            },
+            "  %R = index.constant 2 : index\n"
+            "  %D = index.constant 2 : index\n"
+            "  kernel.launch @mistral5.propose_repeat_anchor[%R, %D](%R, %D, %anchor, %draft_cache) : [index, index](index, index, buffer, buffer)\n"
+            "  kernel.launch @mistral5.accept_greedy_vector[%R, %D](%R, %D, %target, %draft_cache, %count, %tokens, %offsets) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)\n",
+        )
+    )
     return "".join(lines)
 
 

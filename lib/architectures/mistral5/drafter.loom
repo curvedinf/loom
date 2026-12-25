@@ -1,0 +1,20 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+//
+// Public Mistral5 proposal and acceptance command seams. The deterministic
+// anchor-repeat proposal body is replaceable by a trained MTP head behind the
+// same command ABI; verification uses the greedy acceptance-vector kernel.
+
+kernel.decl @mistral5.propose_repeat_anchor(%rows: index, %drafts: index) launch(%rows_arg: index, %drafts_arg: index, %anchor: buffer, %drafts_out: buffer)
+
+kernel.decl @mistral5.accept_greedy_vector(%rows: index, %candidates: index) launch(%rows_arg: index, %candidates_arg: index, %target: buffer, %drafts: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %accepted_offsets: buffer)
+
+command.def public @loom_port.model.propose(%rows: index, %drafts: index) launch(%anchor: buffer, %draft_cache: buffer) {
+  kernel.launch @mistral5.propose_repeat_anchor[%rows, %drafts](%rows, %drafts, %anchor, %draft_cache) : [index, index](index, index, buffer, buffer)
+  command.return
+}
+
+command.def public @loom_port.model.verify_accept(%rows: index, %candidates: index) launch(%target: buffer, %drafts: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %accepted_offsets: buffer) {
+  kernel.launch @mistral5.accept_greedy_vector[%rows, %candidates](%rows, %candidates, %target, %drafts, %accepted_count, %accepted_tokens, %accepted_offsets) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
