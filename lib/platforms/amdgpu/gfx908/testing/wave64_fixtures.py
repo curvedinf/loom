@@ -737,6 +737,29 @@ def experts_file(prep):
             "  kernel.launch @mistral5.accept_greedy_vector[%R, %K](%R, %K, %target, %drafts, %count, %tokens, %offsets) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)\n",
         )
     )
+    # Drafter proposal stage body: one anchor token per row expanded into the
+    # draft-depth candidate slots consumed by the acceptance-vector kernel.
+    prop_rows, prop_drafts = 2, 3
+    prop_anchor = [11, 7]
+    prop_out = [11, 11, 11, 7, 7, 7]
+    lines.insert(
+        0,
+        "kernel.decl @mistral5.propose_repeat_anchor(%rows: index, %drafts: index) launch(%rows_arg: index, %drafts_arg: index, %anchor: buffer, %drafts_out: buffer)\n",
+    )
+    lines.append(
+        prep.scenario(
+            "gfx908.mtp_propose_repeat",
+            [
+                ("anchor", "i32", prop_rows, -99),
+                ("drafts", "i32", prop_rows * prop_drafts, -99),
+            ],
+            {"anchor": prep.bytes_of(prop_anchor, "i")},
+            {"drafts": prep.bytes_of(prop_out, "i")},
+            "  %R = index.constant 2 : index\n"
+            "  %D = index.constant 3 : index\n"
+            "  kernel.launch @mistral5.propose_repeat_anchor[%R, %D](%R, %D, %anchor, %drafts) : [index, index](index, index, buffer, buffer)\n",
+        )
+    )
     return "".join(lines)
 
 

@@ -1,0 +1,27 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Deterministic anchor-repeat drafter proposal stage body. A learned MTP head
+// can replace this body behind the same launch ABI; the repeat policy keeps the
+// proposal/verification pipeline executable without a separate draft checkpoint.
+
+kernel.def @mistral5.propose_repeat_anchor(%rows: index, %drafts: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %drafts_arg: index, %anchor: buffer, %drafts_out: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %drafts = index.assume %drafts_arg [range(%drafts_arg, 1, 16)] : index
+  %origin = index.constant 0 : offset
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %thread = kernel.workitem.id<x> : index
+  %active = index.cmp ult, %thread, %drafts : index
+  scf.if %active {
+    %anchor_view = buffer.view %anchor[%origin] : buffer -> view<[%rows]xi32>
+    %drafts_view = buffer.view %drafts_out[%origin] : buffer -> view<[%rows]x[%drafts]xi32>
+    %token = view.load %anchor_view[%row] : view<[%rows]xi32> -> i32
+    %slot = index.assume %thread [lt(%thread, %drafts)] : index
+    view.store %token, %drafts_view[%row, %slot] : i32, view<[%rows]x[%drafts]xi32>
+  }
+  kernel.return
+}

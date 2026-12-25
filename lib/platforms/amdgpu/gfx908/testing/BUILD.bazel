@@ -35,6 +35,7 @@ _EXPERT_SOURCES = [
     "//lib/programs/ffn:latent_relu2_experts_sources",
     "//lib/programs/output:last_greedy.loom",
     "//lib/kernels/mistral5:accept.loom",
+    "//lib/kernels/mistral5:propose.loom",
     "//lib/platforms/portable/experts:cooperative_wave64",
     "//lib/kernels/experts:grouped_geometry.loom",
     "//lib/kernels/projection:ultralow_codec.loom",
@@ -131,7 +132,7 @@ genrule(
     for name, expected in [
         ("projection", 102),
         ("routing", 6),
-        ("expert", 5),
+        ("expert", 6),
         ("projection_mma", 20),
     ]
     for form in [
