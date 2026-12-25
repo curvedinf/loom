@@ -268,7 +268,7 @@ func.def public inline @ordinary.epoch_root(%tokens: i64) -> (buffer) {
 
 def _shape_preparation(entry):
     source = "func.decl @ordinary_declare_stage(%root: buffer, %tokens: i64, %weights: buffer, %pool: i64, %options: buffer) -> (i32)\n"
-    source += "func.def public inline @ordinary.state_bytes() -> (offset) {\n  %bytes = index.constant 44 : offset\n  func.return %bytes : offset\n}\n"
+    source += "func.def public inline @ordinary.state_bytes() -> (offset) {\n  %bytes = index.constant 76 : offset\n  func.return %bytes : offset\n}\n"
     for rows in _SHAPE_ROWS if entry.decode_root else []:
         source += "global.rodata.def @ordinary_shape_" + str(rows) + ' = bytes("' + _hex_ascii(_shape_root(entry.family, rows)) + '")\n'
     source += "func.def @ordinary.prepare_shapes(%state: buffer, %capacity: i64, %fallback: i32, %weights: buffer, %pool: i64, %options: buffer) -> (i32) {\n  %count0 = scalar.constant 0 : i32\n"

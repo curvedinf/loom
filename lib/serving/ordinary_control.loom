@@ -64,6 +64,17 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
   %eos_origin = index.constant 2060 : offset
   %terminal = buffer.view %metadata[%eos_origin] : buffer -> view<1xi32>
   view.store %eos, %terminal[0] : i32, view<1xi32>
+  %sample_origin = index.constant 44 : offset
+  %sample_dest = index.constant 1556 : offset
+  %sample_bytes = index.constant 32 : offset
+  %sample_required = index.constant 76 : offset
+  %control_bytes = buffer.length %control_state
+  %has_sample = index.cmp uge, %control_bytes, %sample_required : offset
+  scf.if %has_sample {
+    buffer.copy %control_state[%sample_origin], %metadata[%sample_dest], %sample_bytes
+  } else {
+    buffer.fill %zero32, %metadata[%sample_dest], %sample_bytes : i32
+  }
   %transfer_plan = func.call @generation.full_packet_transfers(%metadata, %tokens) : (buffer, buffer) -> (buffer)
   %transfer_offset = scalar.constant 0 : i64
   %transfer_length = scalar.constant 80 : i64

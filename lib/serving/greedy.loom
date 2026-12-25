@@ -91,5 +91,19 @@ func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i6
 }
 
 func.def public @bind_request(%state: buffer, %row: i32, %options: buffer) {
+  %origin = index.constant 44 : offset
+  %required = index.constant 76 : offset
+  %extent = buffer.length %state
+  %fits = index.cmp uge, %extent, %required : offset
+  %zero = scalar.constant 0 : i32
+  %eight = index.constant 8 : index
+  %one = index.constant 1 : index
+  %first = index.constant 0 : index
+  scf.if %fits {
+    %tail = buffer.view %state[%origin] : buffer -> view<8xi32>
+    scf.for %i = [%first to %eight step %one] {
+      view.store %zero, %tail[%i] : i32, view<8xi32>
+    }
+  }
   func.return
 }

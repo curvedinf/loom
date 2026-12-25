@@ -1,9 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 //
-// Request policy for the opt-in sampling path. Validation is intentionally
-// independent of the output implementation so a deployment cannot admit
-// out-of-range temperature/top-p/top-k/min-p/seed values.
+// Request policy and canonical sampling record for the opt-in sampling path.
 
 func.decl @loom_port.request.check(%condition: i1)
 
@@ -36,7 +34,6 @@ func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i6
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %zero64 = scalar.constant 0 : i64
-  %one64 = scalar.constant 1 : i64
   %max_top_k = scalar.constant 262208 : i64
   %zero_f = scalar.constant 0.0 : f64
   %one_f = scalar.constant 1.0 : f64
@@ -67,7 +64,6 @@ func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i6
     %is_top_p = func.call @text.equal(%key, %top_p_key) : (buffer, buffer) -> (i1)
     %is_top_k = func.call @text.equal(%key, %top_k_key) : (buffer, buffer) -> (i1)
     %is_min_p = func.call @text.equal(%key, %min_p_key) : (buffer, buffer) -> (i1)
-    %is_seed = func.call @text.equal(%key, %seed_key) : (buffer, buffer) -> (i1)
     %value_begin = view.load %records[%i, 2] : view<[%extent]x5xi64> -> i64
     %value_length = view.load %records[%i, 3] : view<[%extent]x5xi64> -> i64
     %valid = scf.if %is_temperature -> (i1) {
@@ -98,6 +94,7 @@ func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i6
             %ok = scalar.andi %lower, %upper : i1
             scf.yield %ok : i1
           } else {
+            %is_seed = func.call @text.equal(%key, %seed_key) : (buffer, buffer) -> (i1)
             %seed_valid = scf.if %is_seed -> (i1) {
               %value = func.call @parse_i64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (i64)
               %ok = scalar.cmpi sge, %value, %zero64 : i64
@@ -118,12 +115,107 @@ func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i6
     %error = global.load @sampling.request_error : buffer
     func.call @require(%condition, %error) : (i32, buffer)
   }
-  // The validated request remains owned by the policy caller and is returned
-  // intact; consumers may parse canonical parameters without a second policy
-  // pass or mutate shared defaults.
-  func.return %request : buffer
+  %seed_default = scalar.trunci %nonce : i64 to i32
+  %temp_default = scalar.constant 0 : i32
+  %top_p_default = scalar.constant 1065353216 : i32
+  %min_p_default = scalar.constant 0 : i32
+  %top_k_default = scalar.constant 0 : i32
+  %temp_bits, %top_p_bits, %top_k_bits, %min_p_bits, %seed_bits = scf.for %i = [%c0 to %extent step %c1](%temp = %temp_default : i32, %topp = %top_p_default : i32, %topk = %top_k_default : i32, %minp = %min_p_default : i32, %seed = %seed_default : i32) -> (i32, i32, i32, i32, i32) {
+    %begin = view.load %records[%i, 0] : view<[%extent]x5xi64> -> i64
+    %length = view.load %records[%i, 1] : view<[%extent]x5xi64> -> i64
+    %used = func.call @unescape(%request, %begin, %length, %storage, %zero64) : (buffer, i64, i64, buffer, i64) -> (i64)
+    %bounded_used = scalar.assume %used [range(%used, 0, 9223372036854775807)] : i64
+    %key_length = index.cast %bounded_used : i64 to offset
+    %key = buffer.alloca<private> align(1) %key_length : buffer
+    buffer.copy %storage[%origin], %key[%origin], %key_length
+    %is_temperature = func.call @text.equal(%key, %temperature_key) : (buffer, buffer) -> (i1)
+    %is_top_p = func.call @text.equal(%key, %top_p_key) : (buffer, buffer) -> (i1)
+    %is_top_k = func.call @text.equal(%key, %top_k_key) : (buffer, buffer) -> (i1)
+    %is_min_p = func.call @text.equal(%key, %min_p_key) : (buffer, buffer) -> (i1)
+    %is_seed = func.call @text.equal(%key, %seed_key) : (buffer, buffer) -> (i1)
+    %value_begin = view.load %records[%i, 2] : view<[%extent]x5xi64> -> i64
+    %value_length = view.load %records[%i, 3] : view<[%extent]x5xi64> -> i64
+    %new_temp = scf.if %is_temperature -> (i32) {
+      %value = func.call @parse_f64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (f64)
+      %narrow = scalar.fptrunc %value : f64 to f32
+      %bits = scalar.bitcast %narrow : f32 to i32
+      scf.yield %bits : i32
+    } else {
+      scf.yield %temp : i32
+    }
+    %new_topp = scf.if %is_top_p -> (i32) {
+      %value = func.call @parse_f64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (f64)
+      %narrow = scalar.fptrunc %value : f64 to f32
+      %bits = scalar.bitcast %narrow : f32 to i32
+      scf.yield %bits : i32
+    } else {
+      scf.yield %topp : i32
+    }
+    %new_topk = scf.if %is_top_k -> (i32) {
+      %value = func.call @parse_i64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (i64)
+      %narrow = scalar.trunci %value : i64 to i32
+      scf.yield %narrow : i32
+    } else {
+      scf.yield %topk : i32
+    }
+    %new_minp = scf.if %is_min_p -> (i32) {
+      %value = func.call @parse_f64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (f64)
+      %narrow = scalar.fptrunc %value : f64 to f32
+      %bits = scalar.bitcast %narrow : f32 to i32
+      scf.yield %bits : i32
+    } else {
+      scf.yield %minp : i32
+    }
+    %new_seed = scf.if %is_seed -> (i32) {
+      %value = func.call @parse_i64(%request, %value_begin, %value_length) : (buffer, i64, i64) -> (i64)
+      %narrow = scalar.trunci %value : i64 to i32
+      scf.yield %narrow : i32
+    } else {
+      scf.yield %seed : i32
+    }
+    scf.yield %new_temp, %new_topp, %new_topk, %new_minp, %new_seed : i32, i32, i32, i32, i32
+  }
+  %zero_i32 = scalar.constant 0 : i32
+  %one_i32 = scalar.constant 1 : i32
+  %temp_nonzero = scalar.cmpi ne, %temp_bits, %zero_i32 : i32
+  %topk_sampling = scalar.cmpi sgt, %top_k_bits, %one_i32 : i32
+  %topp_changed = scalar.cmpi ne, %top_p_bits, %top_p_default : i32
+  %minp_nonzero = scalar.cmpi ne, %min_p_bits, %zero_i32 : i32
+  %flag0 = scalar.ori %temp_nonzero, %topk_sampling : i1
+  %flag1 = scalar.ori %topp_changed, %minp_nonzero : i1
+  %sample_flag = scalar.ori %flag0, %flag1 : i1
+  %flag_i32 = scalar.extui %sample_flag : i1 to i32
+  %bytes = index.constant 32 : offset
+  %canonical = buffer.alloca<private> align(4) %bytes : buffer
+  %record = buffer.view %canonical[%origin] : buffer -> view<8xi32>
+  view.store %temp_bits, %record[0] : i32, view<8xi32>
+  view.store %top_p_bits, %record[1] : i32, view<8xi32>
+  view.store %top_k_bits, %record[2] : i32, view<8xi32>
+  view.store %min_p_bits, %record[3] : i32, view<8xi32>
+  view.store %seed_bits, %record[4] : i32, view<8xi32>
+  view.store %zero_i32, %record[5] : i32, view<8xi32>
+  view.store %zero_i32, %record[6] : i32, view<8xi32>
+  view.store %flag_i32, %record[7] : i32, view<8xi32>
+  func.return %canonical : buffer
 }
 
 func.def public @bind_request(%state: buffer, %row: i32, %options: buffer) {
+  %origin = index.constant 0 : offset
+  %tail_origin = index.constant 44 : offset
+  %bytes = index.constant 32 : offset
+  %required = index.constant 76 : offset
+  %state_bytes = buffer.length %state
+  %options_bytes = buffer.length %options
+  %fits = index.cmp uge, %state_bytes, %required : offset
+  %valid_options = index.cmp uge, %options_bytes, %bytes : offset
+  %copy = scalar.andi %fits, %valid_options : i1
+  scf.if %copy {
+    buffer.copy %options[%origin], %state[%tail_origin], %bytes
+  } else {
+    scf.if %fits {
+      %zero = scalar.constant 0 : i32
+      buffer.fill %zero, %state[%tail_origin], %bytes : i32
+    }
+  }
   func.return
 }

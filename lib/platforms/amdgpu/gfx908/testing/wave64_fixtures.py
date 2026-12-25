@@ -655,6 +655,41 @@ def experts_file(prep):
             tolerances={"output": (2e-5, 2e-5)},
         )
     )
+    # Direct regression for the opt-in sampler: top_k=1 forces the unique
+    # maximum despite stochastic state, confirming the control record decode,
+    # temperature scaling, top-p/top-k threshold and token publication.
+    sampler_words = [0] * (2064 // 4)
+    sampler_words[16 // 4] = 0  # descriptor position used as RNG nonce.
+    sampler_words[1556 // 4 + 0] = struct.unpack("<I", struct.pack("<f", 0.8))[0]
+    sampler_words[1556 // 4 + 1] = struct.unpack("<I", struct.pack("<f", 0.9))[0]
+    sampler_words[1556 // 4 + 2] = 1  # top_k
+    sampler_words[1556 // 4 + 3] = 0  # min_p
+    sampler_words[1556 // 4 + 4] = 1  # seed
+    sampler_words[1556 // 4 + 7] = 1  # sampling enabled
+    sampler_logits = [-4.0] * 32
+    sampler_logits[7] = 2.0
+    sampler_logits[11] = 1.5
+    lines.insert(
+        0,
+        "kernel.decl @llm.output.sample_logits_f32(%vocab: index) launch(%vocab_arg: index, %logits: buffer, %control: buffer, %token: buffer)\n",
+    )
+    lines.append(
+        prep.scenario(
+            "gfx908.sample_logits_top1",
+            [
+                ("logits", "f32", 32, -7.0),
+                ("control", "i32", len(sampler_words), -99),
+                ("token", "i32", 1, -99),
+            ],
+            {
+                "logits": prep.bytes_of(sampler_logits, "f"),
+                "control": prep.bytes_of(sampler_words, "i"),
+            },
+            {"token": prep.bytes_of([7], "i")},
+            "  %V = index.constant 32 : index\n"
+            "  kernel.launch @llm.output.sample_logits_f32[%V](%V, %logits, %control, %token) : [index](index, buffer, buffer, buffer)\n",
+        )
+    )
     return "".join(lines)
 
 

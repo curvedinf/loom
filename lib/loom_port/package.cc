@@ -423,7 +423,7 @@ bool GgufConfiguration::WritePackage(loomc_context_t *context,
   loomc_module_t *raw_control = nullptr;
   const auto *sampling = std::string_view(files.family) == "qwen4exp"
                              ? resources::kGreedySampling
-                             : resources::kGreedy;
+                             : resources::kSamplingPolicy;
   std::vector<std::string> control_products{path_for(files.execution),
                                             path_for(sampling)};
   for (const auto &product : text.helper_requirements) {
