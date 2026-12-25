@@ -1,0 +1,140 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Shared multi-span row accounting for the Mistral5 sparse cache and output
+// paths. Ordinary and speculative epochs describe packed activation rows with
+// a header [token_count, span_count, output_count] followed by 20-byte span
+// descriptors [length, position, packed_begin, resident_row, selection].
+// Legacy single-descriptor kernel fixtures use the descriptor at the supplied
+// control origin directly; production plans always carry a valid span count.
+
+func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %control: buffer) -> (i1, index)
+
+// Resolve one packed activation row to its absolute position and resident
+// sequence row. The returned position includes the intra-span token offset.
+func.def public inline @mistral5.row_span(%control: buffer, %control_origin: offset, %row: index, %rows: index, %capacity: index) -> (i1, index, index) {
+  %header_origin = index.constant 0 : offset
+  %one = index.constant 1 : index
+  %sixteen = index.constant 16 : index
+  %zero = index.constant 0 : index
+  %false = scalar.constant false : i1
+  %true = scalar.constant true : i1
+  %twenty = index.constant 20 : offset
+  %safe_control_origin = index.assume %control_origin [range(%control_origin, 0, 9223372036854775807)] : offset
+  %header = buffer.view %control[%header_origin] : buffer -> view<3xi32>
+  %span_word = view.load %header[1] : view<3xi32> -> i32
+  %token_word = view.load %header[0] : view<3xi32> -> i32
+  %span_count0 = index.cast %span_word : i32 to index
+  %token_count0 = index.cast %token_word : i32 to index
+  %span_min = index.cmp uge, %span_count0, %one : index
+  %span_max = index.cmp ule, %span_count0, %sixteen : index
+  %multi = scalar.andi %span_min, %span_max : i1
+  %out_valid, %out_position, %out_resident = scf.if %multi -> (i1, index, index) {
+    %found, %span_position, %span_resident = scf.for %span = [%zero to %span_count0 step %one](%found0 = %false : i1, %position0 = %zero : index, %resident0 = %zero : index) -> (i1, index, index) {
+      %relative = index.scale %span, %twenty : index, offset -> offset
+      %descriptor_origin = index.add %safe_control_origin, %relative : offset
+      %safe_descriptor_origin = index.assume %descriptor_origin [range(%descriptor_origin, 0, 9223372036854775807)] : offset
+      %descriptor = buffer.view %control[%safe_descriptor_origin] : buffer -> view<5xi32>
+      %length_word = view.load %descriptor[0] : view<5xi32> -> i32
+      %base_word = view.load %descriptor[1] : view<5xi32> -> i32
+      %begin_word = view.load %descriptor[2] : view<5xi32> -> i32
+      %resident_word = view.load %descriptor[3] : view<5xi32> -> i32
+      %length = index.cast %length_word : i32 to index
+      %safe_length = index.assume %length [range(%length, 0, 2147483647)] : index
+      %base = index.cast %base_word : i32 to index
+      %safe_base = index.assume %base [range(%base, 0, 2147483647)] : index
+      %begin = index.cast %begin_word : i32 to index
+      %safe_begin = index.assume %begin [range(%begin, 0, 2147483647)] : index
+      %resident_value = index.cast %resident_word : i32 to index
+      %safe_resident = index.assume %resident_value [range(%resident_value, 0, 15)] : index
+      %at_or_after = index.cmp uge, %row, %safe_begin : index
+      %offset = scf.if %at_or_after -> (index) {
+        %value = index.sub %row, %safe_begin : index
+        scf.yield %value : index
+      } else {
+        scf.yield %zero : index
+      }
+      %inside = index.cmp ult, %offset, %safe_length : index
+      %matches = scalar.andi %at_or_after, %inside : i1
+      %unset = scalar.cmpi eq, %found0, %false : i1
+      %take = scalar.andi %matches, %unset : i1
+      %candidate = index.add %safe_base, %offset : index
+      %next_found = scf.select %take, %true, %found0 : i1
+      %next_position = scf.select %take, %candidate, %position0 : index
+      %next_resident = scf.select %take, %safe_resident, %resident0 : index
+      scf.yield %next_found, %next_position, %next_resident : i1, index, index
+    }
+    %row_in_tokens = index.cmp ult, %row, %token_count0 : index
+    %in_context = index.cmp ult, %span_position, %capacity : index
+    %a = scalar.andi %found, %row_in_tokens : i1
+    %valid = scalar.andi %a, %in_context : i1
+    scf.yield %valid, %span_position, %span_resident : i1, index, index
+  } else {
+    %legacy_valid, %legacy_position = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+    scf.yield %legacy_valid, %legacy_position, %zero : i1, index, index
+  }
+  %safe_position = index.assume %out_position [range(%out_position, 0, 2147483647)] : index
+  %safe_resident = index.assume %out_resident [range(%out_resident, 0, 15)] : index
+  func.return %out_valid, %safe_position, %safe_resident : i1, index, index
+}
+
+// Per-resident-row page-map origin inside the shared origins buffer.
+func.def public inline @mistral5.row_map_origin(%map_origin: offset, %capacity: index, %row: index) -> (offset) {
+  %sixty_three = index.constant 63 : index
+  %sixty_four = index.constant 64 : index
+  %word_bytes = index.constant 4 : offset
+  %safe_capacity = index.assume %capacity [range(%capacity, 0, 2147483647)] : index
+  %padded_capacity = index.add %safe_capacity, %sixty_three : index
+  %bounded_padded = index.assume %padded_capacity [range(%padded_capacity, 0, 2147483647)] : index
+  %block_count = index.div %bounded_padded, %sixty_four : index
+  %row_bytes = index.scale %block_count, %word_bytes : index, offset -> offset
+  %relative_origin = index.scale %row, %row_bytes : index, offset -> offset
+  %origin = index.add %map_origin, %relative_origin : offset
+  %safe_origin = index.assume %origin [range(%origin, 0, 9223372036854775807)] : offset
+  func.return %safe_origin : offset
+}
+
+// Base absolute position of the span owning one selected output slot. Kept
+// separate from row_span so sampling seeds remain stable for single spans.
+func.def public inline @mistral5.selected_span_position(%control: buffer, %slot: index) -> (i32) {
+  %header_origin = index.constant 0 : offset
+  %selection_origin = index.constant 1292 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %twenty = index.constant 20 : offset
+  %zero32 = scalar.constant 0 : i32
+  %header = buffer.view %control[%header_origin] : buffer -> view<3xi32>
+  %span_word = view.load %header[1] : view<3xi32> -> i32
+  %selections = buffer.view %control[%selection_origin] : buffer -> view<64xi32>
+  %row_word = view.load %selections[%slot] : view<64xi32> -> i32
+  %row0_cast = index.cast %row_word : i32 to index
+  %row = index.assume %row0_cast [range(%row0_cast, 0, 511)] : index
+  %span_count0 = index.cast %span_word : i32 to index
+  %span_count = index.assume %span_count0 [range(%span_count0, 0, 16)] : index
+  %descriptor_base = index.constant 12 : offset
+  %position = scf.for %span = [%zero to %span_count step %one](%base_position = %zero32 : i32) -> (i32) {
+    %relative = index.scale %span, %twenty : index, offset -> offset
+    %descriptor_origin = index.add %descriptor_base, %relative : offset
+    %safe_descriptor_origin = index.assume %descriptor_origin [range(%descriptor_origin, 0, 9223372036854775807)] : offset
+    %descriptor = buffer.view %control[%safe_descriptor_origin] : buffer -> view<5xi32>
+    %length_word = view.load %descriptor[0] : view<5xi32> -> i32
+    %base_word = view.load %descriptor[1] : view<5xi32> -> i32
+    %begin_word = view.load %descriptor[2] : view<5xi32> -> i32
+    %begin_cast = index.cast %begin_word : i32 to index
+    %begin = index.assume %begin_cast [range(%begin_cast, 0, 2147483647)] : index
+    %length_cast = index.cast %length_word : i32 to index
+    %length = index.assume %length_cast [range(%length_cast, 0, 2147483647)] : index
+    %at_or_after = index.cmp uge, %row, %begin : index
+    %offset = scf.if %at_or_after -> (index) {
+      %value = index.sub %row, %begin : index
+      scf.yield %value : index
+    } else {
+      scf.yield %zero : index
+    }
+    %inside = index.cmp ult, %offset, %length : index
+    %match = scalar.andi %at_or_after, %inside : i1
+    %next = scf.select %match, %base_word, %base_position : i32
+    scf.yield %next : i32
+  }
+  func.return %position : i32
+}

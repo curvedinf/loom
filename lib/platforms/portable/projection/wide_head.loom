@@ -45,6 +45,43 @@ func.def inline @llm_portable_head_dot(%tag: index, %K: index, %origin: offset, 
   func.return %sum : f32
 }
 
+func.def inline @llm_portable_head_dot_row(%tag: index, %K: index, %rows: index, %row: index, %origin: offset, %input: buffer, %weight: buffer) -> (f32) {
+  %unaligned = scalar.constant false : i1
+  %partial = scf.switch %tag -> (f32) {
+    case 1 {
+      %codec = index.constant 1 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    case 8 {
+      %codec = index.constant 8 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    case 12 {
+      %codec = index.constant 12 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    case 14 {
+      %codec = index.constant 14 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    case 30 {
+      %codec = index.constant 30 : index
+      %dot = template.apply<@llm.portable.projection.gemv_dot>(%codec, %rows, %K, %row, %origin, %input, %weight, %unaligned) : (index, index, index, index, offset, buffer, buffer, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    default {
+      %zero = scalar.constant 0.0 : f32
+      scf.yield %zero : f32
+    }
+  }
+  %sum = kernel.subgroup.reduce<addf> %partial : f32
+  func.return %sum : f32
+}
+
 func.def pure inline @llm_portable_head_grid(%vocab: index, %tile: index) -> (index) {
   %one = index.constant 1 : index
   %tail = index.sub %tile, %one : index
@@ -194,6 +231,60 @@ kernel.def target(@llm.platform.target.wave32) @llm.portable.head_reduce() {
     view.store %winner, %token[0] : i32, view<1xi32>
   }
   kernel.return
+}
+
+
+// Multi-row selected logits: each output slot owns one normalized hidden row.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.head_logits_rows(%vocab: index, %rows: index) {
+  %one = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %waves : index
+  %groups = func.call pure @llm_portable_head_grid(%vocab, %waves) : (index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %vocab: index, %rows: index, %tag: index, %stride: offset, %control: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %K = index.assume %width [range(%width, 256, 8192), multiple_of(%width, 32)] : index
+  %bounded_rows = index.assume %rows [range(%rows, 1, 16)] : index
+  %zero = index.constant 0 : index
+  %base = index.constant 0 : offset
+  %waves = index.constant 4 : index
+  %header = buffer.view %control[%base] : buffer -> view<3xi32>
+  %output_word = view.load %header[2] : view<3xi32> -> i32
+  %output_count = index.cast %output_word : i32 to index
+  %slot0 = kernel.workgroup.id<y> : index
+  %slot = index.assume %slot0 [lt(%slot0, %bounded_rows)] : index
+  %slot_active = index.cmp ult, %slot, %output_count : index
+  %group = kernel.workgroup.id<x> : index
+  %subgroup = kernel.subgroup.id : index
+  %column = index.madd %group, %waves, %subgroup : index
+  %inside = index.cmp ult, %column, %vocab : index
+  %active = scalar.andi %slot_active, %inside : i1
+  scf.if %active {
+    %origin = index.scale %column, %stride : index, offset -> offset
+    %value = func.call @llm_portable_head_dot_row(%tag, %K, %bounded_rows, %slot, %origin, %input, %weight) : (index, index, index, index, offset, buffer, buffer) -> (f32)
+    %lane = kernel.subgroup.lane.id : index
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      %logits = buffer.view %output[%base] : buffer -> view<[%bounded_rows]x[%vocab]xf32>
+      %id = index.assume %column [lt(%column, %vocab)] : index
+      view.store %value, %logits[%slot, %id] : f32, view<[%bounded_rows]x[%vocab]xf32>
+    }
+  }
+  kernel.return
+}
+
+template.decl @llm.platform.output.wide_head_rows(%K: index, %N: index, %tag: index, %B: index, %rows: index, %control: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
+
+template.def<@llm.platform.output.wide_head_rows> priority(10) @llm_portable_wide_head_rows(%K: index, %N: index, %tag: index, %B: index, %rows: index, %control: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1) {
+  %valid = template.apply<@llm.platform.output.wide_head_supported>(%K, %N, %tag, %B) : (index, index, index, index) -> (i1)
+  scf.if %valid {
+    %block, %wire_bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+    %blocks = index.div %K, %block : index
+    %row_bytes = index.mul %blocks, %wire_bytes : index
+    %stride = index.cast %row_bytes : index to offset
+    kernel.launch @llm.portable.head_logits_rows[%N, %rows](%K, %N, %rows, %tag, %stride, %control, %input, %weight, %output) : [index, index](index, index, index, index, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return %valid : i1
 }
 
 template.decl @llm.platform.output.wide_head(%K: index, %N: index, %tag: index, %B: index, %greedy: i1, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)

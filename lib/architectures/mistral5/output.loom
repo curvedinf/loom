@@ -1,0 +1,47 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Multi-row output path for ordinary Mistral5 epochs. Selected output slots
+// are mapped by the metadata header and selection table produced by the
+// control encoder, so one epoch can produce tokens for several resident rows.
+template.decl @llm.mistral5.output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32)
+
+template.decl @llm.platform.output.wide_head_rows(%K: index, %N: index, %tag: index, %B: index, %rows: index, %control: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
+
+template.decl @llm.output.transform_logits(%vocab: index, %logits: buffer)
+
+kernel.decl @mistral5.output_norm_selected(%grid_slots: index) launch(%slots: index, %input_rows: index, %width: index, %epsilon: f32, %control: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+
+kernel.decl @mistral5.output_sample_logits_rows_f32(%grid_slots: index) launch(%slots: index, %vocab_arg: index, %logits: buffer, %control: buffer, %token: buffer)
+
+kernel.decl @qwen38_greedy_argmax_partial_rows_f32(%rows$32: index, %vocab$33: index) launch(%rows$34: index, %vocab$35: index, %logits: buffer, %partial_logits: buffer, %partial_ids: buffer)
+
+kernel.decl @qwen38_greedy_argmax_reduce_rows_f32(%rows$39: index, %vocab$40: index) launch(%rows$41: index, %vocab$42: index, %partial_logits: buffer, %partial_ids: buffer, %output: buffer)
+
+template.def<@llm.mistral5.output_policy> @mistral5_output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32) {
+  %word = index.constant 4 : offset
+  %sixteen = index.constant 16 : index
+  %slots_raw = index.min %capacity, %sixteen : index
+  %slots = index.assume %slots_raw [range(%slots_raw, 1, 16)] : index
+  %normalized_elements = index.mul %slots, %hidden : index
+  %normalized_bytes = index.scale %normalized_elements, %word : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
+  kernel.launch @mistral5.output_norm_selected[%slots](%slots, %capacity, %hidden, %epsilon, %control, %input, %gamma, %normalized) : [index](index, index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
+  %logit_elements = index.mul %slots, %vocab : index
+  %logit_bytes = index.scale %logit_elements, %word : index, offset -> offset
+  %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
+  %supported = template.apply<@llm.platform.output.wide_head_rows>(%hidden, %vocab, %weight_tag, %weight_bytes, %slots, %control, %normalized, %weight, %logits) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer) -> (i1)
+  template.apply<@llm.output.transform_logits>(%vocab, %logits) : (index, buffer)
+  %tile = index.constant 4096 : index
+  %tile_minus_one = index.constant 4095 : index
+  %rounded = index.add %vocab, %tile_minus_one : index
+  %parts = index.div %rounded, %tile : index
+  %partial_elements = index.mul %slots, %parts : index
+  %partial_bytes = index.scale %partial_elements, %word : index, offset -> offset
+  %partial_logits = buffer.alloca<global> align(256) %partial_bytes : buffer
+  %partial_ids = buffer.alloca<global> align(256) %partial_bytes : buffer
+  kernel.launch @qwen38_greedy_argmax_partial_rows_f32[%slots, %vocab](%slots, %vocab, %logits, %partial_logits, %partial_ids) : [index, index](index, index, buffer, buffer, buffer)
+  kernel.launch @qwen38_greedy_argmax_reduce_rows_f32[%slots, %vocab](%slots, %vocab, %partial_logits, %partial_ids, %token) : [index, index](index, index, buffer, buffer, buffer)
+  kernel.launch @mistral5.output_sample_logits_rows_f32[%slots](%slots, %vocab, %logits, %control, %token) : [index](index, index, buffer, buffer, buffer)
+  template.return
+}

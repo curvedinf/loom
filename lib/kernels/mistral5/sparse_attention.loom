@@ -3,9 +3,11 @@
 
 target.decl @llm.platform.target.wave32
 
-func.decl @llm.attention.descriptor_position(%row: index, %rows: index, %capacity: index, %origin: offset, %control: buffer) -> (i1, index)
+func.decl @mistral5.row_span(%control: buffer, %control_origin: offset, %row: index, %rows: index, %capacity: index) -> (i1, index, index)
 
 func.decl @qwen38_kv_position(%capacity: index, %map: buffer, %origin: offset, %position: index, %pool: index) -> (index)
+
+func.decl @mistral5.row_map_origin(%map_origin: offset, %capacity: index, %row: index) -> (offset)
 
 func.decl @llm.portable.recurrent.encode_bf16(%value: f32) -> (i16)
 
@@ -17,32 +19,36 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.publish_bf16(%rows: ind
   kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%subgroup, %one, %one) : index
 } launch(%rows: index, %width: index, %stride: index, %capacity: index, %pool: index, %control_origin: offset, %map_origin: offset, %cache_origin: offset, %control: buffer, %map: buffer, %input: buffer, %arena: buffer) {
   %row0 = kernel.workgroup.id<x> : index
-  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
   %lane = kernel.workitem.id<x> : index
   %subgroup = target.subgroup.size : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %two = index.constant 2 : index
   %origin = index.constant 0 : offset
-  %valid, %position = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  %valid, %position, %resident = func.call @mistral5.row_span(%control, %control_origin, %row, %rows, %capacity) : (buffer, offset, index, index, index) -> (i1, index, index)
+  %row_map_raw = func.call @mistral5.row_map_origin(%map_origin, %capacity, %resident) : (offset, index, index) -> (offset)
+  %row_map_origin = index.assume %row_map_raw [range(%row_map_raw, 0, 9223372036854775807)] : offset
   scf.if %valid {
     %paged = index.cmp ne, %pool, %zero : index
     %physical_capacity = scf.select %paged, %pool, %capacity : index
-    %physical0 = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %position, %pool) : (index, buffer, offset, index, index) -> (index)
+    %physical0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %position, %pool) : (index, buffer, offset, index, index) -> (index)
     %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
-    %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%width]xf32>
-    %pairs = index.div %width, %two : index
-    %stride_pairs = index.div %stride, %two : index
+    %safe_width = index.assume %width [range(%width, 0, 4096)] : index
+    %safe_stride = index.assume %stride [range(%stride, 0, 4096)] : index
+    %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%safe_width]xf32>
+    %pairs = index.div %safe_width, %two : index
+    %stride_pairs = index.div %safe_stride, %two : index
     %destination = buffer.view %arena[%cache_origin] : buffer -> view<[%physical_capacity]x[%stride_pairs]xi32>
     %shift = scalar.constant 16 : i32
     scf.for %pair0 = [%lane to %pairs step %subgroup] {
       %pair = index.assume %pair0 [lt(%pair0, %stride_pairs)] : index
       %column0 = index.mul %pair, %two : index
-      %column = index.assume %column0 [lt(%column0, %width)] : index
+      %column = index.assume %column0 [lt(%column0, %safe_width)] : index
       %column_hi0 = index.add %column, %one : index
-      %column_hi = index.assume %column_hi0 [lt(%column_hi0, %width)] : index
-      %a = view.load %source[%row, %column] : view<[%rows]x[%width]xf32> -> f32
-      %b = view.load %source[%row, %column_hi] : view<[%rows]x[%width]xf32> -> f32
+      %column_hi = index.assume %column_hi0 [lt(%column_hi0, %safe_width)] : index
+      %a = view.load %source[%row, %column] : view<[%rows]x[%safe_width]xf32> -> f32
+      %b = view.load %source[%row, %column_hi] : view<[%rows]x[%safe_width]xf32> -> f32
       %a16 = func.call @llm.portable.recurrent.encode_bf16(%a) : (f32) -> (i16)
       %b16 = func.call @llm.portable.recurrent.encode_bf16(%b) : (f32) -> (i16)
       %low = scalar.extui %a16 : i16 to i32
@@ -118,14 +124,16 @@ template.def<@mistral5.sparse_qk_body> device @mistral5_sparse_qk_vector(%rows: 
   %tile_row0 = kernel.workgroup.id<y> : index
   %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
   %row0 = index.add %first, %tile_row : index
-  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
   %lane = kernel.workitem.id<x> : index
   %subgroup = target.subgroup.size : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %top = index.constant 2048 : index
   %origin = index.constant 0 : offset
-  %valid, %last = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  %valid, %last, %resident = func.call @mistral5.row_span(%control, %control_origin, %row, %rows, %capacity) : (buffer, offset, index, index, index) -> (i1, index, index)
+  %row_map_raw = func.call @mistral5.row_map_origin(%map_origin, %capacity, %resident) : (offset, index, index) -> (offset)
+  %row_map_origin = index.assume %row_map_raw [range(%row_map_raw, 0, 9223372036854775807)] : offset
   scf.if %valid {
     %visible = index.add %last, %one : index
     %count = index.min %visible, %top : index
@@ -153,7 +161,7 @@ template.def<@mistral5.sparse_qk_body> device @mistral5_sparse_qk_vector(%rows: 
       %id = view.load %ids[%row, %slot_safe] : view<[%rows]x2048xi32> -> i32
       %token = index.cast %id : i32 to index
       %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
-      %physical0 = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+      %physical0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
       %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
       %dot = func.call @mistral5.sparse_qk_dot(%rows, %physical_capacity, %queries, %keys, %row, %head, %physical) : (index, index, view<[%rows]x16x256xf32>, view<[%physical_capacity]x256xi16>, index, index, index) -> (f32)
       %score = scalar.mulf %dot, %scale : f32
@@ -175,10 +183,12 @@ template.def<@mistral5.sparse_qk_body> device target(@mistral5.sparse_qk_gfx11) 
   %tile_row0 = kernel.workgroup.id<y> : index
   %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
   %row0 = index.add %first, %tile_row : index
-  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
   %block = kernel.workgroup.id<x> : index
   %start = index.mul %block, %sixteen : index
-  %valid, %last = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  %valid, %last, %resident = func.call @mistral5.row_span(%control, %control_origin, %row, %rows, %capacity) : (buffer, offset, index, index, index) -> (i1, index, index)
+  %row_map_raw = func.call @mistral5.row_map_origin(%map_origin, %capacity, %resident) : (offset, index, index) -> (offset)
+  %row_map_origin = index.assume %row_map_raw [range(%row_map_raw, 0, 9223372036854775807)] : offset
   %visible = index.add %last, %one : index
   %count = index.min %visible, %top : index
   %hit = index.cmp ult, %start, %count : index
@@ -197,7 +207,7 @@ template.def<@mistral5.sparse_qk_body> device target(@mistral5.sparse_qk_gfx11) 
       %id = view.load %ids[%row, %safe_slot] : view<[%rows]x2048xi32> -> i32
       %token = index.cast %id : i32 to index
       %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
-      %p0 = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+      %p0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
       %p = index.assume %p0 [range(%p0, 0, 8388607), lt(%p0, %physical_capacity)] : index
       scf.yield %p : index
     } else {
@@ -275,7 +285,7 @@ template.def<@mistral5.sparse_qk_body> device target(@mistral5.sparse_qk_gfx11) 
           %id = view.load %ids[%row, %safe_output_slot] : view<[%rows]x2048xi32> -> i32
           %token = index.cast %id : i32 to index
           %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
-          %p0 = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+          %p0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
           %p = index.assume %p0 [range(%p0, 0, 8388607), lt(%p0, %physical_capacity)] : index
           %value = func.call @mistral5.sparse_qk_dot(%rows, %physical_capacity, %queries, %keys, %row, %head, %p) : (index, index, view<[%rows]x16x256xf32>, view<[%physical_capacity]x256xi16>, index, index, index) -> (f32)
           scf.yield %value : f32
@@ -315,14 +325,14 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.normalize_sparse_qk(%ti
   %tile_row0 = kernel.workgroup.id<y> : index
   %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
   %row0 = index.add %first, %tile_row : index
-  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
   %lane = kernel.workitem.id<x> : index
   %subgroup = target.subgroup.size : index
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %top = index.constant 2048 : index
   %origin = index.constant 0 : offset
-  %valid, %last = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  %valid, %last, %resident = func.call @mistral5.row_span(%control, %control_origin, %row, %rows, %capacity) : (buffer, offset, index, index, index) -> (i1, index, index)
   scf.if %valid {
     %visible = index.add %last, %one : index
     %count = index.min %visible, %top : index
@@ -382,7 +392,7 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected(%tile: 
   %tile_row0 = kernel.workgroup.id<y> : index
   %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
   %row0 = index.add %first, %tile_row : index
-  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
   %thread = kernel.workitem.id<x> : index
   %subgroup = target.subgroup.size : index
   %slice0 = index.div %thread, %subgroup : index
@@ -398,7 +408,9 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected(%tile: 
   %top = index.constant 2048 : index
   %origin = index.constant 0 : offset
   %empty = vector.splatf 0.0 : vector<4xf32>
-  %valid, %last = func.call @llm.attention.descriptor_position(%row, %rows, %capacity, %control_origin, %control) : (index, index, index, offset, buffer) -> (i1, index)
+  %valid, %last, %resident = func.call @mistral5.row_span(%control, %control_origin, %row, %rows, %capacity) : (buffer, offset, index, index, index) -> (i1, index, index)
+  %row_map_raw = func.call @mistral5.row_map_origin(%map_origin, %capacity, %resident) : (offset, index, index) -> (offset)
+  %row_map_origin = index.assume %row_map_raw [range(%row_map_raw, 0, 9223372036854775807)] : offset
   // Four subgroups gather disjoint causal intervals. Reduce their F32
   // partials in a fixed order without global scratch or another dispatch.
   %partial_bytes = index.constant 4096 : offset
@@ -429,7 +441,7 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected(%tile: 
         %id = view.load %ids[%row, %slot] : view<[%rows]x2048xi32> -> i32
         %token = index.cast %id : i32 to index
         %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
-        %physical0 = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+        %physical0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
         %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
         %raw = vector.load %values[%physical, %column] : view<[%physical_capacity]x256xi16> -> vector<4xi16>
         %cached = func.call @mistral5.decode_bf16_packet4(%raw) : (vector<4xi16>) -> (vector<4xf32>)

@@ -10,6 +10,7 @@ exports_files([
     "drafter.loom",
     "epoch.loom",
     "model.loom",
+    "output.loom",
     "prepare.loom",
     "speculative.loom",
     "control_speculation.loom",

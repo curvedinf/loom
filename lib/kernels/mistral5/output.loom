@@ -1,0 +1,245 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @mistral5.selected_span_position(%control: buffer, %slot: index) -> (i32)
+
+template.decl @llm.rmsnorm.row(%width: index, %divisor: f32, %input_rows: index, %row: index, %output_origin: offset, %half_output: i1, %epsilon: f32, %input: buffer, %gamma: buffer, %output: buffer)
+
+kernel.def @mistral5.output_sample_logits_rows_f32(%grid_slots: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%grid_slots, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%slots_arg: index, %vocab_arg: index, %logits: buffer, %control: buffer, %token: buffer) {
+  %slots = index.assume %slots_arg [range(%slots_arg, 1, 16)] : index
+  %vocab = index.assume %vocab_arg [range(%vocab_arg, 1, 262208)] : index
+  %origin = index.constant 0 : offset
+  %header = buffer.view %control[%origin] : buffer -> view<3xi32>
+  %output_word = view.load %header[2] : view<3xi32> -> i32
+  %output_count = index.cast %output_word : i32 to index
+  %slot0 = kernel.workgroup.id<x> : index
+  %slot = index.assume %slot0 [lt(%slot0, %slots)] : index
+  %slot_active = index.cmp ult, %slot, %output_count : index
+  %params_origin = index.constant 1804 : offset
+  %threads = index.constant 256 : index
+  %tid0 = kernel.workitem.id<x> : index
+  %tid = index.assume %tid0 [range(%tid0, 0, 255)] : index
+  %zero_bits = scalar.constant 0 : i32
+  %params_head = buffer.view %control[%params_origin] : buffer -> view<8xi32>
+  %flag = view.load %params_head[7] : view<8xi32> -> i32
+  %sample = scalar.cmpi ne, %flag, %zero_bits : i32
+  %run = scalar.andi %slot_active, %sample : i1
+  scf.if %run {
+  %params = buffer.view %control[%params_origin] : buffer -> view<8xi32>
+  %temp_bits = view.load %params[0] : view<8xi32> -> i32
+  %top_p_bits = view.load %params[1] : view<8xi32> -> i32
+  %top_k = view.load %params[2] : view<8xi32> -> i32
+  %min_p_bits = view.load %params[3] : view<8xi32> -> i32
+  %seed = view.load %params[4] : view<8xi32> -> i32
+  %position = func.call @mistral5.selected_span_position(%control, %slot) : (buffer, index) -> (i32)
+  %temp = scalar.bitcast %temp_bits : i32 to f32
+  %top_p = scalar.bitcast %top_p_bits : i32 to f32
+  %min_p = scalar.bitcast %min_p_bits : i32 to f32
+  %logits_view = buffer.view %logits[%origin] : buffer -> view<[%slots]x[%vocab]xf32>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %steps = index.constant 18 : index
+  %sel_steps = index.constant 19 : index
+  %zero_i32 = scalar.constant 0 : i32
+  %zero_f = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %half_f = scalar.constant 0.5 : f32
+  %neg_large = scalar.constant -3.4028234663852886e+38 : f32
+  %neg_bound = scalar.constant -1.0e30 : f32
+  %vocab32 = index.cast %vocab : index to i32
+  %top_k_f = scalar.sitofp %top_k : i32 to f32
+  %local_max = scf.for %i = [%tid to %vocab step %threads](%m = %neg_large : f32) -> (f32) {
+    %safe_i = index.assume %i [lt(%i, %vocab)] : index
+    %v = view.load %logits_view[%slot, %safe_i] : view<[%slots]x[%vocab]xf32> -> f32
+    %s = scalar.divf %v, %temp : f32
+    %next = scalar.maxnumf %m, %s : f32
+    scf.yield %next : f32
+  }
+  %max_s = kernel.workgroup.reduce<maxnumf> %local_max : f32
+  %pos_large = scalar.constant 3.4028234663852886e+38 : f32
+  %local_min = scf.for %i = [%tid to %vocab step %threads](%m = %pos_large : f32) -> (f32) {
+    %safe_i = index.assume %i [lt(%i, %vocab)] : index
+    %v = view.load %logits_view[%slot, %safe_i] : view<[%slots]x[%vocab]xf32> -> f32
+    %s = scalar.divf %v, %temp : f32
+    %next = scalar.minnumf %m, %s : f32
+    scf.yield %next : f32
+  }
+  %min_s = kernel.workgroup.reduce<minnumf> %local_min : f32
+  %local_total = scf.for %i = [%tid to %vocab step %threads](%sum = %zero_f : f32) -> (f32) {
+    %safe_i = index.assume %i [lt(%i, %vocab)] : index
+    %v = view.load %logits_view[%slot, %safe_i] : view<[%slots]x[%vocab]xf32> -> f32
+    %s = scalar.divf %v, %temp : f32
+    %delta = scalar.subf %s, %max_s : f32
+    %e = scalar.expf<afn> %delta : f32
+    %next = scalar.addf %sum, %e : f32
+    scf.yield %next : f32
+  }
+  %total_exp = kernel.workgroup.reduce<addf> %local_total : f32
+  %topk_active0 = scalar.cmpi sgt, %top_k, %zero_i32 : i32
+  %topk_active1 = scalar.cmpi slt, %top_k, %vocab32 : i32
+  %topk_active = scalar.andi %topk_active0, %topk_active1 : i1
+  %k_threshold = scf.if %topk_active -> (f32) {
+    %k_lo, %k_hi = scf.for %iter = [%zero to %steps step %one](%lo = %min_s : f32, %hi = %max_s : f32) -> (f32, f32) {
+      %sum_lh = scalar.addf %lo, %hi : f32
+      %mid = scalar.mulf %sum_lh, %half_f : f32
+      %local_count = scf.for %i = [%tid to %vocab step %threads](%cnt = %zero_f : f32) -> (f32) {
+        %safe_i = index.assume %i [lt(%i, %vocab)] : index
+        %v = view.load %logits_view[%slot, %safe_i] : view<[%slots]x[%vocab]xf32> -> f32
+        %s = scalar.divf %v, %temp : f32
+        %ge = scalar.cmpf oge, %s, %mid : f32
+        %add = scf.select %ge, %one_f, %zero_f : f32
+        %next = scalar.addf %cnt, %add : f32
+        scf.yield %next : f32
+      }
+      %count = kernel.workgroup.reduce<addf> %local_count : f32
+      %enough = scalar.cmpf oge, %count, %top_k_f : f32
+      %nlo = scf.select %enough, %mid, %lo : f32
+      %nhi = scf.select %enough, %hi, %mid : f32
+      scf.yield %nlo, %nhi : f32, f32
+    }
+    scf.yield %k_lo : f32
+  } else {
+    scf.yield %neg_bound : f32
+  }
+  %topp_active0 = scalar.cmpf ogt, %top_p, %zero_f : f32
+  %topp_active1 = scalar.cmpf olt, %top_p, %one_f : f32
+  %topp_active = scalar.andi %topp_active0, %topp_active1 : i1
+  %p_threshold = scf.if %topp_active -> (f32) {
+    %p_lo, %p_hi = scf.for %iter = [%zero to %steps step %one](%lo = %min_s : f32, %hi = %max_s : f32) -> (f32, f32) {
+      %sum_lh = scalar.addf %lo, %hi : f32
+      %mid = scalar.mulf %sum_lh, %half_f : f32
+      %local_mass = scf.for %i = [%tid to %vocab step %threads](%mass = %zero_f : f32) -> (f32) {
+        %safe_i = index.assume %i [lt(%i, %vocab)] : index
+        %v = view.load %logits_view[%slot, %safe_i] : view<[%slots]x[%vocab]xf32> -> f32
+        %s = scalar.divf %v, %temp : f32
+        %ge = scalar.cmpf oge, %s, %mid : f32
+        %delta = scalar.subf %s, %max_s : f32
+        %e = scalar.expf<afn> %delta : f32
+        %add = scf.select %ge, %e, %zero_f : f32
+        %next = scalar.addf %mass, %add : f32
+        scf.yield %next : f32
+      }
+      %mass = kernel.workgroup.reduce<addf> %local_mass : f32
+      %ratio = scalar.divf %mass, %total_exp : f32
+      %enough = scalar.cmpf oge, %ratio, %top_p : f32
+      %nlo = scf.select %enough, %mid, %lo : f32
+      %nhi = scf.select %enough, %hi, %mid : f32
+      scf.yield %nlo, %nhi : f32, f32
+    }
+    scf.yield %p_lo : f32
+  } else {
+    scf.yield %neg_bound : f32
+  }
+  %threshold = scalar.maxnumf %k_threshold, %p_threshold : f32
+  %minp_active = scalar.cmpf ogt, %min_p, %zero_f : f32
+  %local_eligible = scf.for %i = [%tid to %vocab step %threads](%sum = %zero_f : f32) -> (f32) {
+    %safe_i = index.assume %i [lt(%i, %vocab)] : index
+    %v = view.load %logits_view[%slot, %safe_i] : view<[%slots]x[%vocab]xf32> -> f32
+    %s = scalar.divf %v, %temp : f32
+    %above = scalar.cmpf oge, %s, %threshold : f32
+    %delta = scalar.subf %s, %max_s : f32
+    %e = scalar.expf<afn> %delta : f32
+    %min_ok = scalar.cmpf oge, %e, %min_p : f32
+    %is_max = scalar.cmpf oeq, %s, %max_s : f32
+    %min_or_max = scalar.ori %min_ok, %is_max : i1
+    %allowed = scf.if %minp_active -> (i1) {
+      scf.yield %min_or_max : i1
+    } else {
+      %true = scalar.constant true : i1
+      scf.yield %true : i1
+    }
+    %eligible = scalar.andi %above, %allowed : i1
+    %add = scf.select %eligible, %e, %zero_f : f32
+    %next = scalar.addf %sum, %add : f32
+    scf.yield %next : f32
+  }
+  %total_eligible = kernel.workgroup.reduce<addf> %local_eligible : f32
+  %m0 = scalar.xori %seed, %position : i32
+  %lcg_a = scalar.constant 1664525 : i32
+  %lcg_c = scalar.constant 1013904223 : i32
+  %m1 = scalar.muli %m0, %lcg_a : i32
+  %m2 = scalar.addi %m1, %lcg_c : i32
+  %m3 = scalar.xori %m2, %position : i32
+  %m4 = scalar.muli %m3, %lcg_a : i32
+  %m5 = scalar.addi %m4, %lcg_c : i32
+  %mask = scalar.constant 2147483647 : i32
+  %u_bits = scalar.andi %m5, %mask : i32
+  %u_i = scalar.uitofp %u_bits : i32 to f32
+  %u_scale = scalar.constant 4.656612873077393e-10 : f32
+  %u = scalar.mulf %u_i, %u_scale : f32
+  %target = scalar.mulf %u, %total_eligible : f32
+  %sel_lo, %sel_hi = scf.for %iter = [%zero to %sel_steps step %one](%lo = %zero : index, %hi = %vocab : index) -> (index, index) {
+    %sum_idx = index.add %lo, %hi : index
+    %bounded_sum = index.assume %sum_idx [range(%sum_idx, 0, 524415)] : index
+    %mid = index.div %bounded_sum, %two : index
+    %local_prefix = scf.for %i = [%tid to %mid step %threads](%sum = %zero_f : f32) -> (f32) {
+      %safe_i = index.assume %i [lt(%i, %vocab)] : index
+      %v = view.load %logits_view[%slot, %safe_i] : view<[%slots]x[%vocab]xf32> -> f32
+      %s = scalar.divf %v, %temp : f32
+      %above = scalar.cmpf oge, %s, %threshold : f32
+      %delta = scalar.subf %s, %max_s : f32
+      %e = scalar.expf<afn> %delta : f32
+      %min_ok = scalar.cmpf oge, %e, %min_p : f32
+      %is_max = scalar.cmpf oeq, %s, %max_s : f32
+      %min_or_max = scalar.ori %min_ok, %is_max : i1
+      %allowed = scf.if %minp_active -> (i1) {
+        scf.yield %min_or_max : i1
+      } else {
+        %true = scalar.constant true : i1
+        scf.yield %true : i1
+      }
+      %eligible = scalar.andi %above, %allowed : i1
+      %add = scf.select %eligible, %e, %zero_f : f32
+      %next = scalar.addf %sum, %add : f32
+      scf.yield %next : f32
+    }
+    %prefix = kernel.workgroup.reduce<addf> %local_prefix : f32
+    %greater = scalar.cmpf ogt, %prefix, %target : f32
+    %nlo = scf.select %greater, %lo, %mid : index
+    %nhi = scf.select %greater, %mid, %hi : index
+    scf.yield %nlo, %nhi : index, index
+  }
+  %writer = index.cmp eq, %tid, %zero : index
+  scf.if %writer {
+    %selected = index.cast %sel_lo : index to i32
+    %token_view = buffer.view %token[%origin] : buffer -> view<[%slots]xi32>
+    view.store %selected, %token_view[%slot] : i32, view<[%slots]xi32>
+  }
+  }
+  kernel.return
+}
+
+kernel.def @mistral5.output_norm_selected(%grid_slots: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%grid_slots, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%slots_arg: index, %input_rows: index, %width: index, %epsilon: f32, %control: buffer, %input: buffer, %gamma: buffer, %output: buffer) {
+  %slots = index.assume %slots_arg [range(%slots_arg, 1, 16)] : index
+  %slot0 = kernel.workgroup.id<x> : index
+  %slot = index.assume %slot0 [lt(%slot0, %slots)] : index
+  %origin = index.constant 0 : offset
+  %selection_origin = index.constant 1292 : offset
+  %header = buffer.view %control[%origin] : buffer -> view<3xi32>
+  %output_word = view.load %header[2] : view<3xi32> -> i32
+  %output_count = index.cast %output_word : i32 to index
+  %active = index.cmp ult, %slot, %output_count : index
+  scf.if %active {
+    %selections = buffer.view %control[%selection_origin] : buffer -> view<64xi32>
+    %row_word = view.load %selections[%slot] : view<64xi32> -> i32
+    %row0 = index.cast %row_word : i32 to index
+    %row = index.assume %row0 [range(%row0, 0, 511), lt(%row0, %input_rows)] : index
+    %word = index.constant 4 : offset
+    %row_bytes = index.scale %width, %word : index, offset -> offset
+    %slot_bytes = index.scale %slot, %row_bytes : index, offset -> offset
+    %width32 = index.cast %width : index to i32
+    %divisor = scalar.uitofp %width32 : i32 to f32
+    %no_half = scalar.constant false : i1
+    template.apply<@llm.rmsnorm.row>(%width, %divisor, %input_rows, %row, %slot_bytes, %no_half, %epsilon, %input, %gamma, %output) : (index, f32, index, index, offset, i1, f32, buffer, buffer, buffer)
+  }
+  kernel.return
+}

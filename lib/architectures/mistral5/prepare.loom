@@ -193,9 +193,9 @@ template.def<@ordinary.draft_supported> priority(10) @mistral5.draft_supported(%
   template.return %supported : i1
 }
 
-template.decl @ordinary.prepare_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %weights: buffer, %pool: i64, %options: buffer)
+template.decl @ordinary.prepare_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %table_bytes: i64, %weights: buffer, %pool: i64, %options: buffer)
 
-template.def<@ordinary.prepare_draft> priority(10) @mistral5.prepare_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %weights: buffer, %pool: i64, %options: buffer) {
+template.def<@ordinary.prepare_draft> priority(10) @mistral5.prepare_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %table_bytes: i64, %weights: buffer, %pool: i64, %options: buffer) {
   %origin = index.constant 0 : offset
   %zero32 = scalar.constant 0 : i32
   %propose_origin = index.constant 64 : offset
@@ -231,7 +231,6 @@ template.def<@ordinary.prepare_draft> priority(10) @mistral5.prepare_draft(%stat
     %committed_bytes = scalar.constant 1024 : i64
     %results_bytes = scalar.constant 2048 : i64
     %cache_bytes = scalar.constant 1024 : i64
-    %table_bytes = scalar.constant 512 : i64
     %zero_bytes = scalar.constant 0 : i64
     %slot7 = index.constant 7 : index
     %slot8 = index.constant 8 : index

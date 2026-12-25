@@ -274,7 +274,9 @@ public:
         }
       }
     }
-    EXPECT_EQ(Words<int32_t>(observed.buffers[0]), expected_commands);
+    std::vector<int32_t> expected_state = expected_commands;
+    expected_state.resize(19, 0);
+    EXPECT_EQ(Words<int32_t>(observed.buffers[0]), expected_state);
     const auto *architecture = SelectArchitecture(case_.model().family);
     ASSERT_NE(architecture, nullptr);
     ASSERT_EQ(observed.configurations.size(),
@@ -297,7 +299,7 @@ public:
       EXPECT_EQ(parameter.path, request.weights);
       EXPECT_EQ(parameter.policy, "weights.loom");
     }
-    ASSERT_EQ(observed.requirements.size(), 2u);
+    ASSERT_EQ(observed.requirements.size(), observed.stages.size() + 2);
     for (auto condition : observed.requirements)
       EXPECT_EQ(condition, 1);
   }

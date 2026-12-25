@@ -4,19 +4,24 @@ config.def @llm.platform.attention.portable_fused_prepare = 0 : %enabled: index 
 
 func.def public inline @qwen38_kv_position(%logical_capacity: index, %map: buffer, %map_origin: offset, %position: index, %pool_capacity: index) -> (index) {
   %zero = index.constant 0 : index
-  %paged = index.cmp ne, %pool_capacity, %zero : index
+  %safe_logical = index.assume %logical_capacity [range(%logical_capacity, 0, 2147483647)] : index
+  %safe_pool = index.assume %pool_capacity [range(%pool_capacity, 0, 2147483647)] : index
+  %paged = index.cmp ne, %safe_pool, %zero : index
   %physical = scf.if %paged -> (index) {
     %sixty_three = index.constant 63 : index
     %sixty_four = index.constant 64 : index
-    %padded_capacity = index.add %logical_capacity, %sixty_three : index
-    %map_count = index.div %padded_capacity, %sixty_four : index
-    %block_count = index.div %pool_capacity, %sixty_four : index
-    %logical_block0 = index.div %position, %sixty_four : index
+    %padded_capacity = index.add %safe_logical, %sixty_three : index
+    %bounded_padded_capacity = index.assume %padded_capacity [range(%padded_capacity, 0, 2147483647)] : index
+    %map_count = index.div %bounded_padded_capacity, %sixty_four : index
+    %block_count = index.div %safe_pool, %sixty_four : index
+    %position_safe = index.assume %position [range(%position, 0, 1048575)] : index
+    %logical_block0 = index.div %position_safe, %sixty_four : index
     // Callers establish position<logical_capacity before page-map access.
     %logical_block = index.assume %logical_block0 [lt(%logical_block0, %map_count)] : index
-    %within_block = index.rem %position, %sixty_four : index
+    %within_block = index.rem %position_safe, %sixty_four : index
     %metadata = buffer.assume.memory_space<constant> %map : buffer
-    %entries = buffer.view %metadata[%map_origin] : buffer -> view<[%map_count]xi32>
+    %safe_map_origin = index.assume %map_origin [range(%map_origin, 0, 1099511627776)] : offset
+    %entries = buffer.view %metadata[%safe_map_origin] : buffer -> view<[%map_count]xi32>
     %block_word = view.load %entries[%logical_block] : view<[%map_count]xi32> -> i32
     %block_value = index.cast %block_word : i32 to index
     // Page IDs use the full i32 map entry. The largest admitted pool has

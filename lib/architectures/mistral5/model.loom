@@ -12,6 +12,8 @@ func.decl pure @mistral5.layer(%layer: index) -> (index, index, index, index, in
 
 func.decl pure @mistral5.attention_control_origin() -> (offset)
 
+func.decl readonly @llm.epoch.recurrent_span_count(%epoch: buffer) -> (index)
+
 func.decl pure @llm.projection.matrix_output_rows(%rows: index) -> (index)
 
 func.decl pure @loom_port.model.output_policy() -> (index)
@@ -153,6 +155,7 @@ template.decl @llm.embedding.ordinary_f32(%rows: index, %hidden: index, %vocabul
 template.decl @llm.output.last_greedy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
 
 template.decl @llm.output.last_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
+template.decl @llm.mistral5.output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32)
 
 command.decl @mistral5.gdp(%tokens: index, %spans: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %q_weight_at: offset, %k_weight_at: offset, %v_weight_at: offset, %epsilon: f32, %baked_decay: i1) launch(%epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %gate: buffer, %q_weight: buffer, %k_weight: buffer, %v_weight: buffer, %a: buffer, %bias: buffer, %norm: buffer, %state: buffer, %output: buffer)
 
@@ -234,18 +237,19 @@ command.def @mistral5.gdp_mixer(%layer: index, %ordinal: index, %rows: index) la
   %baked_decay = index.cmp ne, %decay_flag, %zero : index
   %split_flag = config.get @mistral5.split_convolution : index
   %split = index.cmp ne, %split_flag, %zero : index
+  %spans = func.call readonly @llm.epoch.recurrent_span_count(%epoch) : (buffer) -> (index)
   scf.if %split {
     %query_conv = template.apply<@mistral5.weight.gdp_query_convolution>(%layer, %parameters) : (index, buffer) -> (buffer)
     %key_conv = template.apply<@mistral5.weight.gdp_key_convolution>(%layer, %parameters) : (index, buffer) -> (buffer)
     %value_conv = template.apply<@mistral5.weight.gdp_value_convolution>(%layer, %parameters) : (index, buffer) -> (buffer)
-    command.launch @mistral5.gdp[%rows, %one, %heads, %kd, %vd, %updates, %origin, %zero_offset, %zero_offset, %zero_offset, %epsilon, %baked_decay](%epoch, %row_table, %q, %k, %v, %decay, %beta, %gate, %query_conv, %key_conv, %value_conv, %gdp_decay_base, %gdp_decay_bias, %gdp_output_norm, %state, %mixed) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @mistral5.gdp[%rows, %spans, %heads, %kd, %vd, %updates, %origin, %zero_offset, %zero_offset, %zero_offset, %epsilon, %baked_decay](%epoch, %row_table, %q, %k, %v, %decay, %beta, %gate, %query_conv, %key_conv, %value_conv, %gdp_decay_base, %gdp_decay_bias, %gdp_output_norm, %state, %mixed) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   } else {
     %conv = template.apply<@mistral5.weight.gdp_convolution>(%layer, %parameters) : (index, buffer) -> (buffer)
     %taps_bytes = index.constant 16 : offset
     %qk_width = index.add %qw, %kw : index
     %ko = index.scale %qw, %taps_bytes : index, offset -> offset
     %vo = index.scale %qk_width, %taps_bytes : index, offset -> offset
-    command.launch @mistral5.gdp[%rows, %one, %heads, %kd, %vd, %updates, %origin, %zero_offset, %ko, %vo, %epsilon, %baked_decay](%epoch, %row_table, %q, %k, %v, %decay, %beta, %gate, %conv, %conv, %conv, %gdp_decay_base, %gdp_decay_bias, %gdp_output_norm, %state, %mixed) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @mistral5.gdp[%rows, %spans, %heads, %kd, %vd, %updates, %origin, %zero_offset, %ko, %vo, %epsilon, %baked_decay](%epoch, %row_table, %q, %k, %v, %decay, %beta, %gate, %conv, %conv, %conv, %gdp_decay_base, %gdp_decay_bias, %gdp_output_norm, %state, %mixed) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   }
   %out_tag, %out_bytes = func.call pure @mistral5.shape.attention_output(%layer) : (index) -> (index, index)
   %out_raw = template.apply<@mistral5.weight.attention_output>(%layer, %parameters) : (index, buffer) -> (buffer)
@@ -486,6 +490,7 @@ command.def @loom_port.model.execute(%rows: index) launch(%parameters: buffer, %
   %gamma = command.parameter %parameters, "output_norm.weight" : view<[%hidden]xf32>
   %weight = command.parameter %parameters, "output.weight" : view<[%bytes]xi8>
   %policy = func.call pure @loom_port.model.output_policy() : () -> (index)
-  template.apply<@llm.output.last_policy>(%rows, %zero, %zero_offset, %hidden, %vocab, %bytes, %policy, %tag, %residual, %epoch, %gamma, %weight, %selected) : (index, index, offset, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%bytes]xi8>, buffer)
+  %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  template.apply<@llm.mistral5.output_policy>(%rows, %zero, %zero_offset, %hidden, %vocab, %bytes, %policy, %tag, %residual, %epoch, %gamma, %weight, %selected, %epsilon) : (index, index, offset, index, index, index, index, index, buffer, buffer, view<[%hidden]xf32>, view<[%bytes]xi8>, buffer, f32)
   command.return
 }

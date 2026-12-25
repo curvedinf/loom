@@ -4,7 +4,9 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "accept.loom",
+    "output.loom",
     "propose.loom",
+    "rows.loom",
     "verify.loom",
     "sparse_attention.loom",
     "sparse_indexer.loom",

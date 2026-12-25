@@ -299,7 +299,7 @@ command.def public @ROOT() launch(%parameters: buffer, %residual: buffer, %epoch
   %bucket = index.constant ROWS : index
   %bounded = index.cmp ult, %bucket, %capacity : index
   %rows = scf.select %bounded, %bucket, %capacity : index
-  %selected_bytes = index.constant 16 : offset
+  %selected_bytes = index.constant 64 : offset
   %selected_ids = buffer.alloca<global> align(256) %selected_bytes : buffer
   command.launch @loom_port.model.execute[%rows](%parameters, %residual, %epoch, %map, %cache, %input_ids, %selected_ids) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @PUBLISHER(%epoch, %selected_ids, %output_ids) : (buffer, buffer, buffer)
@@ -354,7 +354,7 @@ def _epoch(entry, decode = False):
     return _BANNER + """command.decl MODEL() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_ids: buffer, %selected_ids: buffer)
 kernel.decl @PUBLISHER() launch(%epoch: buffer, %selected_ids: buffer, %output_ids: buffer)
 command.def public @ROOT() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_ids: buffer, %output_ids: buffer) {
-  %selected_bytes = index.constant 16 : offset
+  %selected_bytes = index.constant 64 : offset
   %selected_ids = buffer.alloca<global> align(256) %selected_bytes : buffer
   command.launch MODEL(%parameters, %residual, %epoch, %rows, %state, %input_ids, %selected_ids) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @PUBLISHER(%epoch, %selected_ids, %output_ids) : (buffer, buffer, buffer)

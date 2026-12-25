@@ -82,10 +82,8 @@ func.def @loom_port.request.encode_ordinary_plan(%plan: buffer, %inputs: buffer,
     %propose_bits = scalar.andi %flags, %two32 : i32
     %no_proposal = scalar.cmpi eq, %propose_bits, %zero32 : i32
     %ordinary0 = scalar.andi %credit_zero, %no_proposal : i1
-    %resident_zero = scalar.cmpi eq, %row, %zero32 : i32
     %known_flags = scalar.cmpi eq, %flags, %select_bits : i32
-    %ordinary1 = scalar.andi %ordinary0, %resident_zero : i1
-    %ordinary = scalar.andi %ordinary1, %known_flags : i1
+    %ordinary = scalar.andi %ordinary0, %known_flags : i1
     func.call @loom_port.request.check(%ordinary) : (i1)
     %mode = scalar.constant 0 : i32
     %selection = scf.select %selected, %outputs, %absent : i32

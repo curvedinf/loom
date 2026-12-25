@@ -86,9 +86,9 @@ template.def<@ordinary.draft_supported> @ordinary_no_draft_support(%draft_depth:
   template.return %none : i1
 }
 
-template.decl @ordinary.prepare_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %weights: buffer, %pool: i64, %options: buffer)
+template.decl @ordinary.prepare_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %table_bytes: i64, %weights: buffer, %pool: i64, %options: buffer)
 
-template.def<@ordinary.prepare_draft> @ordinary_prepare_no_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %weights: buffer, %pool: i64, %options: buffer) {
+template.def<@ordinary.prepare_draft> @ordinary_prepare_no_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %table_bytes: i64, %weights: buffer, %pool: i64, %options: buffer) {
   template.return
 }
 
@@ -399,6 +399,7 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %two = scalar.constant 2 : i32
   %state_bytes = func.call @ordinary.state_bytes() : () -> (offset)
   %state = buffer.alloca<private> align(4) %state_bytes : buffer
+  buffer.fill %zero32, %state[%origin], %state_bytes : i32
   %state_view = buffer.view %state[%origin] : buffer -> view<3xi32>
   view.store %prefill_stage, %state_view[0] : i32, view<3xi32>
   view.store %decode_stage, %state_view[1] : i32, view<3xi32>
@@ -408,6 +409,17 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %shared = scalar.addi %two, %extra : i32
   %terminal = func.call @loom_port.tokens.terminal_marker() : () -> (buffer)
   %allocations, %views, %origins, %draft_origins, %geometry = func.call @ordinary_storage(%pool, %rows, %pins) : (i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)
-  template.apply<@ordinary.prepare_draft>(%state, %allocations, %geometry, %draft_depth, %span_capacity, %weights, %pool, %options) : (buffer, buffer, buffer, i32, i64, buffer, i64, buffer)
+  %map_origin_fact = config.get @loom_port.serving.map_origin : offset
+  %map_origin_i64 = index.cast %map_origin_fact : offset to i64
+  %table_page_bias = scalar.constant 63 : i64
+  %table_page_words = scalar.constant 4 : i64
+  %table_minimum = scalar.constant 512 : i64
+  %padded_context = scalar.addi %context, %table_page_bias : i64
+  %context_pages = scalar.divui %padded_context, %page_size : i64
+  %row_map_bytes = scalar.muli %context_pages, %table_page_words : i64
+  %all_map_bytes = scalar.muli %row_map_bytes, %rows : i64
+  %needed_table = scalar.addi %map_origin_i64, %all_map_bytes : i64
+  %draft_table_bytes = scalar.maxui %needed_table, %table_minimum : i64
+  template.apply<@ordinary.prepare_draft>(%state, %allocations, %geometry, %draft_depth, %span_capacity, %draft_table_bytes, %weights, %pool, %options) : (buffer, buffer, buffer, i32, i64, i64, buffer, i64, buffer)
   func.return %prefill, %shared, %state, %terminal, %allocations, %views, %origins, %draft_origins, %geometry : i64, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer
 }
