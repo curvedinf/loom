@@ -202,19 +202,24 @@ func.def public @request_options(%defaults: buffer, %request: buffer, %nonce: i6
 func.def public @bind_request(%state: buffer, %row: i32, %options: buffer) {
   %origin = index.constant 0 : offset
   %tail_origin = index.constant 44 : offset
-  %bytes = index.constant 32 : offset
   %required = index.constant 76 : offset
+  %first_bytes = index.constant 20 : offset
+  %flag_origin = index.constant 28 : offset
+  %word_bytes = index.constant 4 : offset
   %state_bytes = buffer.length %state
   %options_bytes = buffer.length %options
   %fits = index.cmp uge, %state_bytes, %required : offset
-  %valid_options = index.cmp uge, %options_bytes, %bytes : offset
+  %valid_options = index.cmp uge, %options_bytes, %word_bytes : offset
   %copy = scalar.andi %fits, %valid_options : i1
+  %flag_dest = index.add %tail_origin, %flag_origin : offset
   scf.if %copy {
-    buffer.copy %options[%origin], %state[%tail_origin], %bytes
+    buffer.copy %options[%origin], %state[%tail_origin], %first_bytes
+    buffer.copy %options[%flag_origin], %state[%flag_dest], %word_bytes
   } else {
     scf.if %fits {
       %zero = scalar.constant 0 : i32
-      buffer.fill %zero, %state[%tail_origin], %bytes : i32
+      buffer.fill %zero, %state[%tail_origin], %first_bytes : i32
+      buffer.fill %zero, %state[%flag_dest], %word_bytes : i32
     }
   }
   func.return

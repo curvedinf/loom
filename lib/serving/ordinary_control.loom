@@ -35,15 +35,60 @@ func.def public @step(%state: buffer, %initialize: i32, %source_position: i32, %
 
 func.decl @loom_port.request.require_empty_verification_stops(%stops: buffer)
 
+// Architecture-owned extension hook for draft-capable package control.
+// The defaults keep every existing architecture on the ordinary path.
+template.decl @ordinary.speculation_encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i1, i32, buffer, i64, i64)
+
+template.def<@ordinary.speculation_encode_epoch> @ordinary_no_speculation_encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i1, i32, buffer, i64, i64) {
+  %false = scalar.constant false : i1
+  %zero32 = scalar.constant 0 : i32
+  %zero64 = scalar.constant 0 : i64
+  template.return %false, %zero32, %tokens, %zero64, %zero64 : i1, i32, buffer, i64, i64
+}
+
+template.decl @ordinary.speculation_encode_epoch_stops(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer) -> (i1, i32, buffer, i64, i64)
+
+template.def<@ordinary.speculation_encode_epoch_stops> @ordinary_no_speculation_encode_epoch_stops(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer) -> (i1, i32, buffer, i64, i64) {
+  %false = scalar.constant false : i1
+  %zero32 = scalar.constant 0 : i32
+  %zero64 = scalar.constant 0 : i64
+  template.return %false, %zero32, %tokens, %zero64, %zero64 : i1, i32, buffer, i64, i64
+}
+
+template.decl @ordinary.speculation_publish_epoch(%control_state: buffer, %plan: buffer, %media_plan: buffer, %count: i32, %first_media_count: i32, %next_media_count: i32, %verified: i32, %continues: i32, %next_speculative: buffer, %ordinary: buffer, %first_results: buffer, %next_results: buffer, %progress: buffer, %proposal_counts: buffer) -> (i1)
+
+template.def<@ordinary.speculation_publish_epoch> @ordinary_no_speculation_publish_epoch(%control_state: buffer, %plan: buffer, %media_plan: buffer, %count: i32, %first_media_count: i32, %next_media_count: i32, %verified: i32, %continues: i32, %next_speculative: buffer, %ordinary: buffer, %first_results: buffer, %next_results: buffer, %progress: buffer, %proposal_counts: buffer) -> (i1) {
+  %false = scalar.constant false : i1
+  template.return %false : i1
+}
+
+template.decl @ordinary.speculation_epoch(%control_state: buffer, %workload: i32, %proposes: i32, %verifies: i32, %span_count: i32, %output_count: i32, %next_span_count: i32, %next_workload: i32, %next_proposes: i32, %first_media_count: i32, %next_media_count: i32, %residual: ptr<@HalBuffer>, %metadata: ptr<@HalBuffer>, %origins: ptr<@HalBuffer>, %state: ptr<@HalBuffer>, %tokens: ptr<@HalBuffer>, %outputs: ptr<@HalBuffer>, %carry: ptr<@HalBuffer>, %committed: ptr<@HalBuffer>, %results: ptr<@HalBuffer>, %draft_cache: ptr<@HalBuffer>, %draft_origins: ptr<@HalBuffer>, %next_results: ptr<@HalBuffer>) -> (i1, i64)
+
+template.def<@ordinary.speculation_epoch> @ordinary_no_speculation_epoch(%control_state: buffer, %workload: i32, %proposes: i32, %verifies: i32, %span_count: i32, %output_count: i32, %next_span_count: i32, %next_workload: i32, %next_proposes: i32, %first_media_count: i32, %next_media_count: i32, %residual: ptr<@HalBuffer>, %metadata: ptr<@HalBuffer>, %origins: ptr<@HalBuffer>, %state: ptr<@HalBuffer>, %tokens: ptr<@HalBuffer>, %outputs: ptr<@HalBuffer>, %carry: ptr<@HalBuffer>, %committed: ptr<@HalBuffer>, %results: ptr<@HalBuffer>, %draft_cache: ptr<@HalBuffer>, %draft_origins: ptr<@HalBuffer>, %next_results: ptr<@HalBuffer>) -> (i1, i64) {
+  %false = scalar.constant false : i1
+  %zero64 = scalar.constant 0 : i64
+  template.return %false, %zero64 : i1, i64
+}
+
 func.decl @loom_port.request.encode_ordinary_plan(%plan: buffer, %inputs: buffer, %count: index, %first: index, %metadata: buffer, %metadata_origin: offset, %tokens: buffer, %token_origin: offset) -> (i32)
 
 func.def public @encode_epoch_stops(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer, %stops: buffer) -> (i32, buffer, i64, i64) {
-  func.call @loom_port.request.require_empty_verification_stops(%stops) : (buffer)
-  %outputs, %transfers, %offset, %length = func.call @encode_epoch(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_packet_capacity, %next_packet_capacity, %eos, %metadata, %tokens) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer) -> (i32, buffer, i64, i64)
+  %handled, %hout, %htransfers, %hoffset, %hlength = template.apply<@ordinary.speculation_encode_epoch_stops>(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_packet_capacity, %next_packet_capacity, %eos, %metadata, %tokens, %stops) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer) -> (i1, i32, buffer, i64, i64)
+  %outputs, %transfers, %offset, %length = scf.if %handled -> (i32, buffer, i64, i64) {
+    scf.yield %hout, %htransfers, %hoffset, %hlength : i32, buffer, i64, i64
+  } else {
+    func.call @loom_port.request.require_empty_verification_stops(%stops) : (buffer)
+    %o, %t, %off, %len = func.call @encode_epoch(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_packet_capacity, %next_packet_capacity, %eos, %metadata, %tokens) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer) -> (i32, buffer, i64, i64)
+    scf.yield %o, %t, %off, %len : i32, buffer, i64, i64
+  }
   func.return %outputs, %transfers, %offset, %length : i32, buffer, i64, i64
 }
 
 func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_packet_capacity: i32, %next_packet_capacity: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64) {
+  %handled, %hout, %htransfers, %hoffset, %hlength = template.apply<@ordinary.speculation_encode_epoch>(%control_state, %plan, %inputs, %media_plan, %first_count, %next_count, %input_count, %first_media_count, %next_media_count, %first_packet_capacity, %next_packet_capacity, %eos, %metadata, %tokens) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer) -> (i1, i32, buffer, i64, i64)
+  %outputs, %transfers, %offset, %length = scf.if %handled -> (i32, buffer, i64, i64) {
+    scf.yield %hout, %htransfers, %hoffset, %hlength : i32, buffer, i64, i64
+  } else {
   %zero32 = scalar.constant 0 : i32
   %one32 = scalar.constant 1 : i32
   %zero = index.constant 0 : index
@@ -63,7 +108,7 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
   buffer.fill %zero32, %tokens[%origin], %bytes : i32
   %bounded = scalar.assume %first_count [range(%first_count, 1, 32)] : i32
   %count = index.cast %bounded : i32 to index
-  %outputs = func.call @loom_port.request.encode_ordinary_plan(%plan, %inputs, %count, %zero, %metadata, %origin, %tokens, %origin) : (buffer, buffer, index, index, buffer, offset, buffer, offset) -> (i32)
+  %ordinary_outputs = func.call @loom_port.request.encode_ordinary_plan(%plan, %inputs, %count, %zero, %metadata, %origin, %tokens, %origin) : (buffer, buffer, index, index, buffer, offset, buffer, offset) -> (i32)
   %eos_origin = index.constant 2060 : offset
   %terminal = buffer.view %metadata[%eos_origin] : buffer -> view<1xi32>
   view.store %eos, %terminal[0] : i32, view<1xi32>
@@ -81,12 +126,17 @@ func.def public @encode_epoch(%control_state: buffer, %plan: buffer, %inputs: bu
   %transfer_plan = func.call @generation.full_packet_transfers(%metadata, %tokens) : (buffer, buffer) -> (buffer)
   %transfer_offset = scalar.constant 0 : i64
   %transfer_length = scalar.constant 80 : i64
-  func.return %outputs, %transfer_plan, %transfer_offset, %transfer_length : i32, buffer, i64, i64
+  scf.yield %ordinary_outputs, %transfer_plan, %transfer_offset, %transfer_length : i32, buffer, i64, i64
+  }
+  func.return %outputs, %transfers, %offset, %length : i32, buffer, i64, i64
 }
 
 func.decl @loom_port.request.begin_ordinary_publication(%count: i32, %first_media_count: i32, %next_media_count: i32, %verified: i32, %continues: i32, %next_speculative: buffer, %proposal_counts: buffer, %progress: buffer)
 
 func.def public @publish_epoch(%control_state: buffer, %plan: buffer, %media_plan: buffer, %count: i32, %first_media_count: i32, %next_media_count: i32, %verified: i32, %continues: i32, %next_speculative: buffer, %ordinary: buffer, %first_results: buffer, %next_results: buffer, %progress: buffer, %proposal_counts: buffer) {
+  %handled = template.apply<@ordinary.speculation_publish_epoch>(%control_state, %plan, %media_plan, %count, %first_media_count, %next_media_count, %verified, %continues, %next_speculative, %ordinary, %first_results, %next_results, %progress, %proposal_counts) : (buffer, buffer, buffer, i32, i32, i32, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer) -> (i1)
+  scf.if %handled {
+  } else {
   %zero32 = scalar.constant 0 : i32
   %one32 = scalar.constant 1 : i32
   %eot32 = func.call @loom_port.serving.terminal_id() : () -> (i32)
@@ -121,19 +171,24 @@ func.def public @publish_epoch(%control_state: buffer, %plan: buffer, %media_pla
     %next = index.add %cursor, %advance : index
     scf.yield %next : index
   }
+  }
   func.return
 }
 
 func.decl @loom_port.request.require_ordinary_epoch(%control_state: buffer, %workload: i32, %proposes: i32, %verifies: i32, %span_count: i32, %output_count: i32, %next_span_count: i32, %next_workload: i32, %next_proposes: i32, %first_media_count: i32, %next_media_count: i32) -> (i32, i32)
 
 func.def public @epoch(%control_state: buffer, %workload: i32, %proposes: i32, %verifies: i32, %span_count: i32, %output_count: i32, %next_span_count: i32, %next_workload: i32, %next_proposes: i32, %first_media_count: i32, %next_media_count: i32, %residual: ptr<@HalBuffer>, %metadata: ptr<@HalBuffer>, %origins: ptr<@HalBuffer>, %state: ptr<@HalBuffer>, %tokens: ptr<@HalBuffer>, %outputs: ptr<@HalBuffer>, %carry: ptr<@HalBuffer>, %committed: ptr<@HalBuffer>, %results: ptr<@HalBuffer>, %draft_cache: ptr<@HalBuffer>, %draft_origins: ptr<@HalBuffer>, %next_results: ptr<@HalBuffer>) -> (i64) {
+  %handled, %spec_completion = template.apply<@ordinary.speculation_epoch>(%control_state, %workload, %proposes, %verifies, %span_count, %output_count, %next_span_count, %next_workload, %next_proposes, %first_media_count, %next_media_count, %residual, %metadata, %origins, %state, %tokens, %outputs, %carry, %committed, %results, %draft_cache, %draft_origins, %next_results) : (buffer, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i1, i64)
+  %completion = scf.if %handled -> (i64) {
+    scf.yield %spec_completion : i64
+  } else {
   %zero = scalar.constant 0 : i32
   %one = scalar.constant 1 : i32
   %prefill_stage, %decode_stage = func.call @loom_port.request.require_ordinary_epoch(%control_state, %workload, %proposes, %verifies, %span_count, %output_count, %next_span_count, %next_workload, %next_proposes, %first_media_count, %next_media_count) : (buffer, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) -> (i32, i32)
   %shape_stage = func.call @ordinary.shape_stage(%control_state, %workload, %prefill_stage) : (buffer, i32, i32) -> (i32)
   %singleton = scalar.cmpi eq, %workload, %one : i32
   %stage = scf.select %singleton, %decode_stage, %shape_stage : i32
-  %completion = func.call @execute_6(%stage, %residual, %metadata, %origins, %state, %tokens, %outputs) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
+  %ordinary_completion = func.call @execute_6(%stage, %residual, %metadata, %origins, %state, %tokens, %outputs) : (i32, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>, ptr<@HalBuffer>) -> (i64)
   %has_output = scalar.cmpi ne, %output_count, %zero : i32
   scf.if %has_output {
     %count = scalar.extui %output_count : i32 to i64
@@ -141,6 +196,8 @@ func.def public @epoch(%control_state: buffer, %workload: i32, %proposes: i32, %
     %origin = scalar.constant 0 : i64
     %length = scalar.muli %count, %word_bytes : i64
     %transfer = func.call @feedback(%zero, %outputs, %origin, %length) : (i32, ptr<@HalBuffer>, i64, i64) -> (i64)
+  }
+  scf.yield %ordinary_completion : i64
   }
   func.return %completion : i64
 }

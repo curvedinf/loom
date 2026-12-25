@@ -105,6 +105,7 @@ exports_files(
     "qwen35",
     "gemma3",
     "qwen3",
+    "mistral5",
 ]]
 
 cc_test(
@@ -116,11 +117,13 @@ cc_test(
         "qwen35",
         "gemma3",
         "qwen3",
+        "mistral5",
     ]] + ["//lib/architectures/" + family + ":execution" for family in [
         "llama",
         "qwen35",
         "gemma3",
         "qwen3",
+        "mistral5",
     ]],
     env = {
         "LOOM_PORT_EPOCH_HOST_LLAMA_SOURCE": "$(rootpath :llama_execution_source)",
@@ -131,6 +134,8 @@ cc_test(
         "LOOM_PORT_EPOCH_HOST_GEMMA_BC": "$(rootpath //lib/architectures/gemma3:execution)",
         "LOOM_PORT_EPOCH_HOST_QWEN3_SOURCE": "$(rootpath :qwen3_execution_source)",
         "LOOM_PORT_EPOCH_HOST_QWEN3_BC": "$(rootpath //lib/architectures/qwen3:execution)",
+        "LOOM_PORT_EPOCH_HOST_MISTRAL5_SOURCE": "$(rootpath :mistral5_execution_source)",
+        "LOOM_PORT_EPOCH_HOST_MISTRAL5_BC": "$(rootpath //lib/architectures/mistral5:execution)",
     },
     linkstatic = True,
     deps = [

@@ -7,6 +7,7 @@
 #include "iree/vm/sync.h"
 #include "loomc/target/vm.h"
 #include "loomc/source.h"
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -49,6 +50,10 @@ constexpr Signature kUnescapeIn[] = {
     {IREE_VM_SCALAR_TYPE_I64, 0},
     {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_REF, 0},
     {IREE_VM_SCALAR_TYPE_I64, 0}};
+constexpr Signature kParseI64In[] = {
+    {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_REF, 0},
+    {IREE_VM_SCALAR_TYPE_I64, 0},
+    {IREE_VM_SCALAR_TYPE_I64, 0}};
 constexpr Signature kStageOut[] = {{IREE_VM_SCALAR_TYPE_I32, 0}};
 const iree_vm_module_callable_type_declaration_t kInputTypes[] = {
     {{{kRequire, 2, 1, 1, 0}, {nullptr, 0, 0, 0, 0}},
@@ -57,6 +62,10 @@ const iree_vm_module_callable_type_declaration_t kInputTypes[] = {
      0}};
 const iree_vm_module_callable_type_declaration_t kJsonTypes[] = {
     {{{kMembersIn, 1, 0, 1, 0}, {kMembersOut, 3, 2, 1, 0}},
+     IREE_VM_CALLABLE_TYPE_FLAG_NONE,
+     0,
+     0},
+    {{{kParseI64In, 3, 2, 1, 0}, {kI64, 1, 1, 0, 0}},
      IREE_VM_CALLABLE_TYPE_FLAG_NONE,
      0,
      0},
@@ -102,7 +111,9 @@ const iree_vm_module_callable_type_declaration_t kPrepareTypes[] = {
 const iree_vm_module_export_declaration_t kInputExports[] = {
     {IREE_SVL("require"), 0, 0, 0}};
 const iree_vm_module_export_declaration_t kJsonExports[] = {
-    {IREE_SVL("members"), 0, 0, 0}, {IREE_SVL("unescape"), 1, 1, 0}};
+    {IREE_SVL("members"), 0, 0, 0},
+    {IREE_SVL("parse_i64"), 1, 2, 0},
+    {IREE_SVL("unescape"), 2, 1, 0}};
 const iree_vm_module_export_declaration_t kPrepareExports[] = {
     {IREE_SVL("config_i64"), 5, 0, 0},   {IREE_SVL("host_storage"), 2, 6, 0},
     {IREE_SVL("memory_bytes"), 0, 5, 0}, {IREE_SVL("parameter"), 7, 1, 0},
@@ -149,11 +160,30 @@ iree_status_t Start(iree_vm_module_t *module,
     if (params->function_ordinal == 1)
       return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
                               "fixture has no JSON string input");
-    iree_vm_ref_t fields = iree_vm_ref_null();
-    iree_vm_call_ref_argument_load_move(&call, 0, &fields);
-    iree_vm_call_ref_result_store_move(&call, 0, &fields);
-    iree_vm_call_value_result_store(&call, 0, self.request->options_type);
-    iree_vm_call_value_result_store(&call, 1, self.request->options_fields);
+    if (params->function_ordinal == 2) {
+      const auto source = StringArg(call, 0);
+      const auto begin = static_cast<size_t>(value(0));
+      const auto length = static_cast<size_t>(value(1));
+      if (begin > source.size() || length > source.size() - begin)
+        return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                "invalid JSON integer span");
+      int64_t parsed = 0;
+      if (length) {
+        const std::string text = source.substr(begin, length);
+        char *end = nullptr;
+        parsed = std::strtoll(text.c_str(), &end, 10);
+        if (!end || end != text.c_str() + text.size())
+          return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                  "invalid JSON integer value");
+      }
+      iree_vm_call_value_result_store(&call, 0, parsed);
+    } else {
+      iree_vm_ref_t fields = iree_vm_ref_null();
+      iree_vm_call_ref_argument_load_move(&call, 0, &fields);
+      iree_vm_call_ref_result_store_move(&call, 0, &fields);
+      iree_vm_call_value_result_store(&call, 0, self.request->options_type);
+      iree_vm_call_value_result_store(&call, 1, self.request->options_fields);
+    }
   } else if (params->function_ordinal == 0) {
     self.observations->configurations.push_back(
         {static_cast<int32_t>(value(0)), StringArg(call, 0),
@@ -408,8 +438,8 @@ bool RunPreparation(loomc_target_environment_t *environment,
       kInputTypes, kJsonTypes, kPrepareTypes};
   const iree_vm_module_export_declaration_t *exports[] = {
       kInputExports, kJsonExports, kPrepareExports};
-  const unsigned functions[] = {1, 2, 9}, types_count[] = {1, 2, 8};
-  const unsigned values[] = {1, 6, 15}, refs[] = {1, 4, 8};
+  const unsigned functions[] = {1, 3, 9}, types_count[] = {1, 3, 8};
+  const unsigned values[] = {1, 9, 15}, refs[] = {1, 5, 8};
   for (int i = 0; i < 3; ++i) {
     auto &p = runtime.providers[i];
     p.kind = i;

@@ -70,12 +70,18 @@ struct Runner {
   int executes = 0, feedbacks = 0;
   int32_t stage = -1, slot = -1;
   int64_t offset = -1, length = -1;
+  std::vector<int32_t> stages;
+  std::vector<int32_t> feedback_slots;
+  std::vector<int64_t> feedback_lengths;
   void Reset(bool execute = false, bool feedback = false) {
     allow_execute = execute;
     allow_feedback = feedback;
     executes = feedbacks = 0;
     stage = slot = -1;
     offset = length = -1;
+    stages.clear();
+    feedback_slots.clear();
+    feedback_lengths.clear();
   }
 };
 iree_status_t Start(iree_vm_module_t *module,
@@ -87,6 +93,7 @@ iree_status_t Start(iree_vm_module_t *module,
     ++runner.executes;
     runner.stage =
         static_cast<int32_t>(iree_vm_call_value_argument_load(&call, 0));
+    runner.stages.push_back(runner.stage);
     if (!runner.allow_execute)
       return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                               "unexpected host execute_6");
@@ -99,6 +106,8 @@ iree_status_t Start(iree_vm_module_t *module,
         static_cast<int64_t>(iree_vm_call_value_argument_load(&call, 1));
     runner.length =
         static_cast<int64_t>(iree_vm_call_value_argument_load(&call, 2));
+    runner.feedback_slots.push_back(runner.slot);
+    runner.feedback_lengths.push_back(runner.length);
     if (!runner.allow_feedback)
       return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                               "unexpected host feedback");
@@ -172,7 +181,7 @@ struct Arguments {
     return Buffer(types, data.data(), data.size() * sizeof(T), write);
   }
 };
-enum class Family { kLlama, kQwen, kGemma, kQwen3 };
+enum class Family { kLlama, kQwen, kGemma, kQwen3, kMistral5 };
 struct Product {
   const char *name;
   const char *variable;
@@ -650,6 +659,139 @@ TEST_P(EpochControlTest, ActualRequireEnforcesOrdinaryHostContract) {
   // afterward.
   ASSERT_TRUE(Ok(Encode(encode)));
 }
+TEST_P(EpochControlTest, Mistral5DraftEncoderCompactsAnchors) {
+  if (GetParam().family != Family::kMistral5)
+    GTEST_SKIP();
+  std::vector<int32_t> state(19, 0);
+  state[16] = 101;
+  state[17] = 3;
+  std::vector<int32_t> plan(32 * 9, 0);
+  plan[0] = 4;
+  plan[1] = 7;
+  plan[2] = 3;
+  plan[5] = 1;
+  plan[6] = 3;
+  plan[7] = 4;
+  std::vector<int32_t> inputs{42}, media;
+  std::vector<int32_t> metadata(516, -7);
+  std::vector<int32_t> tokens(16, -9);
+  Arguments args;
+  ASSERT_TRUE(args.Buffer(types_, state, true));
+  ASSERT_TRUE(args.Buffer(types_, plan));
+  ASSERT_TRUE(args.Buffer(types_, inputs));
+  ASSERT_TRUE(args.Buffer(types_, media));
+  args.I32(1);
+  args.I32(0);
+  args.I32(1);
+  args.I32(0);
+  args.I32(0);
+  args.I32(4);
+  args.I32(4);
+  args.I32(2);
+  ASSERT_TRUE(args.Buffer(types_, metadata, true));
+  ASSERT_TRUE(args.Buffer(types_, tokens, true));
+  ASSERT_TRUE(Ok(Call("encode_epoch", args, 4)));
+  int32_t output_count = -1;
+  int64_t offset = -1, length = -1;
+  ASSERT_TRUE(Ok(iree_vm_i32_from_variant(args.results[0], &output_count)));
+  ASSERT_TRUE(Ok(iree_vm_i64_from_variant(args.results[2], &offset)));
+  ASSERT_TRUE(Ok(iree_vm_i64_from_variant(args.results[3], &length)));
+  EXPECT_EQ(output_count, 1);
+  EXPECT_EQ(offset, 0);
+  EXPECT_EQ(length, 80);
+  EXPECT_EQ(tokens[0], 42);
+  EXPECT_EQ(std::vector<int32_t>(tokens.begin() + 1, tokens.end()),
+            std::vector<int32_t>(15, 0));
+  EXPECT_EQ(metadata[0], 4);
+  EXPECT_EQ(metadata[1], 1);
+  EXPECT_EQ(metadata[2], 1);
+  EXPECT_EQ(metadata[387], 2);
+  EXPECT_EQ(metadata[388], 4);
+  EXPECT_EQ(metadata[515], 2);
+  EXPECT_EQ(metadata[456], 101);
+  EXPECT_EQ(metadata[457], 3);
+}
+
+TEST_P(EpochControlTest, Mistral5DraftPublicationPublishesAcceptedPrefix) {
+  if (GetParam().family != Family::kMistral5)
+    GTEST_SKIP();
+  std::vector<int32_t> state(19, 0);
+  state[16] = 101;
+  state[17] = 3;
+  std::vector<int32_t> plan(32 * 9, 0);
+  plan[0] = 4;
+  plan[1] = 0;
+  plan[2] = 10;
+  plan[6] = 3;
+  plan[7] = 4;
+  std::vector<int32_t> media, empty, continuations(16, 0);
+  std::vector<int32_t> first_results(256, 0);
+  first_results[0] = 2;
+  std::vector<int32_t> next_results(256, 0);
+  next_results[0] = 10;
+  next_results[1] = 20;
+  next_results[2] = 99;
+  std::vector<int32_t> progress(16 * 21, -77);
+  std::vector<int32_t> proposals(16, -77);
+  Arguments args;
+  ASSERT_TRUE(args.Buffer(types_, state, true));
+  ASSERT_TRUE(args.Buffer(types_, plan));
+  ASSERT_TRUE(args.Buffer(types_, media));
+  args.I32(1);
+  args.I32(0);
+  args.I32(0);
+  args.I32(1);
+  args.I32(0);
+  ASSERT_TRUE(args.Buffer(types_, continuations));
+  ASSERT_TRUE(args.Buffer(types_, empty));
+  ASSERT_TRUE(args.Buffer(types_, first_results));
+  ASSERT_TRUE(args.Buffer(types_, next_results));
+  ASSERT_TRUE(args.Buffer(types_, progress, true));
+  ASSERT_TRUE(args.Buffer(types_, proposals, true));
+  ASSERT_TRUE(Ok(Call("publish_epoch", args, 0)));
+  EXPECT_EQ(progress[0], 3);
+  EXPECT_EQ(progress[1], 0);
+  EXPECT_EQ(progress[2], 3);
+  EXPECT_EQ(progress[3], 1);
+  EXPECT_EQ(progress[4], 13);
+  EXPECT_EQ(progress[5], 10);
+  EXPECT_EQ(progress[6], 20);
+  EXPECT_EQ(progress[7], 99);
+  EXPECT_EQ(proposals[0], 3);
+}
+
+TEST_P(EpochControlTest, Mistral5SpeculativeEpochDispatchesProposalAndAcceptance) {
+  if (GetParam().family != Family::kMistral5)
+    GTEST_SKIP();
+  runner_.Reset(true, true);
+  std::vector<int32_t> state(19, 0);
+  state[16] = 101;
+  state[17] = 3;
+  Arguments args;
+  ASSERT_TRUE(args.Buffer(types_, state, true));
+  args.I32(4);
+  args.I32(1);
+  args.I32(1);
+  args.I32(1);
+  args.I32(1);
+  args.I32(0);
+  args.I32(0);
+  args.I32(0);
+  args.I32(0);
+  args.I32(0);
+  for (int i = 0; i < 12; ++i)
+    args.Hal(hal_);
+  ASSERT_TRUE(Ok(Call("epoch", args, 1)));
+  int64_t completion = 0;
+  ASSERT_TRUE(Ok(iree_vm_i64_from_variant(args.results[0], &completion)));
+  EXPECT_EQ(completion, 77);
+  EXPECT_EQ(runner_.executes, 2);
+  EXPECT_EQ(runner_.feedbacks, 2);
+  EXPECT_EQ(runner_.stages, (std::vector<int32_t>{101, 102}));
+  EXPECT_EQ(runner_.feedback_slots, (std::vector<int32_t>{1, 2}));
+  EXPECT_EQ(runner_.feedback_lengths, (std::vector<int64_t>{64, 1024}));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     SourceAndBytecode, EpochControlTest,
     ::testing::Values(
@@ -667,7 +809,11 @@ INSTANTIATE_TEST_SUITE_P(
         Product{"Qwen3Source", "LOOM_PORT_EPOCH_HOST_QWEN3_SOURCE",
                 Family::kQwen3},
         Product{"Qwen3Bytecode", "LOOM_PORT_EPOCH_HOST_QWEN3_BC",
-                Family::kQwen3}),
+                Family::kQwen3},
+        Product{"Mistral5Source", "LOOM_PORT_EPOCH_HOST_MISTRAL5_SOURCE",
+                Family::kMistral5},
+        Product{"Mistral5Bytecode", "LOOM_PORT_EPOCH_HOST_MISTRAL5_BC",
+                Family::kMistral5}),
     [](const ::testing::TestParamInfo<Product> &info) {
       return info.param.name;
     });

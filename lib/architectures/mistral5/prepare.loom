@@ -16,6 +16,8 @@ func.decl import("json") @members(%json: buffer) -> (buffer, i32, i64)
 
 func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
 
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+
 func.decl import("prepare") @config_i64(%stage: i32, %key: buffer, %value: i64)
 
 template.decl @ordinary.bind_options(%stage: i32, %options: buffer)
@@ -165,4 +167,79 @@ template.decl @ordinary.recurrent_after_cache() -> (i64)
 template.def<@ordinary.recurrent_after_cache> priority(10) @mistral5.recurrent_after_cache() -> (i64) {
   %one = scalar.constant 1 : i64
   template.return %one : i64
+}
+
+template.decl @ordinary.draft_supported(%draft_depth: i32, %prefill: i64) -> (i1)
+
+template.def<@ordinary.draft_supported> priority(10) @mistral5.draft_supported(%draft_depth: i32, %prefill: i64) -> (i1) {
+  %zero = scalar.constant 0 : i32
+  %fifteen = scalar.constant 15 : i32
+  %nonnegative = scalar.cmpi sge, %draft_depth, %zero : i32
+  %bounded = scalar.cmpi sle, %draft_depth, %fifteen : i32
+  %range = scalar.andi %nonnegative, %bounded : i1
+  %depth64 = scalar.extui %draft_depth : i32 to i64
+  %one = scalar.constant 1 : i64
+  %needed = scalar.addi %depth64, %one : i64
+  %fits = scalar.cmpi uge, %prefill, %needed : i64
+  %disabled = scalar.cmpi eq, %draft_depth, %zero : i32
+  %ready = scalar.ori %disabled, %fits : i1
+  %supported = scalar.andi %range, %ready : i1
+  template.return %supported : i1
+}
+
+template.decl @ordinary.prepare_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %weights: buffer, %pool: i64, %options: buffer)
+
+template.def<@ordinary.prepare_draft> priority(10) @mistral5.prepare_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %weights: buffer, %pool: i64, %options: buffer) {
+  %origin = index.constant 0 : offset
+  %zero32 = scalar.constant 0 : i32
+  %propose_origin = index.constant 64 : offset
+  %depth_origin = index.constant 68 : offset
+  %propose_view = buffer.view %state[%propose_origin] : buffer -> view<1xi32>
+  %depth_view = buffer.view %state[%depth_origin] : buffer -> view<1xi32>
+  view.store %zero32, %propose_view[0] : i32, view<1xi32>
+  view.store %zero32, %depth_view[0] : i32, view<1xi32>
+  %drafting = scalar.cmpi ne, %draft_depth, %zero32 : i32
+  scf.if %drafting {
+    %propose_root = buffer.constant utf8("mistral5_mtp_propose") : buffer
+    %accept_root = buffer.constant utf8("mistral5_mtp_accept") : buffer
+    %tag_zero = scalar.constant 0 : i64
+    %tag_one = scalar.constant 1 : i64
+    %propose_stage = func.call @stage(%propose_root, %tag_zero) : (buffer, i64) -> (i32)
+    %accept_stage = func.call @stage(%accept_root, %tag_one) : (buffer, i64) -> (i32)
+    %depth_key = buffer.constant utf8("mistral5.mtp.depth") : buffer
+    %depth64 = scalar.extui %draft_depth : i32 to i64
+    func.call @config_i64(%propose_stage, %depth_key, %depth64) : (i32, buffer, i64)
+    func.call @config_i64(%accept_stage, %depth_key, %depth64) : (i32, buffer, i64)
+    %propose_entry = buffer.view %state[%propose_origin] : buffer -> view<1xi32>
+    %depth_entry = buffer.view %state[%depth_origin] : buffer -> view<1xi32>
+    view.store %propose_stage, %propose_entry[0] : i32, view<1xi32>
+    view.store %draft_depth, %depth_entry[0] : i32, view<1xi32>
+    %alloc_records = buffer.view %allocations[%origin] : buffer -> view<11x3xi64>
+    %geometry_records = buffer.view %geometry[%origin] : buffer -> view<13xi64>
+    %align256 = scalar.constant 256 : i64
+    %committed_bytes = scalar.constant 1024 : i64
+    %results_bytes = scalar.constant 2048 : i64
+    %cache_bytes = scalar.constant 1024 : i64
+    %table_bytes = scalar.constant 512 : i64
+    %zero_bytes = scalar.constant 0 : i64
+    %slot7 = index.constant 7 : index
+    %slot8 = index.constant 8 : index
+    %slot9 = index.constant 9 : index
+    %slot10 = index.constant 10 : index
+    %feedback_slot = index.constant 3 : index
+    view.store %committed_bytes, %alloc_records[%slot7, 0] : i64, view<11x3xi64>
+    view.store %align256, %alloc_records[%slot7, 1] : i64, view<11x3xi64>
+    view.store %committed_bytes, %alloc_records[%slot7, 2] : i64, view<11x3xi64>
+    view.store %results_bytes, %alloc_records[%slot8, 0] : i64, view<11x3xi64>
+    view.store %align256, %alloc_records[%slot8, 1] : i64, view<11x3xi64>
+    view.store %zero_bytes, %alloc_records[%slot8, 2] : i64, view<11x3xi64>
+    view.store %cache_bytes, %alloc_records[%slot9, 0] : i64, view<11x3xi64>
+    view.store %align256, %alloc_records[%slot9, 1] : i64, view<11x3xi64>
+    view.store %zero_bytes, %alloc_records[%slot9, 2] : i64, view<11x3xi64>
+    view.store %table_bytes, %alloc_records[%slot10, 0] : i64, view<11x3xi64>
+    view.store %align256, %alloc_records[%slot10, 1] : i64, view<11x3xi64>
+    view.store %zero_bytes, %alloc_records[%slot10, 2] : i64, view<11x3xi64>
+    view.store %cache_bytes, %geometry_records[%feedback_slot] : i64, view<13xi64>
+  }
+  template.return
 }

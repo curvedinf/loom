@@ -1076,3 +1076,22 @@ cc_binary(
         "@hrx_system//runtime/src/iree/tokenizer",
     ],
 )
+
+cc_test(
+    name = "mistral5_prepare_draft_test",
+    size = "small",
+    srcs = ["mistral5_prepare_draft_test.cc"],
+    copts = ["-std=c++17"],
+    data = ["//lib/architectures/mistral5:prepare_library"],
+    linkstatic = True,
+    deps = [
+        "//lib/loom_port:configuration",
+        "//lib/loom_port:configuration_fixture",
+        "//lib/loom_port:token_policy",
+        ":prepare_vm",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@hrx_system//loom/binding/c:loomc",
+        "@hrx_system//loom/binding/c/target/vm",
+    ],
+)

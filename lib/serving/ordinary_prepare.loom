@@ -76,6 +76,22 @@ template.def<@ordinary.bind_options> @ordinary_bind_empty_options(%stage: i32, %
   template.return
 }
 
+// Architecture-owned draft preparation hooks. The default rejects every
+// nonzero draft depth so ordinary architectures keep the target-only profile.
+template.decl @ordinary.draft_supported(%draft_depth: i32, %prefill: i64) -> (i1)
+
+template.def<@ordinary.draft_supported> @ordinary_no_draft_support(%draft_depth: i32, %prefill: i64) -> (i1) {
+  %zero = scalar.constant 0 : i32
+  %none = scalar.cmpi eq, %draft_depth, %zero : i32
+  template.return %none : i1
+}
+
+template.decl @ordinary.prepare_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %weights: buffer, %pool: i64, %options: buffer)
+
+template.def<@ordinary.prepare_draft> @ordinary_prepare_no_draft(%state: buffer, %allocations: buffer, %geometry: buffer, %draft_depth: i32, %span_capacity: i64, %weights: buffer, %pool: i64, %options: buffer) {
+  template.return
+}
+
 // The prefill/decode stages retain T/1 tags and their returned native IDs.
 // The selected assembly may opt decode into a distinct one-row root.
 // Each complete command has one immutable weight root followed by six native
@@ -276,8 +292,8 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %fields, %options_type, %field_count = func.call @members(%options) : (buffer) -> (buffer, i32, i64)
   %object_type = scalar.constant 2 : i32
   %object = scalar.cmpi eq, %options_type, %object_type : i32
-  %no_draft = scalar.cmpi eq, %draft_depth, %zero32 : i32
-  %base_options = scalar.andi %object, %no_draft : i1
+  %draft_supported = template.apply<@ordinary.draft_supported>(%draft_depth, %prefill) : (i32, i64) -> (i1)
+  %base_options = scalar.andi %object, %draft_supported : i1
   %prefill_min = scalar.cmpi uge, %prefill, %one64 : i64
   %valid_prefill_min = scalar.andi %base_options, %prefill_min : i1
   %prefill_max = scalar.cmpi ule, %prefill, %capacity : i64
@@ -348,5 +364,6 @@ func.def public @prepare(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %
   %shared = scalar.addi %two, %extra : i32
   %terminal = func.call @loom_port.tokens.terminal_marker() : () -> (buffer)
   %allocations, %views, %origins, %draft_origins, %geometry = func.call @ordinary_storage(%pool, %rows, %pins) : (i64, i64, i64) -> (buffer, buffer, buffer, buffer, buffer)
+  template.apply<@ordinary.prepare_draft>(%state, %allocations, %geometry, %draft_depth, %span_capacity, %weights, %pool, %options) : (buffer, buffer, buffer, i32, i64, buffer, i64, buffer)
   func.return %prefill, %shared, %state, %terminal, %allocations, %views, %origins, %draft_origins, %geometry : i64, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer
 }

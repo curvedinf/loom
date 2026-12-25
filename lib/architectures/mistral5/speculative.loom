@@ -1,0 +1,30 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Package stage seams for the Mistral5 drafter proposal and greedy
+// acceptance-vector kernels. Preparation configures @mistral5.mtp.depth on
+// each stage; the command bodies stay independent of host configuration.
+config.decl @mistral5.mtp.depth : index
+
+kernel.decl @mistral5.propose_repeat_anchor(%rows: index, %drafts: index) launch(%rows_arg: index, %drafts_arg: index, %anchor: buffer, %drafts_out: buffer)
+
+kernel.decl @mistral5.accept_greedy_vector(%rows: index, %candidates: index) launch(%rows_arg: index, %candidates_arg: index, %target: buffer, %drafts: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %accepted_offsets: buffer)
+
+// Proposal stage: expand up to 16 compact row anchors into depth draft slots.
+// The anchor packet is compacted by the draft package encoder into ids[0..n).
+command.def public @mistral5_mtp_propose() launch(%residual: buffer, %epoch: buffer, %origins: buffer, %state: buffer, %ids: buffer, %committed: buffer) {
+  %rows = index.constant 16 : index
+  %depth = config.get @mistral5.mtp.depth : index
+  kernel.launch @mistral5.propose_repeat_anchor[%rows, %depth](%rows, %depth, %ids, %committed) : [index, index](index, index, buffer, buffer)
+  command.return
+}
+
+// Acceptance-vector stage: compare target predictions against compact draft
+// slots and publish the accepted prefix plus one replacement token per row.
+// Target predictions are expected in the residual packet supplied by the
+// verification producer; accepted tokens and offsets use dedicated buffers.
+command.def public @mistral5_mtp_accept() launch(%predictions: buffer, %epoch: buffer, %accepted_tokens: buffer, %accepted_offsets: buffer, %drafts: buffer, %accepted_counts: buffer) {
+  %rows = index.constant 16 : index
+  %candidates = config.get @mistral5.mtp.depth : index
+  kernel.launch @mistral5.accept_greedy_vector[%rows, %candidates](%rows, %candidates, %predictions, %drafts, %accepted_counts, %accepted_tokens, %accepted_offsets) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

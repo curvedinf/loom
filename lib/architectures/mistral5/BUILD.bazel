@@ -11,9 +11,13 @@ exports_files([
     "epoch.loom",
     "model.loom",
     "prepare.loom",
+    "speculative.loom",
+    "control_speculation.loom",
 ])
 
 ordinary_products(
     assembly("mistral5"),
     extra_prepare_srcs = ["prepare.loom"],
+    extra_control_srcs = ["control_speculation.loom"],
 )
+

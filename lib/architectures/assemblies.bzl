@@ -775,6 +775,7 @@ ASSEMBLIES = [
             "//lib/architectures/mistral5:drafter.loom",
             "//lib/architectures/mistral5:epoch.loom",
             "//lib/architectures/mistral5:model.loom",
+            "//lib/architectures/mistral5:speculative.loom",
         ],
         implementation_srcs = [
             "//lib/kernels/decoder:implementation_sources",
