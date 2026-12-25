@@ -778,6 +778,7 @@ ASSEMBLIES = [
         implementation_srcs = [
             "//lib/kernels/decoder:implementation_sources",
             "//lib/kernels/embedding:ordinary_f32_sources",
+            "//lib/kernels/mistral5:accept.loom",
             "//lib/kernels/publication:epoch_two_stops.loom",
             "//lib/programs/mistral5:ffn_sources",
             "//lib/programs/mistral5:gdp_sources",

@@ -690,6 +690,53 @@ def experts_file(prep):
             "  kernel.launch @llm.output.sample_logits_f32[%V](%V, %logits, %control, %token) : [index](index, buffer, buffer, buffer)\n",
         )
     )
+    # Greedy MTP/speculative acceptance-vector execution scenario.
+    mtp_rows, mtp_candidates = 3, 4
+    mtp_target = [
+        10, 20, 99, 41, 99,
+        9, 2, 3, 4, 5,
+        7, 8, 9, 10, 11,
+    ]
+    mtp_drafts = [
+        10, 20, 30, 40,
+        1, 2, 3, 4,
+        7, 8, 9, 10,
+    ]
+    mtp_counts = [2, 0, 4]
+    mtp_tokens = [
+        10, 20, 99, -99, -99,
+        9, -99, -99, -99, -99,
+        7, 8, 9, 10, 11,
+    ]
+    mtp_offsets = [0, 5, 10]
+    lines.insert(
+        0,
+        "kernel.decl @mistral5.accept_greedy_vector(%rows: index, %candidates: index) launch(%rows_arg: index, %candidates_arg: index, %target: buffer, %drafts: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %accepted_offsets: buffer)\n",
+    )
+    lines.append(
+        prep.scenario(
+            "gfx908.mtp_accept_vector",
+            [
+                ("target", "i32", mtp_rows * (mtp_candidates + 1), -99),
+                ("drafts", "i32", mtp_rows * mtp_candidates, -99),
+                ("count", "i32", mtp_rows, -99),
+                ("tokens", "i32", mtp_rows * (mtp_candidates + 1), -99),
+                ("offsets", "i32", mtp_rows, -99),
+            ],
+            {
+                "target": prep.bytes_of(mtp_target, "i"),
+                "drafts": prep.bytes_of(mtp_drafts, "i"),
+            },
+            {
+                "count": prep.bytes_of(mtp_counts, "i"),
+                "tokens": prep.bytes_of(mtp_tokens, "i"),
+                "offsets": prep.bytes_of(mtp_offsets, "i"),
+            },
+            "  %R = index.constant 3 : index\n"
+            "  %K = index.constant 4 : index\n"
+            "  kernel.launch @mistral5.accept_greedy_vector[%R, %K](%R, %K, %target, %drafts, %count, %tokens, %offsets) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)\n",
+        )
+    )
     return "".join(lines)
 
 

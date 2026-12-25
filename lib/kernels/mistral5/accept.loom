@@ -1,0 +1,64 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+//
+// Greedy speculative/MTP acceptance-vector execution. Each row compares up to
+// %candidates draft tokens against the target's candidate+1 prediction vector,
+// publishes the matched prefix length, emits accepted drafts plus the target
+// replacement token, and records the per-row output offset.
+
+kernel.def @mistral5.accept_greedy_vector(%rows: index, %candidates: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows_arg: index, %candidates_arg: index, %target: buffer, %drafts: buffer, %accepted_count: buffer, %accepted_tokens: buffer, %accepted_offsets: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %candidates = index.assume %candidates_arg [range(%candidates_arg, 1, 16)] : index
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %thread = kernel.workitem.id<x> : index
+  %writer = index.cmp eq, %thread, %zero : index
+  %target_width = index.add %candidates, %one : index
+  %target_view = buffer.view %target[%origin] : buffer -> view<[%rows]x[%target_width]xi32>
+  %draft_view = buffer.view %drafts[%origin] : buffer -> view<[%rows]x[%candidates]xi32>
+  %tokens_view = buffer.view %accepted_tokens[%origin] : buffer -> view<[%rows]x[%target_width]xi32>
+  %counts_view = buffer.view %accepted_count[%origin] : buffer -> view<[%rows]xi32>
+  %offsets_view = buffer.view %accepted_offsets[%origin] : buffer -> view<[%rows]xi32>
+  scf.if %writer {
+    %matches, %stopped = scf.for %i = [%zero to %candidates step %one](%m = %zero : index, %stop = %zero : index) -> (index, index) {
+      %active = index.cmp eq, %stop, %zero : index
+      %next_m, %next_s = scf.if %active -> (index, index) {
+        %t = view.load %target_view[%row, %i] : view<[%rows]x[%target_width]xi32> -> i32
+        %d = view.load %draft_view[%row, %i] : view<[%rows]x[%candidates]xi32> -> i32
+        %same = scalar.cmpi eq, %t, %d : i32
+        %nm = scf.if %same -> (index) {
+          %inc = index.add %m, %one : index
+          scf.yield %inc : index
+        } else {
+          scf.yield %m : index
+        }
+        %ns = scf.select %same, %stop, %one : index
+        scf.yield %nm, %ns : index, index
+      } else {
+        scf.yield %m, %stop : index, index
+      }
+      scf.yield %next_m, %next_s : index, index
+    }
+    scf.for %j = [%zero to %matches step %one] {
+      %js = index.assume %j [lt(%j, %candidates)] : index
+      %d = view.load %draft_view[%row, %js] : view<[%rows]x[%candidates]xi32> -> i32
+      view.store %d, %tokens_view[%row, %js] : i32, view<[%rows]x[%target_width]xi32>
+    }
+    %m_safe = index.assume %matches [lt(%matches, %target_width)] : index
+    %replacement = view.load %target_view[%row, %m_safe] : view<[%rows]x[%target_width]xi32> -> i32
+    view.store %replacement, %tokens_view[%row, %m_safe] : i32, view<[%rows]x[%target_width]xi32>
+    %count32 = index.cast %matches : index to i32
+    view.store %count32, %counts_view[%row] : i32, view<[%rows]xi32>
+    %offset_index = index.mul %row, %target_width : index
+    %offset32 = index.cast %offset_index : index to i32
+    view.store %offset32, %offsets_view[%row] : i32, view<[%rows]xi32>
+  }
+  kernel.return
+}
