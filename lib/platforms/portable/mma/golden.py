@@ -558,6 +558,113 @@ check.scenario @{name} {{
 """
 
 
+def macro_plan(m, k, n):
+    """Mirror of the wave64 dispatch: tile rows, split count, f16 staging."""
+    wide = m >= 64 and -(-m // 64) * -(-n // 64) >= 16
+    tile = 64 if wide else 32
+    groups = -(-m // tile) * -(-n // 64)
+    panels = -(-k // 32)
+    budget = 192 if wide else 384
+    splits = min(min(-(-budget // groups), 32), panels)
+    staged = groups * panels * tile >= 131072 and k % 16 == 0
+    return tile, splits, staged
+
+
+def staged_witness(m, k, n, active):
+    """Dispatch-path witness for shapes that stage f16 activations.
+
+    Each Q8_0 column keeps one nonzero 32-value K block and zeroes the rest,
+    so the independent golden costs one block per output while a wrong K
+    range or staged tile shows up as a zero or misplaced block. The compare
+    is the composition tolerance: the split changes only the f32 summation
+    order.
+    """
+    tag = 8
+    _, _, staged = macro_plan(m, k, n)
+    assert staged, "witness shape does not reach the f16 staging path"
+    name = f"staged_q8_0_{m}_{k}_{n}"
+    wire, decoded = bank(tag, k, n)
+    blocks = k // 32
+    kept = bytearray()
+    values = []
+    for column in range(n):
+        keep = (column * 7) % blocks
+        base = column * blocks * 34
+        for block in range(blocks):
+            at = base + block * 34
+            kept += wire[at : at + 34] if block == keep else wire[at : at + 2] + bytes(32)
+        values.append(decoded[column][keep * 32 : (keep + 1) * 32])
+    inputs = [[((r * 7 + i * 3) % 17 - 8) / 32 for i in range(k)] for r in range(m)]
+    act = pack("f", [v for row in inputs for v in row])
+    numerical = [
+        math.fsum(x * y for x, y in zip(row[keep * 32 : (keep + 1) * 32], col, strict=True))
+        if r < active
+        else -99.0
+        for r, row in enumerate(inputs)
+        for col, keep in zip(values, ((c * 7) % blocks for c in range(n)), strict=True)
+    ]
+    expected = pack("f", numerical)
+    owner = m * n + 8
+    wt = f"tensor<{len(kept)}xi8>"
+    at = f"tensor<{len(act)}xi8>"
+    ot = f"tensor<{m*n}xf32>"
+    return f"""
+global.rodata.def @{name}.act = bytes("{act.hex()}")
+global.rodata.def @{name}.weight = bytes("{kept.hex()}")
+global.rodata.def @{name}.gold = bytes("{expected.hex()}")
+
+func.def @{name}.init(%input: buffer, %weight: buffer) {{
+  %zero = index.constant 0 : offset
+  %ab = index.constant {len(act)} : offset
+  %wb = index.constant {len(kept)} : offset
+  %a = global.load @{name}.act : buffer
+  %w = global.load @{name}.weight : buffer
+  buffer.copy %a[%zero], %input[%zero], %ab
+  buffer.copy %w[%zero], %weight[%zero], %wb
+  func.return
+}}
+
+func.def @{name}.reference(%count: buffer, %input: buffer, %weight: buffer, %out: buffer) {{
+  %zero = index.constant 0 : offset
+  %bytes = index.constant {len(expected)} : offset
+  %gold = global.load @{name}.gold : buffer
+  buffer.copy %gold[%zero], %out[%zero], %bytes
+  func.return
+}}
+
+command.def public @{name}.dispatch() launch(%count: buffer, %a: buffer, %w: buffer, %out: buffer) {{
+  %m = index.constant {m} : index
+  %k = index.constant {k} : index
+  %n = index.constant {n} : index
+  %tag = index.constant {tag} : index
+  %bytes = index.constant {len(kept)} : index
+  %origin = index.constant 0 : offset
+  %weight = buffer.view %w[%origin] : buffer -> view<[%bytes]xi8>
+  template.apply<@llm.projection.matrix>(%m, %k, %n, %tag, %bytes, %count, %a, %weight, %out) : (index, index, index, index, index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  command.return
+}}
+
+check.scenario @{name} {{
+  check.trial[1](%trial: index, %entropy: check.entropy) {{
+    %count = check.generate.fill value({active}) : tensor<1xi32>
+    %a = check.generate.fill value(127) : {at}
+    %w = check.generate.fill value(127) : {wt}
+    %storage = check.generate.fill value(-99.0) : tensor<{owner}xf32>
+    %out = check.tensor.view %storage offset(16) : tensor<{owner}xf32> -> {ot}
+    %before = check.tensor.view %storage offset(0) : tensor<{owner}xf32> -> tensor<4xf32>
+    %after = check.tensor.view %storage offset({(m*n+4)*4}) : tensor<{owner}xf32> -> tensor<4xf32>
+    check.generate<@{name}.init>(%a, %w) : ({at}, {wt}) -> ()
+    check.compare<@{name}.dispatch, @{name}.reference>(%count, %a, %w, %out) : (tensor<1xi32>, {at}, {wt}, {ot}) -> () {{
+      check.expect.approximate actual(%out) expected(%out) atol(0.00002) rtol(0.000002) nan(same) : {ot}, {ot}
+      check.expect.bitwise actual(%before) expected(%before) : tensor<4xf32>
+      check.expect.bitwise actual(%after) expected(%after) : tensor<4xf32>
+    }}
+  }}
+  check.return
+}}
+"""
+
+
 def wave64_witnesses():
     """gfx908 wave64 dense projection regression witnesses."""
     declarations = {
@@ -600,8 +707,32 @@ def wave64_witnesses():
         (8, 17, 128, 65, 15),
         (12, 64, 256, 128, 64),
         (8, 32, 288, 65, 31),
+        # Grids too small to fill the device split K across grid.z and combine
+        # the partial tiles: the 64-row split tile, a non-Q8 codec, and an
+        # inactive-count request that must leave the output untouched.
+        (8, 64, 256, 1024, 64),
+        (12, 63, 256, 1024, 63),
+        (8, 63, 288, 71, 0),
     ):
         sources.append(matrix_witness(tag, m, k, n, active))
+    # Packed-activation projections below the staged provider's shape floor
+    # reach the same dispatch: one with a panel tail inside its last K chunk
+    # and inactive rows, one narrower than a macro64 tile.
+    for tag, m, k, n, active in ((8, 64, 272, 200, 60), (8, 20, 224, 300, 17)):
+        source = witness(
+            tag, m, k, n, active, False, vulkan=False, use_packed=True, staged=True
+        )
+        declaration, body = source.strip().split("\n", 1)
+        declarations.add(declaration)
+        sources.append(body)
+    # Launches that re-read enough activation bytes stage f16 first. The
+    # first keeps its direct grid; the others combine staging with a split.
+    for m, k, n, active, splits in (
+        (512, 512, 1536, 500, 1),
+        (64, 4096, 1024, 60, 12),
+    ):
+        assert macro_plan(m, k, n)[1] == splits, (m, k, n, macro_plan(m, k, n))
+        sources.append(staged_witness(m, k, n, active))
     return "\n".join([*sorted(declarations), *sources, ""])
 
 

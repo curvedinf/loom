@@ -134,7 +134,7 @@ genrule(
         ("projection", 102),
         ("routing", 6),
         ("expert", 12),
-        ("projection_mma", 20),
+        ("projection_mma", 27),
     ]
     for form in [
         "bc",
