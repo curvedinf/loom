@@ -65,6 +65,12 @@ func.def inline @llm_portable_mma_packed_values4(%input: buffer, %width: index, 
   func.return %result : vector<4xf16>
 }
 
+// The staged A tile keeps 64-byte rows on a 72-byte pitch: an LHS fragment
+// read is one 8-byte load per lane on four consecutive rows per lane quad,
+// and with 64-byte rows rows 0, 2, 4 and 6 of a half-wave share banks. The
+// four idle elements per row cost 1 KB per macro64 workgroup and leave its
+// residency tier unchanged.
+
 template.decl @llm.portable.mma.stage_input(%tm: index, %m: index, %k: index, %codec: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %depth: index, %bank: index, %left: buffer, %input: buffer)
 
 template.def<@llm.portable.mma.stage_input> device @llm_portable_mma_stage_input(%tm: index, %m: index, %k: index, %codec: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %depth: index, %bank: index, %left: buffer, %input: buffer) {
@@ -86,7 +92,7 @@ template.def<@llm.portable.mma.stage_input> device @llm_portable_mma_stage_input
   %left_rows = index.mul %tm, %two : index
   %cells = index.mul %tm, %panel : index
   %a_base = index.mul %bank, %tm : index
-  %a_tile = buffer.view %left[%orig] : buffer -> view<[%left_rows]x32xi16>
+  %a_tile = buffer.view %left[%orig] : buffer -> view<[%left_rows]x36xi16>
   scf.if %full_panels {
     %a_chunks = index.div %cells, %four : index
     scf.for %i = [%thread to %a_chunks step %threads] {
@@ -127,7 +133,7 @@ template.def<@llm.portable.mma.stage_input> device @llm_portable_mma_stage_input
       %bits = vector.bitcast %half : vector<4xf16> to vector<4xi16>
       %a_row0 = index.add %a_base, %r : index
       %a_row = index.assume %a_row0 [lt(%a_row0, %left_rows)] : index
-      vector.store %bits, %a_tile[%a_row, %d] : vector<4xi16>, view<[%left_rows]x32xi16>
+      vector.store %bits, %a_tile[%a_row, %d] : vector<4xi16>, view<[%left_rows]x36xi16>
     }
   } else {
     scf.for %i = [%thread to %cells step %threads] {
@@ -164,7 +170,7 @@ template.def<@llm.portable.mma.stage_input> device @llm_portable_mma_stage_input
       %bits = scalar.bitcast %half : f16 to i16
       %a_row0 = index.add %a_base, %r : index
       %a_row = index.assume %a_row0 [lt(%a_row0, %left_rows)] : index
-      view.store %bits, %a_tile[%a_row, %d] : i16, view<[%left_rows]x32xi16>
+      view.store %bits, %a_tile[%a_row, %d] : i16, view<[%left_rows]x36xi16>
     }
   }
   template.return
@@ -276,7 +282,7 @@ template.def<@llm.portable.mma.macro.consume> device @llm_portable_mma_macro_con
   %right_col = index.add %c, %tile : index
   %left_rows = index.mul %tm, %two : index
   %last_a_row = index.sub %left_rows, %tile : index
-  %a_tile = buffer.view %left[%orig] : buffer -> view<[%left_rows]x32xf16>
+  %a_tile = buffer.view %left[%orig] : buffer -> view<[%left_rows]x36xf16>
   %b_tile = buffer.view %right[%orig] : buffer -> view<64x64xf16>
   %result0, %result1, %last_bank = scf.for %depth = [%depth_begin to %depth_end step %panel](%acc0 = %acc_in0 : vector<4xf32>, %acc1 = %acc_in1 : vector<4xf32>, %bank = %zero : index) -> (vector<4xf32>, vector<4xf32>, index) {
     %next_bank0 = index.sub %one, %bank : index
@@ -287,8 +293,8 @@ template.def<@llm.portable.mma.macro.consume> device @llm_portable_mma_macro_con
     %br0 = index.mul %bank, %panel : index
     %br = index.assume %br0 [range(%br0, 0, 32), multiple_of(%br0, 32)] : index
     %br1 = index.add %br, %tile : index
-    %a0 = vector.fragment.load<lhs> %a_tile[%ar, 0] shape [%tile, %tile] : view<[%left_rows]x32xf16> -> vector<4xf16>
-    %a1 = vector.fragment.load<lhs> %a_tile[%ar, %tile] shape [%tile, %tile] : view<[%left_rows]x32xf16> -> vector<4xf16>
+    %a0 = vector.fragment.load<lhs> %a_tile[%ar, 0] shape [%tile, %tile] : view<[%left_rows]x36xf16> -> vector<4xf16>
+    %a1 = vector.fragment.load<lhs> %a_tile[%ar, %tile] shape [%tile, %tile] : view<[%left_rows]x36xf16> -> vector<4xf16>
     %b00 = vector.fragment.load<rhs> %b_tile[%br, %c] shape [%tile, %tile] : view<64x64xf16> -> vector<4xf16>
     %b01 = vector.fragment.load<rhs> %b_tile[%br, %right_col] shape [%tile, %tile] : view<64x64xf16> -> vector<4xf16>
     %b10 = vector.fragment.load<rhs> %b_tile[%br1, %c] shape [%tile, %tile] : view<64x64xf16> -> vector<4xf16>
@@ -321,7 +327,7 @@ template.def<@llm.portable.mma.macro.body> device @llm_portable_mma_macro_body(%
   %panel = index.constant 32 : index
   %tn = index.constant 64 : index
   %orig = index.constant 0 : offset
-  %row_bytes = index.constant 64 : offset
+  %row_bytes = index.constant 72 : offset
   %result_stride = index.constant 256 : offset
   %right_bytes = index.constant 8192 : offset
   %zero_f = scalar.constant 0.0 : f32
@@ -444,7 +450,7 @@ template.def<@llm.portable.mma.macro.body_split> device @llm_portable_mma_macro_
   %tn = index.constant 64 : index
   %n_tail = index.constant 63 : index
   %orig = index.constant 0 : offset
-  %row_bytes = index.constant 64 : offset
+  %row_bytes = index.constant 72 : offset
   %result_stride = index.constant 256 : offset
   %right_bytes = index.constant 8192 : offset
   %zero_f = scalar.constant 0.0 : f32
