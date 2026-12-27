@@ -528,3 +528,252 @@ template.def<@llm.projection.matrix> priority(60) @llm_portable_matrix_gemv_q8_0
   kernel.launch @llm.portable.gemv_q8_0[%N](%K, %N, %B, %count, %input, %weight, %output) : [index](index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
   template.return
 }
+
+// Coalesced staged Q8_0 decode GEMV. A 256-thread workgroup owns four
+// adjacent output channels. Each 34-byte-block row is read as contiguous
+// aligned 16-byte chunks into its own 4 KB LDS slot; all four row loads issue
+// up front. Activation vectors for each thread's three fixed quarter positions
+// stay in registers and are reused across all four rows. Decode reads only
+// LDS and registers, so global load waits never interrupt it.
+func.def inline @llm_portable_q8_0_row_load(%weight: buffer, %group: index, %step: index, %thread: index, %chunks_row: index, %chunks_region: index, %bytes16: index, %last_chunk: index) -> (vector<4xi32>) {
+  %one = index.constant 1 : index
+  %zero_off = index.constant 0 : offset
+  %base0 = index.mul %group, %chunks_region : index
+  %base1 = index.mul %step, %chunks_row : index
+  %base = index.add %base0, %base1 : index
+  %last_in_row = index.sub %chunks_row, %one : index
+  %clamped_t = index.min %thread, %last_in_row : index
+  %raw = index.add %base, %clamped_t : index
+  %idx = index.min %raw, %last_chunk : index
+  %idxr = index.assume %idx [range(%idx, 0, 1073741823)] : index
+  %idxk = index.assume %idxr [lt(%idxr, %bytes16)] : index
+  %view = buffer.view %weight[%zero_off] : buffer -> view<[%bytes16]x4xi32>
+  %value = vector.load %view[%idxk, 0] : view<[%bytes16]x4xi32> -> vector<4xi32>
+  func.return %value : vector<4xi32>
+}
+
+func.def inline @llm_portable_q8_0_q1(%window: buffer, %code_b: index, %scale_b: index, %slot_bytes: index, %beven: i1, %x: vector<4xf32>) -> (f32) {
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %zero_off = index.constant 0 : offset
+  %code_par = index.add %code_b, %slot_bytes : index
+  %code_al = index.assume %code_par [range(%code_par, 0, 15548), multiple_of(%code_par, 4)] : index
+  %code_off0 = index.cast %code_al : index to offset
+  %code_off = index.assume %code_off0 [range(%code_off0, 0, 15548)] : offset
+  %pair = buffer.view %window[%code_off] : buffer -> view<2xi32>
+  %w0 = vector.load %pair[0] : view<2xi32> -> vector<1xi32>
+  %w1 = vector.load %pair[1] : view<2xi32> -> vector<1xi32>
+  %sh16 = vector.splati 16 : vector<1xi32>
+  %w0h = vector.shrui %w0, %sh16 : vector<1xi32>
+  %w1h = vector.shli %w1, %sh16 : vector<1xi32>
+  %merged = vector.ori %w0h, %w1h : vector<1xi32>
+  %bevenv = vector.splat %beven : vector<1xi1>
+  %word = vector.select %bevenv, %merged, %w0 : vector<1xi32>
+  %codes = vector.bitcast %word : vector<1xi32> to vector<4xi8>
+  %wvals = vector.sitofp %codes : vector<4xi8> to vector<4xf32>
+  %sbyte = index.add %scale_b, %slot_bytes : index
+  %sbyte_r = index.assume %sbyte [range(%sbyte, 0, 15518), multiple_of(%sbyte, 2)] : index
+  %sbyte_off0 = index.cast %sbyte_r : index to offset
+  %sbyte_off = index.assume %sbyte_off0 [range(%sbyte_off0, 0, 15518)] : offset
+  %scales = buffer.view %window[%sbyte_off] : buffer -> view<1xf16>
+  %scale_h = view.load %scales[0] : view<1xf16> -> f16
+  %scale_v = scalar.extf %scale_h : f16 to f32
+  %w0s = vector.extract %wvals[0] : vector<4xf32> -> f32
+  %w1s = vector.extract %wvals[1] : vector<4xf32> -> f32
+  %w2s = vector.extract %wvals[2] : vector<4xf32> -> f32
+  %w3s = vector.extract %wvals[3] : vector<4xf32> -> f32
+  %x0s = vector.extract %x[0] : vector<4xf32> -> f32
+  %x1s = vector.extract %x[1] : vector<4xf32> -> f32
+  %x2s = vector.extract %x[2] : vector<4xf32> -> f32
+  %x3s = vector.extract %x[3] : vector<4xf32> -> f32
+  %p0 = scalar.mulf %w0s, %x0s : f32
+  %p1 = scalar.fmaf %w1s, %x1s, %p0 : f32
+  %p2 = scalar.fmaf %w2s, %x2s, %p1 : f32
+  %p3 = scalar.fmaf %w3s, %x3s, %p2 : f32
+  %scaled = scalar.mulf %p3, %scale_v : f32
+  func.return %scaled : f32
+}
+
+func.def inline @llm_portable_q8_0_rowsum(%window: buffer, %rounds: index, %slot_bytes: index, %code0: index, %scale0: index, %beven: i1, %x0: vector<4xf32>, %x1: vector<4xf32>, %x2: vector<4xf32>) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %c1088 = index.constant 1088 : index
+  %c2176 = index.constant 2176 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %code1 = index.add %code0, %c1088 : index
+  %code2 = index.add %code0, %c2176 : index
+  %scale1 = index.add %scale0, %c1088 : index
+  %scale2 = index.add %scale0, %c2176 : index
+  %u0 = func.call @llm_portable_q8_0_q1(%window, %code0, %scale0, %slot_bytes, %beven, %x0) : (buffer, index, index, index, i1, vector<4xf32>) -> (f32)
+  %u1raw = func.call @llm_portable_q8_0_q1(%window, %code1, %scale1, %slot_bytes, %beven, %x1) : (buffer, index, index, index, i1, vector<4xf32>) -> (f32)
+  %gt1 = index.cmp ult, %one, %rounds : index
+  %u1 = scf.select %gt1, %u1raw, %zero_f : f32
+  %u2raw = func.call @llm_portable_q8_0_q1(%window, %code2, %scale2, %slot_bytes, %beven, %x2) : (buffer, index, index, index, i1, vector<4xf32>) -> (f32)
+  %gt2 = index.cmp ult, %two, %rounds : index
+  %u2 = scf.select %gt2, %u2raw, %zero_f : f32
+  %s01 = scalar.addf %u0, %u1 : f32
+  %sum = scalar.addf %s01, %u2 : f32
+  func.return %sum : f32
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.gemv_q8_0_staged(%columns: index) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %threads = index.constant 256 : index
+  %groups = func.call pure @llm_portable_projection_grid(%columns, %four) : (index, index) -> (index)
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width_arg: index, %columns_arg: index, %bytes_arg: index, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %sixteen = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c34 = index.constant 34 : index
+  %c256 = index.constant 256 : index
+  %c1024 = index.constant 1024 : index
+  %c2048 = index.constant 2048 : index
+  %c3072 = index.constant 3072 : index
+  %c4096 = index.constant 4096 : index
+  %c8192 = index.constant 8192 : index
+  %c12288 = index.constant 12288 : index
+  %zero_off = index.constant 0 : offset
+  %zero_f = scalar.constant 0.0 : f32
+  %dynamic = scalar.constant -1 : i32
+  %width = index.assume %width_arg [range(%width_arg, 1024, 3072), multiple_of(%width_arg, 1024)] : index
+  %columns = index.assume %columns_arg [range(%columns_arg, 1, 65536)] : index
+  %bytes = index.assume %bytes_arg [range(%bytes_arg, 1, 4294967295)] : index
+  %active_row = func.call @llm.active_row(%zero, %zero, %dynamic, %zero_off, %count) : (index, index, i32, offset, buffer) -> (i1)
+  %rem = index.rem %width, %c32 : index
+  %aligned = index.cmp eq, %rem, %zero : index
+  %blocks_row0 = index.div %width, %c32 : index
+  %blocks_row = index.assume %blocks_row0 [range(%blocks_row0, 32, 96)] : index
+  %row_bytes0 = index.mul %blocks_row, %c34 : index
+  %row_bytes = index.assume %row_bytes0 [range(%row_bytes0, 1088, 3264)] : index
+  %required = index.mul %columns, %row_bytes : index
+  %extent = index.cmp eq, %bytes, %required : index
+  %geometry = scalar.andi %aligned, %extent : i1
+  %active = scalar.andi %geometry, %active_row : i1
+  scf.if %active {
+    %group = kernel.workgroup.id<x> : index
+    %thread0 = kernel.workitem.id<x> : index
+    %thread = index.assume %thread0 [range(%thread0, 0, 255)] : index
+    %group_row0_m = index.mul %group, %four : index
+    %group_row0 = index.assume %group_row0_m [range(%group_row0_m, 0, 65532)] : index
+    %row_bytes16a = index.div %row_bytes, %sixteen : index
+    %chunks_row = index.assume %row_bytes16a [range(%row_bytes16a, 68, 204)] : index
+    %chunks_region_a = index.mul %chunks_row, %four : index
+    %chunks_region = index.assume %chunks_region_a [range(%chunks_region_a, 272, 816)] : index
+    %bytes16a = index.div %bytes, %sixteen : index
+    %bytes16 = index.assume %bytes16a [range(%bytes16a, 68, 13400000)] : index
+    %last_chunk = index.sub %bytes16, %one : index
+    %rounds0 = index.div %width, %c1024 : index
+    %rounds = index.assume %rounds0 [range(%rounds0, 1, 3)] : index
+    %window_bytes = index.constant 16384 : offset
+    %window = buffer.alloca<workgroup> align(16) %window_bytes : buffer
+    %window_words = buffer.view %window[%zero_off] : buffer -> view<4096xi32>
+    %window_f32 = buffer.view %window[%zero_off] : buffer -> view<4096xf32>
+    %x_view = buffer.view %input[%zero_off] : buffer -> view<1x[%width]xf32>
+    %xlast = index.sub %width, %four : index
+    %t4 = index.mul %thread, %four : index
+    %x0i = index.assume %t4 [range(%t4, 0, 1020), multiple_of(%t4, 4)] : index
+    %x0 = vector.load %x_view[%zero, %x0i] : view<1x[%width]xf32> -> vector<4xf32>
+    %x1raw = index.add %c1024, %t4 : index
+    %x1m = index.min %x1raw, %xlast : index
+    %x1r = index.assume %x1m [range(%x1m, 0, 3068)] : index
+    %x1i = index.assume %x1r [le(%x1r, %xlast), multiple_of(%x1r, 4)] : index
+    %x1 = vector.load %x_view[%zero, %x1i] : view<1x[%width]xf32> -> vector<4xf32>
+    %x2raw = index.add %c2048, %t4 : index
+    %x2m = index.min %x2raw, %xlast : index
+    %x2r = index.assume %x2m [range(%x2m, 0, 3068)] : index
+    %x2i = index.assume %x2r [le(%x2r, %xlast), multiple_of(%x2r, 4)] : index
+    %x2 = vector.load %x_view[%zero, %x2i] : view<1x[%width]xf32> -> vector<4xf32>
+    %eight_k = index.constant 8 : index
+    %seven_k = index.constant 7 : index
+    %b0raw = index.div %thread, %eight_k : index
+    %b0 = index.assume %b0raw [range(%b0raw, 0, 31)] : index
+    %jraw = index.andi %thread, %seven_k : index
+    %j = index.assume %jraw [range(%jraw, 0, 7)] : index
+    %j4raw = index.mul %j, %four : index
+    %j4 = index.assume %j4raw [range(%j4raw, 0, 28)] : index
+    %b034raw = index.mul %b0, %c34 : index
+    %b034 = index.assume %b034raw [range(%b034raw, 0, 1054)] : index
+    %code0raw = index.add %b034, %two : index
+    %code0p = index.add %code0raw, %j4 : index
+    %b0par = index.andi %b0, %one : index
+    %b0odd = index.cmp eq, %b0par, %zero : index
+    %fix = scf.select %b0odd, %two, %zero : index
+    %code0 = index.sub %code0p, %fix : index
+    %code0k = index.assume %code0 [range(%code0, 0, 1084), multiple_of(%code0, 4)] : index
+    %cur0 = func.call @llm_portable_q8_0_row_load(%weight, %group, %zero, %thread, %chunks_row, %chunks_region, %bytes16, %last_chunk) : (buffer, index, index, index, index, index, index, index) -> (vector<4xi32>)
+    %cur1 = func.call @llm_portable_q8_0_row_load(%weight, %group, %one, %thread, %chunks_row, %chunks_region, %bytes16, %last_chunk) : (buffer, index, index, index, index, index, index, index) -> (vector<4xi32>)
+    %cur2 = func.call @llm_portable_q8_0_row_load(%weight, %group, %two, %thread, %chunks_row, %chunks_region, %bytes16, %last_chunk) : (buffer, index, index, index, index, index, index, index) -> (vector<4xi32>)
+    %cur3 = func.call @llm_portable_q8_0_row_load(%weight, %group, %three, %thread, %chunks_row, %chunks_region, %bytes16, %last_chunk) : (buffer, index, index, index, index, index, index, index) -> (vector<4xi32>)
+    %slot0a = index.mul %thread, %four : index
+    %slot0 = index.assume %slot0a [range(%slot0a, 0, 1020), multiple_of(%slot0a, 4)] : index
+    %slot1a = index.add %slot0, %c1024 : index
+    %slot1 = index.assume %slot1a [range(%slot1a, 1024, 2044), multiple_of(%slot1a, 4)] : index
+    %slot2a = index.add %slot0, %c2048 : index
+    %slot2 = index.assume %slot2a [range(%slot2a, 2048, 3068), multiple_of(%slot2a, 4)] : index
+    %slot3raw = index.add %slot0, %c3072 : index
+    %slot3 = index.assume %slot3raw [range(%slot3raw, 3072, 4092), multiple_of(%slot3raw, 4)] : index
+    vector.store %cur0, %window_words[%slot0] : vector<4xi32>, view<4096xi32>
+    vector.store %cur1, %window_words[%slot1] : vector<4xi32>, view<4096xi32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %r0 = func.call @llm_portable_q8_0_rowsum(%window, %rounds, %zero, %code0k, %b034, %b0odd, %x0, %x1, %x2) : (buffer, index, index, index, index, i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+    %r1 = func.call @llm_portable_q8_0_rowsum(%window, %rounds, %c4096, %code0k, %b034, %b0odd, %x0, %x1, %x2) : (buffer, index, index, index, index, i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+    vector.store %cur2, %window_words[%slot2] : vector<4xi32>, view<4096xi32>
+    vector.store %cur3, %window_words[%slot3] : vector<4xi32>, view<4096xi32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %r2 = func.call @llm_portable_q8_0_rowsum(%window, %rounds, %c8192, %code0k, %b034, %b0odd, %x0, %x1, %x2) : (buffer, index, index, index, index, i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+    %r3 = func.call @llm_portable_q8_0_rowsum(%window, %rounds, %c12288, %code0k, %b034, %b0odd, %x0, %x1, %x2) : (buffer, index, index, index, index, i1, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (f32)
+    %pv = vector.from_elements %r0, %r1, %r2, %r3 : vector<4xf32>
+    vector.store %pv, %window_f32[%slot0] : vector<4xf32>, view<4096xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %lane = kernel.subgroup.lane.id : index
+    %wave = kernel.subgroup.id : index
+    %wave_size = target.subgroup.size : index
+    %waves = index.div %c256, %wave_size : index
+    %row_a = index.andi %wave, %three : index
+    %row = index.assume %row_a [range(%row_a, 0, 3)] : index
+    %partial = scf.for %j = [%zero to %waves step %one](%acc = %zero_f : f32) -> (f32) {
+      %jw = index.mul %j, %wave_size : index
+      %idx_t = index.add %lane, %jw : index
+      %idx_4 = index.mul %idx_t, %four : index
+      %idx_raw = index.add %idx_4, %row : index
+      %idx = index.assume %idx_raw [range(%idx_raw, 0, 1023)] : index
+      %value = view.load %window_f32[%idx] : view<4096xf32> -> f32
+      %next = scalar.addf %acc, %value : f32
+      scf.yield %next : f32
+    }
+    %total = kernel.subgroup.reduce<addf> %partial : f32
+    %lane0 = index.cmp eq, %lane, %zero : index
+    %in_waves = index.cmp ult, %wave, %four : index
+    %store_ok = scalar.andi %lane0, %in_waves : i1
+    scf.if %store_ok {
+      %col0 = index.add %group_row0, %row : index
+      %col = index.assume %col0 [range(%col0, 0, 65535)] : index
+      %col_ok = index.cmp ult, %col, %columns : index
+      scf.if %col_ok {
+        %out_view = buffer.view %output[%zero_off] : buffer -> view<1x[%columns]xf32>
+        %ck = index.assume %col [lt(%col, %columns)] : index
+        view.store %total, %out_view[%zero, %ck] : f32, view<1x[%columns]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+template.def<@llm.projection.matrix> priority(70) @llm_portable_matrix_gemv_q8_0_staged(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%rows, 1), eq(%tag, 8), range(%K, 1024, 65536), multiple_of(%K, 1024), range(%N, 1, 65536)] {
+  %limit = index.constant 3072 : index
+  %fits = index.cmp ule, %K, %limit : index
+  scf.if %fits {
+    kernel.launch @llm.portable.gemv_q8_0_staged[%N](%K, %N, %B, %count, %input, %weight, %output) : [index](index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  } else {
+    kernel.launch @llm.portable.gemv_q8_0[%N](%K, %N, %B, %count, %input, %weight, %output) : [index](index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return
+}
