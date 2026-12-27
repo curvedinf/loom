@@ -5,7 +5,7 @@ target.decl @llm.platform.target.wave32
 
 func.decl pure @llm.experts.selected_launch_count(%groups: index, %M: index, %minimum: index, %large: i1, %active: i32) -> (index)
 
-template.decl @llm.portable.experts.grouped_mma_body(%frag: index, %acc: index, %mxfp4: i1, %biased: i1, %tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %gate_bias: buffer, %up_bias: buffer)
+template.decl @llm.portable.experts.grouped_mma_body(%frag: index, %acc: index, %mxfp4: i1, %biased: i1, %tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %gate_bias: buffer, %up_bias: buffer, %slices: index)
 
 // The cooperative providers run on one subgroup per 16-row slice. Wave32
 // targets use a 16-element F16 / 8-element F32 WMMA fragment; 64-lane CDNA1
@@ -27,7 +27,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.portable.experts.grouped_mma
   %unbiased = scalar.constant false : i1
   %frag = index.constant 16 : index
   %acc = index.constant 8 : index
-  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %mxfp4, %unbiased, %tag, %up_tag, %kind, %G, %M, %K, %N, %X, %T, %minimum, %clip, %count, %occupied, %tiles, %map, %input, %factors, %gate, %up, %output, %activation_limit, %output, %output) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer)
+  %slices_arg = index.constant 2 : index
+  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %mxfp4, %unbiased, %tag, %up_tag, %kind, %G, %M, %K, %N, %X, %T, %minimum, %clip, %count, %occupied, %tiles, %map, %input, %factors, %gate, %up, %output, %activation_limit, %output, %output, %slices_arg) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer, index)
   kernel.return
 }
 
@@ -47,7 +48,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.portable.experts.grouped_mxf
   %mxfp4 = scalar.constant true : i1
   %frag = index.constant 16 : index
   %acc = index.constant 8 : index
-  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %mxfp4, %biased, %tag, %up_tag, %kind, %G, %M, %K, %N, %X, %T, %minimum, %clip, %count, %occupied, %tiles, %map, %input, %factors, %gate, %up, %output, %activation_limit, %gate_bias, %up_bias) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer)
+  %slices_arg = index.constant 2 : index
+  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %mxfp4, %biased, %tag, %up_tag, %kind, %G, %M, %K, %N, %X, %T, %minimum, %clip, %count, %occupied, %tiles, %map, %input, %factors, %gate, %up, %output, %activation_limit, %gate_bias, %up_bias, %slices_arg) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer, index)
   kernel.return
 }
 
@@ -116,7 +118,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.grouped_hal
   %limit = scalar.constant 0.0 : f32
   %frag = index.constant 16 : index
   %acc = index.constant 8 : index
-  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %yes, %yes, %tag, %tag, %kind, %G_arg, %M_arg, %K, %K, %X, %T, %minimum_arg, %no, %map, %map, %tiles, %map, %input, %factors, %weight, %weight_up, %output, %limit, %bias, %bias_up) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer)
+  %slices_arg = index.constant 2 : index
+  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %yes, %yes, %tag, %tag, %kind, %G_arg, %M_arg, %K, %K, %X, %T, %minimum_arg, %no, %map, %map, %tiles, %map, %input, %factors, %weight, %weight_up, %output, %limit, %bias, %bias_up, %slices_arg) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer, index)
   kernel.return
 }
 
@@ -146,6 +149,7 @@ kernel.def target(@llm.platform.target.wave32) @llm.platform.experts.grouped_hal
   %limit = scalar.constant 0.0 : f32
   %frag = index.constant 16 : index
   %acc = index.constant 8 : index
-  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %yes, %yes, %tag, %tag, %kind, %G_arg, %M_arg, %K, %K, %X, %T, %minimum_arg, %no, %map, %map, %tiles, %map, %input, %factors, %weight, %weight_up, %output, %limit, %bias, %bias_up) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer)
+  %slices_arg = index.constant 2 : index
+  template.apply<@llm.portable.experts.grouped_mma_body>(%frag, %acc, %yes, %yes, %tag, %tag, %kind, %G_arg, %M_arg, %K, %K, %X, %T, %minimum_arg, %no, %map, %map, %tiles, %map, %input, %factors, %weight, %weight_up, %output, %limit, %bias, %bias_up, %slices_arg) : (index, index, i1, i1, index, index, index, index, index, index, index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer, buffer, index)
   kernel.return
 }

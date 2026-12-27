@@ -1082,6 +1082,131 @@ def experts_file(prep):
             "  kernel.launch @mistral5.verify_replay_plan(%X, %D, %epoch, %origins, %accepted_count, %accepted_tokens, %results, %replay_meta, %local_rows) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)\n",
         )
     )
+    lines.append(optimized_grouped_checks(prep))
+    return "".join(lines)
+
+
+
+
+def optimized_grouped_checks(prep):
+    """Independent Python goldens for the gfx908 MXFP4 grouped GEMV/rows4 paths."""
+    table = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
+
+    def bank(X, N, K):
+        blocks = K // 32
+        raw, values = bytearray(), []
+        for e in range(X):
+            per_expert = []
+            for col in range(N):
+                row = []
+                for b in range(blocks):
+                    exponent = 120 + (e + col + b) % 3
+                    codes = [((i * 3 + b + col * 5 + e * 7) % 16) for i in range(32)]
+                    raw.append(exponent)
+                    raw.extend(codes[i] | (codes[i + 16] << 4) for i in range(16))
+                    row.extend(f32(table[q] * 2.0 ** (exponent - 128)) for q in codes)
+                per_expert.append(row)
+            values.append(per_expert)
+        return bytes(raw), values
+
+    lines = []
+
+    def case(name, G, M, T, X, K, N, kind, tiles, rows, input_rows, factors, clip=False, occupied=None):
+        weight, weights = bank(X, N, K)
+        Q = G // 64
+        row_map = [-1] * G
+        for r, a in rows:
+            row_map[r] = a
+        token_input = kind in (4, 5)
+        R = M if token_input else G
+        out = [-991.0] * (G * N)
+        oc = G if occupied is None else occupied
+        for r, a in rows:
+            if clip and (r // 64) * 64 >= oc:
+                continue
+            expert = tiles[r // 64]
+            if not 0 <= expert < X:
+                continue
+            src = (a // T) if token_input else r
+            inverse = f32(factors[src][1])
+            for col in range(N):
+                acc = 0.0
+                for k in range(K):
+                    acc += input_rows[src][k] * weights[expert][col][k]
+                out[r * N + col] = f32(f32(acc) * inverse)
+        command = f"""  %origin = index.constant 0 : offset
+  %G = index.constant {G} : index
+  %M = index.constant {M} : index
+  %K = index.constant {K} : index
+  %N = index.constant {N} : index
+  %X = index.constant {X} : index
+  %T = index.constant {T} : index
+  %Q = index.constant {Q} : index
+  %R = index.constant {R} : index
+  %GB = index.constant {len(weight)} : index
+  %UB = index.constant {len(weight)} : index
+  %tag = index.constant 39 : index
+  %kind = index.constant {kind} : index
+  %minimum = index.constant 0 : index
+  %clip = scalar.constant {str(clip).lower()} : i1
+  %limit = scalar.constant 0.0 : f32
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %occupied_view = buffer.view %occupied[%origin] : buffer -> view<1xi32>
+  %tiles_view = buffer.view %tiles[%origin] : buffer -> view<{Q}xi32>
+  %map_view = buffer.view %map[%origin] : buffer -> view<{G}xi32>
+  %input_view = buffer.view %input[%origin] : buffer -> view<{R}x{K}xf16>
+  %factors_view = buffer.view %factors[%origin] : buffer -> view<{R}x2xf32>
+  %gate_view = buffer.view %gate[%origin] : buffer -> view<{len(weight)}xi8>
+  %up_view = buffer.view %up[%origin] : buffer -> view<{len(weight)}xi8>
+  %output_view = buffer.view %output[%origin] : buffer -> view<{G}x{N}xf32>
+  template.apply<@llm.ffn.grouped_generic.launch_large>(%G, %M, %K, %N, %X, %T, %Q, %R, %GB, %UB, %tag, %tag, %kind, %minimum, %count_view, %clip, %occupied_view, %tiles_view, %map_view, %input_view, %factors_view, %gate_view, %up_view, %output_view, %limit) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, view<3xi32>, i1, view<1xi32>, view<{Q}xi32>, view<{G}xi32>, view<{R}x{K}xf16>, view<{R}x2xf32>, view<{len(weight)}xi8>, view<{len(weight)}xi8>, view<{G}x{N}xf32>, f32)
+"""
+        lines.append(prep.scenario(
+            name,
+            [
+                ("count", "i32", 3, -99), ("occupied", "i32", 1, -99),
+                ("tiles", "i32", Q, -99), ("map", "i32", G, -99),
+                ("input", "f16", R * K, -777.0), ("factors", "f32", R * 2, -777.0),
+                ("gate", "i8", len(weight), 99), ("up", "i8", len(weight), 99),
+                ("output", "f32", G * N, -991.0),
+            ],
+            {
+                "count": prep.bytes_of([M, 0, 0], "i"),
+                "occupied": prep.bytes_of([oc], "i"),
+                "tiles": prep.bytes_of(tiles, "i"),
+                "map": prep.bytes_of(row_map, "i"),
+                "input": prep.bytes_of([v for row in input_rows for v in row], "e"),
+                "factors": prep.bytes_of([v for row in factors for v in row], "f"),
+                "gate": weight, "up": weight,
+            },
+            {"output": prep.bytes_of(out, "f")},
+            command,
+            approximate=("output",),
+            tolerances={"output": (5e-4, 1e-3)},
+        ))
+
+    K, N, X, G, T, M = 96, 37, 8, 256, 4, 1
+    case("gfx908.mxfp4_gemv_up", G, M, T, X, K, N, 5, [2, 5, 1, -1],
+         [(0, 0), (64, 3), (128, 2)],
+         [[((k * 5 + 3) % 17 - 8) / 8.0 for k in range(K)]],
+         [[0.0, 0.5]])
+    K, N, X, G, T, M = 128, 24, 4, 128, 4, 1
+    case("gfx908.mxfp4_gemv_down", G, M, T, X, K, N, 0, [3, 1],
+         [(0, 0), (1, 1), (64, 2)],
+         [[((k * 3 + r * 7) % 13 - 6) / 4.0 for k in range(K)] for r in range(G)],
+         [[1.0, (0.5, 1.0, 2.0, 1.0)[r % 4]] for r in range(G)],
+         clip=True, occupied=64)
+    K, N, X, G, T, M = 96, 37, 8, 128, 4, 3
+    case("gfx908.mxfp4_rows4_up", G, M, T, X, K, N, 5, [2, 6],
+         [(g * 64 + r, (g * 5 + r) % (M * T)) for g in range(2) for r in range(4 if g == 0 else 3)],
+         [[((k * 7 + r * 5 + 1) % 19 - 9) / 8.0 for k in range(K)] for r in range(M)],
+         [[1.0, 0.5], [1.0, 1.0], [1.0, 2.0]])
+    K, N, X, G, T, M = 64, 19, 8, 128, 4, 5
+    case("gfx908.mxfp4_rows4_down", G, M, T, X, K, N, 0, [4, 7],
+         [(r, r % (M * T)) for r in range(7)],
+         [[((k * 11 + r * 3 + 2) % 23 - 11) / 8.0 for k in range(K)] for r in range(G)],
+         [[1.0, (0.25, 0.5, 1.0, 2.0, 4.0)[r % 5]] for r in range(G)],
+         clip=True, occupied=64)
     return "".join(lines)
 
 

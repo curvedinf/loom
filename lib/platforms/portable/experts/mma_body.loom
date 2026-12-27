@@ -28,8 +28,10 @@ template.def<@llm.portable.experts.stage_weight> device @llm_portable_experts_st
   %one = index.constant 1 : index
   %sixteen = index.constant 16 : index
   %packet_width = index.constant 32 : index
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
   %inside = index.cmp ult, %column, %N : index
-  %low, %high, %lo_bits, %hi_bits = scf.if %inside -> (vector<16xf32>, vector<16xf32>, vector<16xi16>, vector<16xi16>) {
+  %lo_bits, %hi_bits, %loss = scf.if %inside -> (vector<16xi16>, vector<16xi16>, i1) {
     %block, %bytes = func.call pure @llm.portable.experts.wire_geometry(%tag) : (index) -> (index, offset)
     %blocks = index.div %K, %block : index
     %row_bytes = index.scale %blocks, %bytes : index, offset -> offset
@@ -38,14 +40,74 @@ template.def<@llm.portable.experts.stage_weight> device @llm_portable_experts_st
     %packet = index.div %depth, %block : index
     %offset = index.scale %packet, %bytes : index, offset -> offset
     %at = index.add %row_origin, %offset : offset
-    %q4_tag = index.constant 12 : index
-    %q4 = index.cmp eq, %tag, %q4_tag : index
-    %shared = scalar.ori %mxfp4, %q4 : i1
-    %lo, %hi = scf.if %shared -> (vector<16xf32>, vector<16xf32>) {
-      %decoded = scf.if %mxfp4 -> (vector<32xf32>) {
-        %decoded_block = template.apply<@llm.experts.mxfp4_block_f32>(%weight, %at) : (buffer, offset) -> (vector<32xf32>)
-        scf.yield %decoded_block : vector<32xf32>
-      } else {
+    %lo_out, %hi_out, %miss = scf.if %mxfp4 -> (vector<16xi16>, vector<16xi16>, i1) {
+      // Direct MXFP4 dequant to f16 bits: E2M1 values are exact in f16
+      // (zero low byte) and E8M0 scales are powers of two, so the byte LUT
+      // yields f16 high bytes and a packed 16-bit add applies the scale.
+      %one_off = index.constant 1 : offset
+      %e_view = buffer.view %weight[%at] : buffer -> view<1xi8>
+      %code_origin = index.add %at, %one_off : offset
+      %code_view = buffer.view %weight[%code_origin] : buffer -> view<16xi8>
+      %e8 = view.load %e_view[0] : view<1xi8> -> i8
+      %payload = vector.load %code_view[0] : view<16xi8> -> vector<16xi8>
+      %mask = vector.splati 15 : vector<16xi8>
+      %four = vector.splati 4 : vector<16xi8>
+      %lower = vector.andi %payload, %mask : vector<16xi8>
+      %shifted = vector.shrui %payload, %four : vector<16xi8>
+      %upper = vector.andi %shifted, %mask : vector<16xi8>
+      // f16 high bytes of unit E2M1 codes {0,1,2,3,4,6,8,12} and negatives.
+      %k0 = scalar.constant 0 : i8
+      %k1 = scalar.constant 60 : i8
+      %k2 = scalar.constant 64 : i8
+      %k3 = scalar.constant 66 : i8
+      %k4 = scalar.constant 68 : i8
+      %k5 = scalar.constant 70 : i8
+      %k6 = scalar.constant 72 : i8
+      %k7 = scalar.constant 74 : i8
+      %k9 = scalar.constant -68 : i8
+      %k10 = scalar.constant -64 : i8
+      %k11 = scalar.constant -62 : i8
+      %k12 = scalar.constant -60 : i8
+      %k13 = scalar.constant -58 : i8
+      %k14 = scalar.constant -56 : i8
+      %k15 = scalar.constant -54 : i8
+      %codebook = vector.from_elements %k0, %k1, %k2, %k3, %k4, %k5, %k6, %k7, %k0, %k9, %k10, %k11, %k12, %k13, %k14, %k15 : vector<16xi8>
+      %lo_hi = vector.table.lookup %codebook[%lower] : vector<16xi8>, vector<16xi8> -> vector<16xi8>
+      %hi_hi = vector.table.lookup %codebook[%upper] : vector<16xi8>, vector<16xi8> -> vector<16xi8>
+      %zeros8 = vector.splati 0 : vector<16xi8>
+      %lo_bytes = vector.interleave<0> %zeros8, %lo_hi : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+      %hi_bytes = vector.interleave<0> %zeros8, %hi_hi : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+      %lo_raw = vector.bitcast %lo_bytes : vector<32xi8> to vector<16xi16>
+      %hi_raw = vector.bitcast %hi_bytes : vector<32xi8> to vector<16xi16>
+      %e = scalar.extui %e8 : i8 to i32
+      %c128 = scalar.constant 128 : i32
+      %delta = scalar.subi %e, %c128 : i32
+      %ten = scalar.constant 10 : i32
+      %c113 = scalar.constant 113 : i32
+      %expf = scalar.subi %e, %c113 : i32
+      %shiftf = scalar.shli %expf, %ten : i32
+      %bits16 = scalar.trunci %shiftf : i32 to i16
+      %scale_half = scalar.bitcast %bits16 : i16 to f16
+      %splat_half = vector.splat %scale_half : vector<16xf16>
+      %lo_f = vector.bitcast %lo_raw : vector<16xi16> to vector<16xf16>
+      %hi_f = vector.bitcast %hi_raw : vector<16xi16> to vector<16xf16>
+      %lo_scaled_f = vector.mulf %lo_f, %splat_half : vector<16xf16>
+      %hi_scaled_f = vector.mulf %hi_f, %splat_half : vector<16xf16>
+      %lo_scaled = vector.bitcast %lo_scaled_f : vector<16xf16> to vector<16xi16>
+      %hi_scaled = vector.bitcast %hi_scaled_f : vector<16xf16> to vector<16xi16>
+      // Every code scaled by 2^(e-128) is an exact normal f16 for e in
+      // [114, 140]; outside that range the column replays in F32.
+      %c114 = scalar.constant 114 : i32
+      %c140 = scalar.constant 140 : i32
+      %ge = scalar.cmpi sge, %e, %c114 : i32
+      %le = scalar.cmpi sle, %e, %c140 : i32
+      %normal = scalar.andi %ge, %le : i1
+      %lost = scalar.xori %normal, %yes : i1
+      scf.yield %lo_scaled, %hi_scaled, %lost : vector<16xi16>, vector<16xi16>, i1
+    } else {
+      %q4_tag = index.constant 12 : index
+      %q4 = index.cmp eq, %tag, %q4_tag : index
+      %lo_vec, %hi_vec = scf.if %q4 -> (vector<16xi16>, vector<16xi16>) {
         %within = index.rem %depth, %block : index
         %group = index.div %within, %packet_width : index
         %codes, %scale, %minimum = func.call @llm.experts.q4_codes(%weight, %at, %group) : (buffer, offset, index) -> (vector<32xi8>, f32, f32)
@@ -54,50 +116,36 @@ template.def<@llm.portable.experts.stage_weight> device @llm_portable_experts_st
         %minima = vector.splat %minimum : vector<32xf32>
         %products = vector.mulf %codes_f, %scales : vector<32xf32>
         %decoded_q4 = vector.subf %products, %minima : vector<32xf32>
-        scf.yield %decoded_q4 : vector<32xf32>
+        %lo_value = vector.slice %decoded_q4[0] : vector<32xf32> -> vector<16xf32>
+        %hi_value = vector.slice %decoded_q4[16] : vector<32xf32> -> vector<16xf32>
+        %lo_half = vector.fptrunc %lo_value : vector<16xf32> to vector<16xf16>
+        %hi_half = vector.fptrunc %hi_value : vector<16xf32> to vector<16xf16>
+        %lo_packed = vector.bitcast %lo_half : vector<16xf16> to vector<16xi16>
+        %hi_packed = vector.bitcast %hi_half : vector<16xf16> to vector<16xi16>
+        scf.yield %lo_packed, %hi_packed : vector<16xi16>, vector<16xi16>
+      } else {
+        %next = index.add %depth, %sixteen : index
+        %a = func.call @llm.portable.experts.decode16(%tag, %weight, %row_origin, %depth) : (index, buffer, offset, index) -> (vector<16xf32>)
+        %b = func.call @llm.portable.experts.decode16(%tag, %weight, %row_origin, %next) : (index, buffer, offset, index) -> (vector<16xf32>)
+        %a_half = vector.fptrunc %a : vector<16xf32> to vector<16xf16>
+        %b_half = vector.fptrunc %b : vector<16xf32> to vector<16xf16>
+        %a_packed = vector.bitcast %a_half : vector<16xf16> to vector<16xi16>
+        %b_packed = vector.bitcast %b_half : vector<16xf16> to vector<16xi16>
+        scf.yield %a_packed, %b_packed : vector<16xi16>, vector<16xi16>
       }
-      %lo_value = vector.slice %decoded[0] : vector<32xf32> -> vector<16xf32>
-      %hi_value = vector.slice %decoded[16] : vector<32xf32> -> vector<16xf32>
-      scf.yield %lo_value, %hi_value : vector<16xf32>, vector<16xf32>
-    } else {
-      %next = index.add %depth, %sixteen : index
-      %a = func.call @llm.portable.experts.decode16(%tag, %weight, %row_origin, %depth) : (index, buffer, offset, index) -> (vector<16xf32>)
-      %b = func.call @llm.portable.experts.decode16(%tag, %weight, %row_origin, %next) : (index, buffer, offset, index) -> (vector<16xf32>)
-      scf.yield %a, %b : vector<16xf32>, vector<16xf32>
+      scf.yield %lo_vec, %hi_vec, %no : vector<16xi16>, vector<16xi16>, i1
     }
-    %lo_half = vector.fptrunc %lo : vector<16xf32> to vector<16xf16>
-    %hi_half = vector.fptrunc %hi : vector<16xf32> to vector<16xf16>
-    %lo_packed = vector.bitcast %lo_half : vector<16xf16> to vector<16xi16>
-    %hi_packed = vector.bitcast %hi_half : vector<16xf16> to vector<16xi16>
-    scf.yield %lo, %hi, %lo_packed, %hi_packed : vector<16xf32>, vector<16xf32>, vector<16xi16>, vector<16xi16>
+    scf.yield %lo_out, %hi_out, %miss : vector<16xi16>, vector<16xi16>, i1
   } else {
-    %zeros_f32 = vector.splatf 0.0 : vector<16xf32>
     %zeros_f16 = vector.splatf 0.0 : vector<16xf16>
     %zeros_bits = vector.bitcast %zeros_f16 : vector<16xf16> to vector<16xi16>
-    scf.yield %zeros_f32, %zeros_f32, %zeros_bits, %zeros_bits : vector<16xf32>, vector<16xf32>, vector<16xi16>, vector<16xi16>
+    scf.yield %zeros_bits, %zeros_bits, %no : vector<16xi16>, vector<16xi16>, i1
   }
   scf.for %d = [%zero to %sixteen step %one] unroll {
     %lo_value = vector.extract %lo_bits[%d] : vector<16xi16> -> i16
     %hi_value = vector.extract %hi_bits[%d] : vector<16xi16> -> i16
     view.store %lo_value, %low_bits[%d, %lane] : i16, view<16x16xi16>
     view.store %hi_value, %high_bits[%d, %lane] : i16, view<16x16xi16>
-  }
-  %yes = scalar.constant true : i1
-  %no = scalar.constant false : i1
-  %loss = scf.if %mxfp4 -> (i1) {
-    %lo_f16 = vector.fptrunc %low : vector<16xf32> to vector<16xf16>
-    %hi_f16 = vector.fptrunc %high : vector<16xf32> to vector<16xf16>
-    %lo_restored = vector.extf %lo_f16 : vector<16xf16> to vector<16xf32>
-    %hi_restored = vector.extf %hi_f16 : vector<16xf16> to vector<16xf32>
-    %lo_same = vector.cmpf oeq, %low, %lo_restored : vector<16xf32> -> vector<16xi1>
-    %hi_same = vector.cmpf oeq, %high, %hi_restored : vector<16xf32> -> vector<16xi1>
-    %lo_ok = vector.reduce<andi> %lo_same, %yes : vector<16xi1>, i1
-    %hi_ok = vector.reduce<andi> %hi_same, %yes : vector<16xi1>, i1
-    %same = scalar.andi %lo_ok, %hi_ok : i1
-    %different = scalar.xori %same, %yes : i1
-    scf.yield %different : i1
-  } else {
-    scf.yield %no : i1
   }
   template.return %loss : i1
 }
@@ -155,10 +203,11 @@ template.def<@llm.portable.experts.resolve_mxfp4_dot> device @llm_portable_exper
 func.def inline @llm.portable.experts.lhs_packet(%sources: vector<2xi32>, %input: buffer, %source_rows: index, %K: index, %lane: index, %panel: index, %pieces: index, %piece: index) -> (vector<4xf16>) {
   %four = index.constant 4 : index
   %sixteen = index.constant 16 : index
+  %tile = index.constant 16 : index
   %zero32 = scalar.constant 0 : i32
   %origin = index.constant 0 : offset
   %width = target.subgroup.size : index
-  %packet = index.rem %lane, %four : index
+  %packet = index.div %lane, %tile : index
   %d = index.mul %packet, %four : index
   %slot0 = index.div %lane, %width : index
   %slot = index.assume %slot0 [range(%slot0, 0, 1)] : index
@@ -188,11 +237,12 @@ func.def inline @llm.portable.experts.lhs_packet(%sources: vector<2xi32>, %input
   func.return %v : vector<4xf16>
 }
 
-template.decl @llm.portable.experts.grouped_mma_body(%frag: index, %acc: index, %mxfp4: i1, %biased: i1, %tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %gate_bias: buffer, %up_bias: buffer)
+template.decl @llm.portable.experts.grouped_mma_body(%frag: index, %acc: index, %mxfp4: i1, %biased: i1, %tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %gate_bias: buffer, %up_bias: buffer, %slices: index)
 
-template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_experts_grouped_mma_body(%frag: index, %acc: index, %mxfp4: i1, %biased: i1, %tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %gate_bias: buffer, %up_bias: buffer) {
+template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_experts_grouped_mma_body(%frag: index, %acc: index, %mxfp4: i1, %biased: i1, %tag: index, %up_tag: index, %kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %minimum: index, %clip: i1, %count: buffer, %occupied: buffer, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %gate: buffer, %up: buffer, %output: buffer, %activation_limit: f32, %gate_bias: buffer, %up_bias: buffer, %slices: index) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
+  %two = index.constant 2 : index
   %four = index.constant 4 : index
   %five = index.constant 5 : index
   %tile = index.constant 16 : index
@@ -201,9 +251,10 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
   %origin = index.constant 0 : offset
   %half_bytes = index.constant 512 : offset
   %float_bytes = index.constant 1024 : offset
-  %lhs_bytes = index.constant 1024 : offset
-  %result_bytes = index.constant 2048 : offset
   %cohort = index.constant 32 : index
+  %lhs_bytes = index.scale %slices, %half_bytes : index, offset -> offset
+  %result_bytes = index.scale %slices, %float_bytes : index, offset -> offset
+  %row_block = index.mul %slices, %tile : index
   %word_bytes = index.constant 4 : offset
   %q4_tag = index.constant 12 : index
   %q4 = index.cmp eq, %tag, %q4_tag : index
@@ -214,6 +265,8 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
   %no = scalar.constant false : i1
   %one32 = scalar.constant 1 : i32
   %width = target.subgroup.size : index
+  %sixtyfour = index.constant 64 : index
+  %wave64 = index.cmp eq, %width, %sixtyfour : index
   %lane = kernel.subgroup.lane.id : index
   %plane = kernel.subgroup.id : index
   %group_span = index.div %width, %tile : index
@@ -221,7 +274,7 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
   %stage_depth = index.mul %active_groups, %cohort : index
   %gx = kernel.workgroup.id<x> : index
   %gy = kernel.workgroup.id<y> : index
-  %pair_start = index.mul %gy, %cohort : index
+  %pair_start = index.mul %gy, %row_block : index
   %row_start = index.madd %plane, %tile, %pair_start : index
   %col_start = index.mul %gx, %tile : index
   %groups = index.div %G, %bucket : index
@@ -256,25 +309,31 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
     %map_view = buffer.view %map[%origin] : buffer -> view<[%G]xi32>
     %group0 = index.div %pair_start, %bucket : index
     %group = index.assume %group0 [lt(%group0, %groups)] : index
-    %first_row = index.assume %pair_start [lt(%pair_start, %G)] : index
-    %second0 = index.add %pair_start, %tile : index
-    %second_row = index.assume %second0 [lt(%second0, %G)] : index
     %expert32 = view.load %tile_view[%group] : view<[%groups]xi32> -> i32
-    %first = view.load %map_view[%first_row] : view<[%G]xi32> -> i32
-    %second = view.load %map_view[%second_row] : view<[%G]xi32> -> i32
     %expert_limit = index.cast %X : index to i32
     %nonnegative = scalar.cmpi sge, %expert32, %zero32 : i32
     %bounded = scalar.cmpi slt, %expert32, %expert_limit : i32
     %expert_live = scalar.andi %nonnegative, %bounded : i1
-    %first_live = scalar.cmpi sge, %first, %zero32 : i32
-    %second_present = scalar.cmpi sge, %second, %zero32 : i32
-    %second_dispatched = index.cmp ult, %second_row, %dispatch_rows : index
-    %second_live = scalar.andi %second_present, %second_dispatched : i1
-    %has_rows = scalar.ori %first_live, %second_live : i1
+    %has_rows = scf.for %slot = [%zero to %slices step %one](%acc = %no : i1) -> (i1) {
+      %slot_at = index.mul %slot, %tile : index
+      %row0 = index.add %pair_start, %slot_at : index
+      %row = index.assume %row0 [lt(%row0, %G)] : index
+      %row_in = index.cmp ult, %row0, %dispatch_rows : index
+      %id = view.load %map_view[%row] : view<[%G]xi32> -> i32
+      %present = scalar.cmpi sge, %id, %zero32 : i32
+      %live_s = scalar.andi %present, %row_in : i1
+      %next = scalar.ori %acc, %live_s : i1
+      scf.yield %next : i1
+    }
     %live = scalar.andi %expert_live, %has_rows : i1
     scf.if %live {
       %first_plane = index.cmp eq, %plane, %zero : index
-      %slice_live = scf.select %first_plane, %first_live, %second_live : i1
+      %second_plane = index.cmp eq, %plane, %one : index
+      %row_start_lt = index.cmp ult, %row_start, %dispatch_rows : index
+      %row_start_safe = index.assume %row_start [lt(%row_start, %G)] : index
+      %start_id = view.load %map_view[%row_start_safe] : view<[%G]xi32> -> i32
+      %start_present = scalar.cmpi sge, %start_id, %zero32 : i32
+      %slice_live = scalar.andi %start_present, %row_start_lt : i1
       %lhs_at = index.scale %plane, %half_bytes : index, offset -> offset
       %result_at = index.scale %plane, %float_bytes : index, offset -> offset
       %expert = index.cast %expert32 : i32 to index
@@ -284,10 +343,11 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
       %out = buffer.view %output[%origin] : buffer -> view<[%G]x[%N]xf32>
       %panel_stride = index.constant 1024 : offset
       %panel_bytes = index.scale %active_groups, %panel_stride : index, offset -> offset
-      %lhs_stage_bytes = index.add %panel_bytes, %panel_bytes : offset
+      %lhs_stage_bytes = index.scale %slices, %panel_bytes : index, offset -> offset
+      %gate_bytes = index.add %panel_bytes, %panel_bytes : offset
       %lhs_mem = buffer.alloca<workgroup> align(16) %lhs_stage_bytes : buffer
-      %gate_mem = buffer.alloca<workgroup> align(16) %panel_bytes : buffer
-      %up_mem = buffer.alloca<workgroup> align(16) %panel_bytes : buffer
+      %gate_mem = buffer.alloca<workgroup> align(16) %gate_bytes : buffer
+      %up_mem = buffer.alloca<workgroup> align(16) %gate_bytes : buffer
       %gate_out = buffer.alloca<workgroup> align(16) %result_bytes : buffer
       %up_out = buffer.alloca<workgroup> align(16) %result_bytes : buffer
       %gate_values = buffer.view %gate_out[%result_at] : buffer -> view<16x16xf32>
@@ -300,7 +360,6 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       %initial = vector.fragment.load<init> %gate_values[0, 0] shape [%tile, %tile] : view<16x16xf32> -> vector<[%acc]xf32>
       %stage_lane = index.cmp ult, %lane, %tile : index
-      %second_plane = scalar.xori %first_plane, %yes : i1
       %group = index.div %lane, %tile : index
       %col_lane = index.rem %lane, %tile : index
       %lhs_packets = index.constant 64 : index
@@ -310,7 +369,9 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
       %sources0 = vector.splat %absent : vector<2xi32>
       %sources = scf.if %slice_live -> (vector<2xi32>) {
         %cached = scf.for %i = [%lane to %lhs_packets step %width](%cache = %sources0 : vector<2xi32>) -> (vector<2xi32>) {
-          %r = index.div %i, %four : index
+          %r_q = index.div %i, %four : index
+          %r_c = index.rem %i, %tile : index
+          %r = scf.select %wave64, %r_c, %r_q : index
           %slot0 = index.div %i, %width : index
           %slot = index.assume %slot0 [range(%slot0, 0, 1)] : index
           %row0 = index.add %row_start, %r : index
@@ -340,6 +401,9 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
       %gate_sum, %up_sum, %gate_loss, %up_loss = scf.for %panel = [%zero to %K step %stage_depth](%ga = %initial : vector<[%acc]xf32>, %ua = %initial : vector<[%acc]xf32>, %gl = %no : i1, %ul = %no : i1) -> (vector<[%acc]xf32>, vector<[%acc]xf32>, i1, i1) {
         %left = index.sub %K, %panel : index
         %tail_depth = index.min %left, %stage_depth : index
+        %iter = index.div %panel, %stage_depth : index
+        %turn = index.rem %iter, %two : index
+        %turn_off = index.scale %turn, %panel_bytes : index, offset -> offset
         %panels = scf.select %wide_stage, %tail_depth, %cohort : index
         %pieces = index.div %panels, %tile : index
         %used_groups = index.div %panels, %cohort : index
@@ -350,15 +414,14 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
         // first subgroup and combines per-group loss flags afterwards.
         %up_workers = scf.select %mxfp4, %stage, %stage_other : i1
         %stage_up = scalar.andi %paired, %up_workers : i1
-        %offset = index.scale %group, %panel_stride : index, offset -> offset
+        %group_offset = index.scale %group, %panel_stride : index, offset -> offset
+        %offset = index.add %group_offset, %turn_off : offset
         %hi_at = index.add %offset, %half_bytes : offset
         %packet = index.madd %group, %cohort, %panel : index
         %column = index.add %col_start, %col_lane : index
         // Wave64: one lane covers one row and one four-value packet. The eight
         // packets of the stage are requested together, before the weight
         // decode, and are consumed unchanged by the stores below.
-        %sixtyfour = index.constant 64 : index
-        %wave64 = index.cmp eq, %width, %sixtyfour : index
         %zero_packet = vector.splatf 0.0 : vector<4xf16>
         %c0 = index.constant 0 : index
         %p0 = scf.if %wave64 -> (vector<4xf16>) {
@@ -434,83 +497,8 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
         } else {
           scf.yield %ul : i1
         }
-        scf.if %wave64 {
-          %r64s = index.div %lane, %four : index
-          %q64s = index.rem %lane, %four : index
-          %d64s = index.mul %q64s, %four : index
-          %held0 = index.cmp ult, %c0, %pieces : index
-          %live0 = scalar.andi %slice_live, %held0 : i1
-          scf.if %live0 {
-            %piece0 = index.scale %c0, %lhs_bytes : index, offset -> offset
-            %start0 = index.add %lhs_at, %piece0 : offset
-            %bits0 = buffer.view %lhs_mem[%start0] : buffer -> view<16x16xi16>
-            %packed0 = vector.bitcast %p0 : vector<4xf16> to vector<4xi16>
-            vector.store %packed0, %bits0[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
-          }
-          %held1 = index.cmp ult, %c1, %pieces : index
-          %live1 = scalar.andi %slice_live, %held1 : i1
-          scf.if %live1 {
-            %piece1 = index.scale %c1, %lhs_bytes : index, offset -> offset
-            %start1 = index.add %lhs_at, %piece1 : offset
-            %bits1 = buffer.view %lhs_mem[%start1] : buffer -> view<16x16xi16>
-            %packed1 = vector.bitcast %p1 : vector<4xf16> to vector<4xi16>
-            vector.store %packed1, %bits1[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
-          }
-          %held2 = index.cmp ult, %c2, %pieces : index
-          %live2 = scalar.andi %slice_live, %held2 : i1
-          scf.if %live2 {
-            %piece2 = index.scale %c2, %lhs_bytes : index, offset -> offset
-            %start2 = index.add %lhs_at, %piece2 : offset
-            %bits2 = buffer.view %lhs_mem[%start2] : buffer -> view<16x16xi16>
-            %packed2 = vector.bitcast %p2 : vector<4xf16> to vector<4xi16>
-            vector.store %packed2, %bits2[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
-          }
-          %held3 = index.cmp ult, %c3, %pieces : index
-          %live3 = scalar.andi %slice_live, %held3 : i1
-          scf.if %live3 {
-            %piece3 = index.scale %c3, %lhs_bytes : index, offset -> offset
-            %start3 = index.add %lhs_at, %piece3 : offset
-            %bits3 = buffer.view %lhs_mem[%start3] : buffer -> view<16x16xi16>
-            %packed3 = vector.bitcast %p3 : vector<4xf16> to vector<4xi16>
-            vector.store %packed3, %bits3[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
-          }
-          %held4 = index.cmp ult, %c4, %pieces : index
-          %live4 = scalar.andi %slice_live, %held4 : i1
-          scf.if %live4 {
-            %piece4 = index.scale %c4, %lhs_bytes : index, offset -> offset
-            %start4 = index.add %lhs_at, %piece4 : offset
-            %bits4 = buffer.view %lhs_mem[%start4] : buffer -> view<16x16xi16>
-            %packed4 = vector.bitcast %p4 : vector<4xf16> to vector<4xi16>
-            vector.store %packed4, %bits4[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
-          }
-          %held5 = index.cmp ult, %c5, %pieces : index
-          %live5 = scalar.andi %slice_live, %held5 : i1
-          scf.if %live5 {
-            %piece5 = index.scale %c5, %lhs_bytes : index, offset -> offset
-            %start5 = index.add %lhs_at, %piece5 : offset
-            %bits5 = buffer.view %lhs_mem[%start5] : buffer -> view<16x16xi16>
-            %packed5 = vector.bitcast %p5 : vector<4xf16> to vector<4xi16>
-            vector.store %packed5, %bits5[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
-          }
-          %held6 = index.cmp ult, %c6, %pieces : index
-          %live6 = scalar.andi %slice_live, %held6 : i1
-          scf.if %live6 {
-            %piece6 = index.scale %c6, %lhs_bytes : index, offset -> offset
-            %start6 = index.add %lhs_at, %piece6 : offset
-            %bits6 = buffer.view %lhs_mem[%start6] : buffer -> view<16x16xi16>
-            %packed6 = vector.bitcast %p6 : vector<4xf16> to vector<4xi16>
-            vector.store %packed6, %bits6[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
-          }
-          %held7 = index.cmp ult, %c7, %pieces : index
-          %live7 = scalar.andi %slice_live, %held7 : i1
-          scf.if %live7 {
-            %piece7 = index.scale %c7, %lhs_bytes : index, offset -> offset
-            %start7 = index.add %lhs_at, %piece7 : offset
-            %bits7 = buffer.view %lhs_mem[%start7] : buffer -> view<16x16xi16>
-            %packed7 = vector.bitcast %p7 : vector<4xf16> to vector<4xi16>
-            vector.store %packed7, %bits7[%r64s, %d64s] : vector<4xi16>, view<16x16xi16>
-          }
-        } else {
+        %not_wave64 = index.cmp ne, %width, %sixtyfour : index
+        scf.if %not_wave64 {
           scf.for %piece = [%zero to %pieces step %one] {
             %depth = index.madd %piece, %tile, %panel : index
             %lhs_piece = index.scale %piece, %lhs_bytes : index, offset -> offset
@@ -545,30 +533,194 @@ template.def<@llm.portable.experts.grouped_mma_body> device @llm_portable_expert
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         %gn, %un = scf.if %slice_live -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
-          %gate_pair, %up_pair = scf.for %piece = [%zero to %pieces step %one](%gc = %ga : vector<[%acc]xf32>, %uc = %ua : vector<[%acc]xf32>) -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
-            %rhs_start = index.scale %piece, %half_bytes : index, offset -> offset
-            %lhs_piece = index.scale %piece, %lhs_bytes : index, offset -> offset
-            %lhs_start = index.add %lhs_at, %lhs_piece : offset
-            %lhs = buffer.view %lhs_mem[%lhs_start] : buffer -> view<16x16xf16>
-            %gate_tile = buffer.view %gate_mem[%rhs_start] : buffer -> view<16x16xf16>
-            %up_tile = buffer.view %up_mem[%rhs_start] : buffer -> view<16x16xf16>
-            %a = vector.fragment.load<lhs> %lhs[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
-            %g = vector.fragment.load<rhs> %gate_tile[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
-            %gate_next = vector.mma %a, %g, %gc : vector<[%frag]xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
-            %up_next = scf.if %paired -> (vector<[%acc]xf32>) {
-              %u = vector.fragment.load<rhs> %up_tile[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
-              %next = vector.mma %a, %u, %uc : vector<[%frag]xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
-              scf.yield %next : vector<[%acc]xf32>
+          %gate_pair, %up_pair = scf.if %wave64 -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+            %held_m0 = index.cmp ult, %c0, %pieces : index
+            %gc_m0, %uc_m0 = scf.if %held_m0 -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+              %go_p0 = index.scale %c0, %half_bytes : index, offset -> offset
+              %go_m0 = index.add %go_p0, %turn_off : offset
+              %gt_m0 = buffer.view %gate_mem[%go_m0] : buffer -> view<16x16xf16>
+              %gf_m0 = vector.fragment.load<rhs> %gt_m0[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %af_m0 = vector.fragment<lhs> %p0 shape [%tile, %tile] : vector<4xf16>
+              %gn_m0 = vector.mma %af_m0, %gf_m0, %ga : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+              %un_m0 = scf.if %paired -> (vector<[%acc]xf32>) {
+                %ut_m0 = buffer.view %up_mem[%go_m0] : buffer -> view<16x16xf16>
+                %uf_m0 = vector.fragment.load<rhs> %ut_m0[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+                %ui_m0 = vector.mma %af_m0, %uf_m0, %ua : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+                scf.yield %ui_m0 : vector<[%acc]xf32>
+              } else {
+                scf.yield %ua : vector<[%acc]xf32>
+              }
+              scf.yield %gn_m0, %un_m0 : vector<[%acc]xf32>, vector<[%acc]xf32>
             } else {
-              scf.yield %uc : vector<[%acc]xf32>
+              scf.yield %ga, %ua : vector<[%acc]xf32>, vector<[%acc]xf32>
             }
-            scf.yield %gate_next, %up_next : vector<[%acc]xf32>, vector<[%acc]xf32>
+            %held_m1 = index.cmp ult, %c1, %pieces : index
+            %gc_m1, %uc_m1 = scf.if %held_m1 -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+              %go_p1 = index.scale %c1, %half_bytes : index, offset -> offset
+              %go_m1 = index.add %go_p1, %turn_off : offset
+              %gt_m1 = buffer.view %gate_mem[%go_m1] : buffer -> view<16x16xf16>
+              %gf_m1 = vector.fragment.load<rhs> %gt_m1[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %af_m1 = vector.fragment<lhs> %p1 shape [%tile, %tile] : vector<4xf16>
+              %gn_m1 = vector.mma %af_m1, %gf_m1, %gc_m0 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+              %un_m1 = scf.if %paired -> (vector<[%acc]xf32>) {
+                %ut_m1 = buffer.view %up_mem[%go_m1] : buffer -> view<16x16xf16>
+                %uf_m1 = vector.fragment.load<rhs> %ut_m1[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+                %ui_m1 = vector.mma %af_m1, %uf_m1, %uc_m0 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+                scf.yield %ui_m1 : vector<[%acc]xf32>
+              } else {
+                scf.yield %uc_m0 : vector<[%acc]xf32>
+              }
+              scf.yield %gn_m1, %un_m1 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            } else {
+              scf.yield %gc_m0, %uc_m0 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            }
+            %held_m2 = index.cmp ult, %c2, %pieces : index
+            %gc_m2, %uc_m2 = scf.if %held_m2 -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+              %go_p2 = index.scale %c2, %half_bytes : index, offset -> offset
+              %go_m2 = index.add %go_p2, %turn_off : offset
+              %gt_m2 = buffer.view %gate_mem[%go_m2] : buffer -> view<16x16xf16>
+              %gf_m2 = vector.fragment.load<rhs> %gt_m2[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %af_m2 = vector.fragment<lhs> %p2 shape [%tile, %tile] : vector<4xf16>
+              %gn_m2 = vector.mma %af_m2, %gf_m2, %gc_m1 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+              %un_m2 = scf.if %paired -> (vector<[%acc]xf32>) {
+                %ut_m2 = buffer.view %up_mem[%go_m2] : buffer -> view<16x16xf16>
+                %uf_m2 = vector.fragment.load<rhs> %ut_m2[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+                %ui_m2 = vector.mma %af_m2, %uf_m2, %uc_m1 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+                scf.yield %ui_m2 : vector<[%acc]xf32>
+              } else {
+                scf.yield %uc_m1 : vector<[%acc]xf32>
+              }
+              scf.yield %gn_m2, %un_m2 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            } else {
+              scf.yield %gc_m1, %uc_m1 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            }
+            %held_m3 = index.cmp ult, %c3, %pieces : index
+            %gc_m3, %uc_m3 = scf.if %held_m3 -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+              %go_p3 = index.scale %c3, %half_bytes : index, offset -> offset
+              %go_m3 = index.add %go_p3, %turn_off : offset
+              %gt_m3 = buffer.view %gate_mem[%go_m3] : buffer -> view<16x16xf16>
+              %gf_m3 = vector.fragment.load<rhs> %gt_m3[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %af_m3 = vector.fragment<lhs> %p3 shape [%tile, %tile] : vector<4xf16>
+              %gn_m3 = vector.mma %af_m3, %gf_m3, %gc_m2 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+              %un_m3 = scf.if %paired -> (vector<[%acc]xf32>) {
+                %ut_m3 = buffer.view %up_mem[%go_m3] : buffer -> view<16x16xf16>
+                %uf_m3 = vector.fragment.load<rhs> %ut_m3[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+                %ui_m3 = vector.mma %af_m3, %uf_m3, %uc_m2 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+                scf.yield %ui_m3 : vector<[%acc]xf32>
+              } else {
+                scf.yield %uc_m2 : vector<[%acc]xf32>
+              }
+              scf.yield %gn_m3, %un_m3 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            } else {
+              scf.yield %gc_m2, %uc_m2 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            }
+            %held_m4 = index.cmp ult, %c4, %pieces : index
+            %gc_m4, %uc_m4 = scf.if %held_m4 -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+              %go_p4 = index.scale %c4, %half_bytes : index, offset -> offset
+              %go_m4 = index.add %go_p4, %turn_off : offset
+              %gt_m4 = buffer.view %gate_mem[%go_m4] : buffer -> view<16x16xf16>
+              %gf_m4 = vector.fragment.load<rhs> %gt_m4[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %af_m4 = vector.fragment<lhs> %p4 shape [%tile, %tile] : vector<4xf16>
+              %gn_m4 = vector.mma %af_m4, %gf_m4, %gc_m3 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+              %un_m4 = scf.if %paired -> (vector<[%acc]xf32>) {
+                %ut_m4 = buffer.view %up_mem[%go_m4] : buffer -> view<16x16xf16>
+                %uf_m4 = vector.fragment.load<rhs> %ut_m4[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+                %ui_m4 = vector.mma %af_m4, %uf_m4, %uc_m3 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+                scf.yield %ui_m4 : vector<[%acc]xf32>
+              } else {
+                scf.yield %uc_m3 : vector<[%acc]xf32>
+              }
+              scf.yield %gn_m4, %un_m4 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            } else {
+              scf.yield %gc_m3, %uc_m3 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            }
+            %held_m5 = index.cmp ult, %c5, %pieces : index
+            %gc_m5, %uc_m5 = scf.if %held_m5 -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+              %go_p5 = index.scale %c5, %half_bytes : index, offset -> offset
+              %go_m5 = index.add %go_p5, %turn_off : offset
+              %gt_m5 = buffer.view %gate_mem[%go_m5] : buffer -> view<16x16xf16>
+              %gf_m5 = vector.fragment.load<rhs> %gt_m5[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %af_m5 = vector.fragment<lhs> %p5 shape [%tile, %tile] : vector<4xf16>
+              %gn_m5 = vector.mma %af_m5, %gf_m5, %gc_m4 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+              %un_m5 = scf.if %paired -> (vector<[%acc]xf32>) {
+                %ut_m5 = buffer.view %up_mem[%go_m5] : buffer -> view<16x16xf16>
+                %uf_m5 = vector.fragment.load<rhs> %ut_m5[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+                %ui_m5 = vector.mma %af_m5, %uf_m5, %uc_m4 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+                scf.yield %ui_m5 : vector<[%acc]xf32>
+              } else {
+                scf.yield %uc_m4 : vector<[%acc]xf32>
+              }
+              scf.yield %gn_m5, %un_m5 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            } else {
+              scf.yield %gc_m4, %uc_m4 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            }
+            %held_m6 = index.cmp ult, %c6, %pieces : index
+            %gc_m6, %uc_m6 = scf.if %held_m6 -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+              %go_p6 = index.scale %c6, %half_bytes : index, offset -> offset
+              %go_m6 = index.add %go_p6, %turn_off : offset
+              %gt_m6 = buffer.view %gate_mem[%go_m6] : buffer -> view<16x16xf16>
+              %gf_m6 = vector.fragment.load<rhs> %gt_m6[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %af_m6 = vector.fragment<lhs> %p6 shape [%tile, %tile] : vector<4xf16>
+              %gn_m6 = vector.mma %af_m6, %gf_m6, %gc_m5 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+              %un_m6 = scf.if %paired -> (vector<[%acc]xf32>) {
+                %ut_m6 = buffer.view %up_mem[%go_m6] : buffer -> view<16x16xf16>
+                %uf_m6 = vector.fragment.load<rhs> %ut_m6[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+                %ui_m6 = vector.mma %af_m6, %uf_m6, %uc_m5 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+                scf.yield %ui_m6 : vector<[%acc]xf32>
+              } else {
+                scf.yield %uc_m5 : vector<[%acc]xf32>
+              }
+              scf.yield %gn_m6, %un_m6 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            } else {
+              scf.yield %gc_m5, %uc_m5 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            }
+            %held_m7 = index.cmp ult, %c7, %pieces : index
+            %gc_m7, %uc_m7 = scf.if %held_m7 -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+              %go_p7 = index.scale %c7, %half_bytes : index, offset -> offset
+              %go_m7 = index.add %go_p7, %turn_off : offset
+              %gt_m7 = buffer.view %gate_mem[%go_m7] : buffer -> view<16x16xf16>
+              %gf_m7 = vector.fragment.load<rhs> %gt_m7[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %af_m7 = vector.fragment<lhs> %p7 shape [%tile, %tile] : vector<4xf16>
+              %gn_m7 = vector.mma %af_m7, %gf_m7, %gc_m6 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+              %un_m7 = scf.if %paired -> (vector<[%acc]xf32>) {
+                %ut_m7 = buffer.view %up_mem[%go_m7] : buffer -> view<16x16xf16>
+                %uf_m7 = vector.fragment.load<rhs> %ut_m7[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+                %ui_m7 = vector.mma %af_m7, %uf_m7, %uc_m6 : vector<4xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+                scf.yield %ui_m7 : vector<[%acc]xf32>
+              } else {
+                scf.yield %uc_m6 : vector<[%acc]xf32>
+              }
+              scf.yield %gn_m7, %un_m7 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            } else {
+              scf.yield %gc_m6, %uc_m6 : vector<[%acc]xf32>, vector<[%acc]xf32>
+            }
+            scf.yield %gc_m7, %uc_m7 : vector<[%acc]xf32>, vector<[%acc]xf32>
+          } else {
+            %gate_loop, %up_loop = scf.for %piece = [%zero to %pieces step %one](%gc = %ga : vector<[%acc]xf32>, %uc = %ua : vector<[%acc]xf32>) -> (vector<[%acc]xf32>, vector<[%acc]xf32>) {
+              %rhs_start = index.scale %piece, %half_bytes : index, offset -> offset
+              %lhs_piece = index.scale %piece, %lhs_bytes : index, offset -> offset
+              %lhs_start = index.add %lhs_at, %lhs_piece : offset
+              %lhs = buffer.view %lhs_mem[%lhs_start] : buffer -> view<16x16xf16>
+              %gate_tile = buffer.view %gate_mem[%rhs_start] : buffer -> view<16x16xf16>
+              %up_tile = buffer.view %up_mem[%rhs_start] : buffer -> view<16x16xf16>
+              %a = vector.fragment.load<lhs> %lhs[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %g = vector.fragment.load<rhs> %gate_tile[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+              %gate_next = vector.mma %a, %g, %gc : vector<[%frag]xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+              %up_next = scf.if %paired -> (vector<[%acc]xf32>) {
+                %u = vector.fragment.load<rhs> %up_tile[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%frag]xf16>
+                %next = vector.mma %a, %u, %uc : vector<[%frag]xf16>, vector<[%frag]xf16>, vector<[%acc]xf32>
+                scf.yield %next : vector<[%acc]xf32>
+              } else {
+                scf.yield %uc : vector<[%acc]xf32>
+              }
+              scf.yield %gate_next, %up_next : vector<[%acc]xf32>, vector<[%acc]xf32>
+            }
+            scf.yield %gate_loop, %up_loop : vector<[%acc]xf32>, vector<[%acc]xf32>
           }
           scf.yield %gate_pair, %up_pair : vector<[%acc]xf32>, vector<[%acc]xf32>
         } else {
           scf.yield %ga, %ua : vector<[%acc]xf32>, vector<[%acc]xf32>
         }
-        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.yield %gn, %un, %gate_lost, %up_lost : vector<[%acc]xf32>, vector<[%acc]xf32>, i1, i1
       }
       %flag_bytes = index.scale %width, %word_bytes : index, offset -> offset
