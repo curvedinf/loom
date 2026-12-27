@@ -9,6 +9,8 @@ exports_files([
     "rows.loom",
     "verify.loom",
     "sparse_attention.loom",
+    "sparse_attention_tp.loom",
     "sparse_indexer.loom",
+    "tp.loom",
     "wide_residual.loom",
 ])

@@ -1,0 +1,447 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Four-head tensor-parallel sparse MQA kernels. These mirror the replicated
+// sixteen-head kernels with a local head count of four, keeping the selected
+// indexer set shared across ranks and splitting only main attention heads.
+
+target.decl @llm.platform.target.wave32
+
+func.decl @mistral5.row_span(%control: buffer, %control_origin: offset, %row: index, %rows: index, %capacity: index) -> (i1, index, index)
+
+func.decl @mistral5.row_map_origin(%map_origin: offset, %capacity: index, %row: index) -> (offset)
+
+func.decl @qwen38_kv_position(%capacity: index, %map: buffer, %origin: offset, %position: index, %pool: index) -> (index)
+
+func.def inline @mistral5.tp4.decode_bf16_packet(%raw: vector<8xi16>) -> (vector<8xf32>) {
+  %wide = vector.extui %raw : vector<8xi16> to vector<8xi32>
+  %shift = vector.splati 16 : vector<8xi32>
+  %bits = vector.shli %wide, %shift : vector<8xi32>
+  %value = vector.bitcast %bits : vector<8xi32> to vector<8xf32>
+  func.return %value : vector<8xf32>
+}
+
+func.def inline @mistral5.tp4.decode_bf16_packet4(%raw: vector<4xi16>) -> (vector<4xf32>) {
+  %wide = vector.extui %raw : vector<4xi16> to vector<4xi32>
+  %shift = vector.splati 16 : vector<4xi32>
+  %bits = vector.shli %wide, %shift : vector<4xi32>
+  %value = vector.bitcast %bits : vector<4xi32> to vector<4xf32>
+  func.return %value : vector<4xf32>
+}
+
+func.def inline @mistral5.tp4.dot(%rows: index, %physical_capacity: index, %queries: view<[%rows]x4x256xf32>, %keys: view<[%physical_capacity]x256xi16>, %row: index, %head: index, %physical: index) -> (f32) {
+  %zero = index.constant 0 : index
+  %eight = index.constant 8 : index
+  %width = index.constant 256 : index
+  %fzero = scalar.constant 0.0 : f32
+  %empty = vector.splatf 0.0 : vector<8xf32>
+  %lanes = scf.for %column = [%zero to %width step %eight](%acc = %empty : vector<8xf32>) -> (vector<8xf32>) {
+    %q = vector.load %queries[%row, %head, %column] : view<[%rows]x4x256xf32> -> vector<8xf32>
+    %raw_key = vector.load %keys[%physical, %column] : view<[%physical_capacity]x256xi16> -> vector<8xi16>
+    %key = func.call @mistral5.tp4.decode_bf16_packet(%raw_key) : (vector<8xi16>) -> (vector<8xf32>)
+    %products = vector.mulf %q, %key : vector<8xf32>
+    %next = vector.addf %products, %acc : vector<8xf32>
+    scf.yield %next : vector<8xf32>
+  }
+  %dot = vector.reduce<addf> %lanes, %fzero : vector<8xf32>, f32
+  func.return %dot : f32
+}
+
+func.def inline @mistral5.tp4.slot_physical(%rows: index, %capacity: index, %physical_capacity: index, %pool: index, %map: buffer, %map_origin: offset, %ids: view<[%rows]x2048xi32>, %row: index, %slot: index) -> (index) {
+  %safe_slot = index.assume %slot [range(%slot, 0, 2047)] : index
+  %id = view.load %ids[%row, %safe_slot] : view<[%rows]x2048xi32> -> i32
+  %token = index.cast %id : i32 to index
+  %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
+  %physical0 = func.call @qwen38_kv_position(%capacity, %map, %map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+  %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
+  func.return %physical : index
+}
+
+kernel.def target(@llm.platform.target.wave32) @mistral5.sparse_qk4(%tile: index, %capacity: index) {
+  %four = index.constant 4 : index
+  %one = index.constant 1 : index
+  %eight = index.constant 8 : index
+  %sixty_four = index.constant 64 : index
+  %mqa_blocks = index.constant 64 : index
+  %subgroup = target.subgroup.size : index
+  %is64 = index.cmp eq, %subgroup, %sixty_four : index
+  %large = index.cmp uge, %tile, %eight : index
+  %mqa = scalar.andi %is64, %large : i1
+  %grid_x = scf.select %mqa, %mqa_blocks, %four : index
+  %small = index.cmp ult, %tile, %eight : index
+  %thirty_two = index.constant 32 : index
+  %splits = scf.select %small, %thirty_two, %one : index
+  kernel.launch.config workgroups(%grid_x, %tile, %splits) workgroup_size(%subgroup, %one, %one) : index
+} launch(%rows: index, %tile: index, %first: index, %capacity: index, %pool: index, %control_origin: offset, %map_origin: offset, %key_origin: offset, %control: buffer, %map: buffer, %query: buffer, %arena: buffer, %selected: buffer, %weights: buffer) {
+  %subgroup = target.subgroup.size : index
+  %sixty_four = index.constant 64 : index
+  %is64 = index.cmp eq, %subgroup, %sixty_four : index
+  %eight = index.constant 8 : index
+  %large_tile = index.cmp uge, %tile, %eight : index
+  %mqa = scalar.andi %is64, %large_tile : i1
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %sixteen = index.constant 16 : index
+  %thirty_two = index.constant 32 : index
+  %width = index.constant 256 : index
+  %top = index.constant 2048 : index
+  %origin = index.constant 0 : offset
+  %scale = scalar.constant 0.0625 : f32
+  %tile_row0 = kernel.workgroup.id<y> : index
+  %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
+  %row0 = index.add %first, %tile_row : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
+  %valid, %last, %resident = func.call @mistral5.row_span(%control, %control_origin, %row, %rows, %capacity) : (buffer, offset, index, index, index) -> (i1, index, index)
+  %row_map_raw = func.call @mistral5.row_map_origin(%map_origin, %capacity, %resident) : (offset, index, index) -> (offset)
+  %row_map_origin = index.assume %row_map_raw [range(%row_map_raw, 0, 9223372036854775807)] : offset
+  scf.if %valid {
+    %visible = index.add %last, %one : index
+    %count = index.min %visible, %top : index
+    %paged = index.cmp ne, %pool, %zero : index
+    %physical_capacity = scf.select %paged, %pool, %capacity : index
+    %queries = buffer.view %query[%origin] : buffer -> view<[%rows]x4x256xf32>
+    %keys = buffer.view %arena[%key_origin] : buffer -> view<[%physical_capacity]x256xi16>
+    %ids = buffer.view %selected[%origin] : buffer -> view<[%rows]x2048xi32>
+    %scratch = buffer.view %weights[%origin] : buffer -> view<[%tile]x4x2048xf32>
+    scf.if %mqa {
+      %lane = kernel.workitem.id<x> : index
+      %group = index.div %lane, %four : index
+      %head0 = index.rem %lane, %four : index
+      %head = index.assume %head0 [range(%head0, 0, 3)] : index
+      %group0 = index.assume %group [range(%group, 0, 15)] : index
+      %block_group = kernel.workgroup.id<x> : index
+      %group_base = index.mul %block_group, %thirty_two : index
+      scf.for %iteration = [%zero to %two step %one] {
+        %iter_base = index.mul %iteration, %sixteen : index
+        %slot = index.add %group_base, %iter_base : index
+        %slot_live = index.add %slot, %group0 : index
+        %live = index.cmp ult, %slot_live, %count : index
+        scf.if %live {
+          %physical = func.call @mistral5.tp4.slot_physical(%rows, %capacity, %physical_capacity, %pool, %map, %row_map_origin, %ids, %row, %slot_live) : (index, index, index, index, buffer, offset, view<[%rows]x2048xi32>, index, index) -> (index)
+          %dot = func.call @mistral5.tp4.dot(%rows, %physical_capacity, %queries, %keys, %row, %head, %physical) : (index, index, view<[%rows]x4x256xf32>, view<[%physical_capacity]x256xi16>, index, index, index) -> (f32)
+          %score = scalar.mulf %dot, %scale : f32
+          %safe_slot = index.assume %slot_live [range(%slot_live, 0, 2047)] : index
+          view.store %score, %scratch[%tile_row, %head, %safe_slot] : f32, view<[%tile]x4x2048xf32>
+        }
+      }
+    } else {
+      %head_raw = kernel.workgroup.id<x> : index
+      %head = index.assume %head_raw [range(%head_raw, 0, 3)] : index
+      %lane = kernel.workitem.id<x> : index
+      %split = kernel.workgroup.id<z> : index
+      %splits = kernel.workgroup.count<z> : index
+      %span = index.div %count, %splits : index
+      %leftover = index.rem %count, %splits : index
+      %shared = index.min %split, %leftover : index
+      %base0 = index.mul %split, %span : index
+      %base = index.add %base0, %shared : index
+      %has_more = index.cmp ult, %split, %leftover : index
+      %more = scf.select %has_more, %one, %zero : index
+      %stop0 = index.add %base, %span : index
+      %stop = index.add %stop0, %more : index
+      %begin = index.add %base, %lane : index
+      scf.for %slot = [%begin to %stop step %subgroup] {
+        %safe_slot = index.assume %slot [range(%slot, 0, 2047)] : index
+        %id = view.load %ids[%row, %safe_slot] : view<[%rows]x2048xi32> -> i32
+        %token = index.cast %id : i32 to index
+        %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
+        %physical0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+        %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
+        %dot = func.call @mistral5.tp4.dot(%rows, %physical_capacity, %queries, %keys, %row, %head, %physical) : (index, index, view<[%rows]x4x256xf32>, view<[%physical_capacity]x256xi16>, index, index, index) -> (f32)
+        %score = scalar.mulf %dot, %scale : f32
+        view.store %score, %scratch[%tile_row, %head, %safe_slot] : f32, view<[%tile]x4x2048xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @mistral5.normalize_sparse_qk4(%tile: index) {
+  %heads = index.constant 4 : index
+  %one = index.constant 1 : index
+  %subgroup = target.subgroup.size : index
+  kernel.launch.config workgroups(%heads, %tile, %one) workgroup_size(%subgroup, %one, %one) : index
+} launch(%rows: index, %tile: index, %first: index, %capacity: index, %control_origin: offset, %control: buffer, %weights: buffer) {
+  %head0 = kernel.workgroup.id<x> : index
+  %head = index.assume %head0 [range(%head0, 0, 3)] : index
+  %tile_row0 = kernel.workgroup.id<y> : index
+  %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
+  %row0 = index.add %first, %tile_row : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
+  %lane = kernel.workitem.id<x> : index
+  %subgroup = target.subgroup.size : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %top = index.constant 2048 : index
+  %origin = index.constant 0 : offset
+  %valid, %last, %resident = func.call @mistral5.row_span(%control, %control_origin, %row, %rows, %capacity) : (buffer, offset, index, index, index) -> (i1, index, index)
+  scf.if %valid {
+    %visible = index.add %last, %one : index
+    %count = index.min %visible, %top : index
+    %scratch = buffer.view %weights[%origin] : buffer -> view<[%tile]x4x2048xf32>
+    %minus_inf = scalar.constant -8388608 : i32
+    %initial_max = scalar.bitcast %minus_inf : i32 to f32
+    %fzero = scalar.constant 0.0 : f32
+    %max = scf.for %slot = [%lane to %count step %subgroup](%old_max = %initial_max : f32) -> (f32) {
+      %score = view.load %scratch[%tile_row, %head, %slot] : view<[%tile]x4x2048xf32> -> f32
+      %next = scalar.maxnumf %old_max, %score : f32
+      scf.yield %next : f32
+    }
+    %single = index.cmp eq, %subgroup, %one : index
+    %maximum = scf.if %single -> (f32) {
+      scf.yield %max : f32
+    } else {
+      %value = kernel.subgroup.reduce<maxnumf> %max : f32
+      scf.yield %value : f32
+    }
+    %local = scf.for %slot = [%lane to %count step %subgroup](%old_sum = %fzero : f32) -> (f32) {
+      %score = view.load %scratch[%tile_row, %head, %slot] : view<[%tile]x4x2048xf32> -> f32
+      %delta = scalar.subf %score, %maximum : f32
+      %weight = scalar.expf<afn> %delta : f32
+      view.store %weight, %scratch[%tile_row, %head, %slot] : f32, view<[%tile]x4x2048xf32>
+      %sum = scalar.addf %old_sum, %weight : f32
+      scf.yield %sum : f32
+    }
+    %denominator = scf.if %single -> (f32) {
+      scf.yield %local : f32
+    } else {
+      %value = kernel.subgroup.reduce<addf> %local : f32
+      scf.yield %value : f32
+    }
+    %fone = scalar.constant 1.0 : f32
+    %inverse = scalar.divf %fone, %denominator : f32
+    scf.for %slot = [%lane to %count step %subgroup] {
+      %weight = view.load %scratch[%tile_row, %head, %slot] : view<[%tile]x4x2048xf32> -> f32
+      %value = scalar.mulf %weight, %inverse : f32
+      view.store %value, %scratch[%tile_row, %head, %slot] : f32, view<[%tile]x4x2048xf32>
+    }
+  }
+  kernel.return
+}
+
+// Per-head small-tile attention (decode or any row count where the split
+// kernel is not selected). One workgroup owns one head and one row.
+kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected4(%tile: index) {
+  %heads = index.constant 4 : index
+  %one = index.constant 1 : index
+  %subgroup = target.subgroup.size : index
+  %slices_num = index.constant 8 : index
+  %parallel = index.cmp ugt, %subgroup, %one : index
+  %partitions = scf.select %parallel, %slices_num, %one : index
+  %threads = index.mul %subgroup, %partitions : index
+  kernel.launch.config workgroups(%heads, %tile, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %tile: index, %first: index, %capacity: index, %pool: index, %control_origin: offset, %map_origin: offset, %value_origin: offset, %control: buffer, %map: buffer, %arena: buffer, %selected: buffer, %weights: buffer, %output: buffer) {
+  %head0 = kernel.workgroup.id<x> : index
+  %head = index.assume %head0 [range(%head0, 0, 3)] : index
+  %tile_row0 = kernel.workgroup.id<y> : index
+  %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
+  %row0 = index.add %first, %tile_row : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
+  %thread = kernel.workitem.id<x> : index
+  %subgroup = target.subgroup.size : index
+  %slice0 = index.div %thread, %subgroup : index
+  %slice = index.assume %slice0 [range(%slice0, 0, 7)] : index
+  %lane = index.rem %thread, %subgroup : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %slices = index.constant 8 : index
+  %parallel = index.cmp ugt, %subgroup, %one : index
+  %partitions = scf.select %parallel, %slices, %one : index
+  %lane_width = index.constant 4 : index
+  %packets = index.constant 64 : index
+  %top = index.constant 2048 : index
+  %origin = index.constant 0 : offset
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %partial_bytes = index.constant 8192 : offset
+  %storage = buffer.alloca<workgroup> align(16) %partial_bytes : buffer
+  %valid, %last, %resident = func.call @mistral5.row_span(%control, %control_origin, %row, %rows, %capacity) : (buffer, offset, index, index, index) -> (i1, index, index)
+  %row_map_raw = func.call @mistral5.row_map_origin(%map_origin, %capacity, %resident) : (offset, index, index) -> (offset)
+  %row_map_origin = index.assume %row_map_raw [range(%row_map_raw, 0, 9223372036854775807)] : offset
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x4x256xf32>
+  %partials = buffer.view %storage[%origin] : buffer -> view<8x1x256xf32>
+  scf.for %packet = [%lane to %packets step %subgroup] {
+    %column = index.mul %packet, %lane_width : index
+    %v0 = scf.if %valid -> (vector<4xf32>) {
+      %visible = index.add %last, %one : index
+      %count = index.min %visible, %top : index
+      %rounded = index.add %count, %partitions : index
+      %numerator = index.sub %rounded, %one : index
+      %chunk = index.div %numerator, %partitions : index
+      %begin = index.mul %slice, %chunk : index
+      %limit = index.add %begin, %chunk : index
+      %scalar_limit = index.cast %limit : index to i32
+      %scalar_extent = index.cast %count : index to i32
+      %scalar_end = scalar.minui %scalar_limit, %scalar_extent : i32
+      %end = index.cast %scalar_end : i32 to index
+      %paged = index.cmp ne, %pool, %zero : index
+      %physical_capacity = scf.select %paged, %pool, %capacity : index
+      %values = buffer.view %arena[%value_origin] : buffer -> view<[%physical_capacity]x256xi16>
+      %ids = buffer.view %selected[%origin] : buffer -> view<[%rows]x2048xi32>
+      %probabilities = buffer.view %weights[%origin] : buffer -> view<[%tile]x4x2048xf32>
+      %a0 = scf.for %slot0 = [%begin to %end step %one](%acc0 = %empty : vector<4xf32>) -> (vector<4xf32>) {
+        %slot = index.assume %slot0 [range(%slot0, 0, 2047)] : index
+        %id = view.load %ids[%row, %slot] : view<[%rows]x2048xi32> -> i32
+        %token = index.cast %id : i32 to index
+        %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
+        %physical0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+        %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
+        %raw = vector.load %values[%physical, %column] : view<[%physical_capacity]x256xi16> -> vector<4xi16>
+        %cached = func.call @mistral5.tp4.decode_bf16_packet4(%raw) : (vector<4xi16>) -> (vector<4xf32>)
+        %w0 = view.load %probabilities[%tile_row, %head, %slot] : view<[%tile]x4x2048xf32> -> f32
+        %ws0 = vector.splat %w0 : vector<4xf32>
+        %wd0 = vector.mulf %cached, %ws0 : vector<4xf32>
+        %na0 = vector.addf %acc0, %wd0 : vector<4xf32>
+        scf.yield %na0 : vector<4xf32>
+      }
+      scf.yield %a0 : vector<4xf32>
+    } else {
+      scf.yield %empty : vector<4xf32>
+    }
+    scf.if %parallel {
+      vector.store %v0, %partials[%slice, %zero, %column] : vector<4xf32>, view<8x1x256xf32>
+    } else {
+      vector.store %v0, %out[%row, %head, %column] : vector<4xf32>, view<[%rows]x4x256xf32>
+    }
+  }
+  scf.if %parallel {
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %writer = index.cmp eq, %slice, %zero : index
+    scf.if %writer {
+      scf.for %packet = [%lane to %packets step %subgroup] {
+        %column = index.mul %packet, %lane_width : index
+        %initial0 = vector.load %partials[%zero, %zero, %column] : view<8x1x256xf32> -> vector<4xf32>
+        %sum0 = scf.for %part = [%one to %slices step %one](%racc = %initial0 : vector<4xf32>) -> (vector<4xf32>) unroll {
+          %rv = vector.load %partials[%part, %zero, %column] : view<8x1x256xf32> -> vector<4xf32>
+          %rn = vector.addf %racc, %rv : vector<4xf32>
+          scf.yield %rn : vector<4xf32>
+        }
+        vector.store %sum0, %out[%row, %head, %column] : vector<4xf32>, view<[%rows]x4x256xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+// Prefill split attention for four local heads: 32 slot-split workgroups per
+// row share each gathered value row across the four heads.
+kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected_split4(%tile: index) {
+  %splits = index.constant 32 : index
+  %one = index.constant 1 : index
+  %subgroup = target.subgroup.size : index
+  kernel.launch.config workgroups(%splits, %tile, %one) workgroup_size(%subgroup, %one, %one) : index
+} launch(%rows: index, %tile: index, %first: index, %capacity: index, %pool: index, %control_origin: offset, %map_origin: offset, %value_origin: offset, %control: buffer, %map: buffer, %arena: buffer, %selected: buffer, %weights: buffer, %partials: buffer) {
+  %split0 = kernel.workgroup.id<x> : index
+  %split = index.assume %split0 [range(%split0, 0, 31)] : index
+  %tile_row0 = kernel.workgroup.id<y> : index
+  %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
+  %row0 = index.add %first, %tile_row : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
+  %lane = kernel.workitem.id<x> : index
+  %subgroup = target.subgroup.size : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %splits = index.constant 32 : index
+  %lane_width = index.constant 4 : index
+  %packets = index.constant 64 : index
+  %top = index.constant 2048 : index
+  %origin = index.constant 0 : offset
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %valid, %last, %resident = func.call @mistral5.row_span(%control, %control_origin, %row, %rows, %capacity) : (buffer, offset, index, index, index) -> (i1, index, index)
+  %row_map_raw = func.call @mistral5.row_map_origin(%map_origin, %capacity, %resident) : (offset, index, index) -> (offset)
+  %row_map_origin = index.assume %row_map_raw [range(%row_map_raw, 0, 9223372036854775807)] : offset
+  %prefix = index.add %last, %one : index
+  %visible0 = scf.select %valid, %prefix, %zero : index
+  %visible = index.assume %visible0 [le(%visible0, %capacity)] : index
+  %count = index.min %visible, %top : index
+  %rounded = index.add %count, %splits : index
+  %numerator = index.sub %rounded, %one : index
+  %chunk = index.div %numerator, %splits : index
+  %begin = index.mul %split, %chunk : index
+  %limit = index.add %begin, %chunk : index
+  %scalar_limit = index.cast %limit : index to i32
+  %scalar_extent = index.cast %count : index to i32
+  %scalar_end = scalar.minui %scalar_limit, %scalar_extent : i32
+  %end = index.cast %scalar_end : i32 to index
+  %paged = index.cmp ne, %pool, %zero : index
+  %physical_capacity = scf.select %paged, %pool, %capacity : index
+  %values = buffer.view %arena[%value_origin] : buffer -> view<[%physical_capacity]x256xi16>
+  %ids = buffer.view %selected[%origin] : buffer -> view<[%rows]x2048xi32>
+  %probabilities = buffer.view %weights[%origin] : buffer -> view<[%tile]x4x2048xf32>
+  %partial_view = buffer.view %partials[%origin] : buffer -> view<32x[%tile]x4x256xf32>
+  scf.for %packet = [%lane to %packets step %subgroup] {
+    %column = index.mul %packet, %lane_width : index
+    %o0, %o1, %o2, %o3 = scf.for %slot0 = [%begin to %end step %one](%acc0 = %empty : vector<4xf32>, %acc1 = %empty : vector<4xf32>, %acc2 = %empty : vector<4xf32>, %acc3 = %empty : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+      %slot = index.assume %slot0 [range(%slot0, 0, 2047)] : index
+      %id = view.load %ids[%row, %slot] : view<[%rows]x2048xi32> -> i32
+      %token = index.cast %id : i32 to index
+      %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
+      %physical0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+      %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
+      %raw = vector.load %values[%physical, %column] : view<[%physical_capacity]x256xi16> -> vector<4xi16>
+      %cached = func.call @mistral5.tp4.decode_bf16_packet4(%raw) : (vector<4xi16>) -> (vector<4xf32>)
+      %w0 = view.load %probabilities[%tile_row, %c0, %slot] : view<[%tile]x4x2048xf32> -> f32
+      %ws0 = vector.splat %w0 : vector<4xf32>
+      %w1 = view.load %probabilities[%tile_row, %c1, %slot] : view<[%tile]x4x2048xf32> -> f32
+      %ws1 = vector.splat %w1 : vector<4xf32>
+      %w2 = view.load %probabilities[%tile_row, %c2, %slot] : view<[%tile]x4x2048xf32> -> f32
+      %ws2 = vector.splat %w2 : vector<4xf32>
+      %w3 = view.load %probabilities[%tile_row, %c3, %slot] : view<[%tile]x4x2048xf32> -> f32
+      %ws3 = vector.splat %w3 : vector<4xf32>
+      %wd0 = vector.mulf %cached, %ws0 : vector<4xf32>
+      %na0 = vector.addf %acc0, %wd0 : vector<4xf32>
+      %wd1 = vector.mulf %cached, %ws1 : vector<4xf32>
+      %na1 = vector.addf %acc1, %wd1 : vector<4xf32>
+      %wd2 = vector.mulf %cached, %ws2 : vector<4xf32>
+      %na2 = vector.addf %acc2, %wd2 : vector<4xf32>
+      %wd3 = vector.mulf %cached, %ws3 : vector<4xf32>
+      %na3 = vector.addf %acc3, %wd3 : vector<4xf32>
+      scf.yield %na0, %na1, %na2, %na3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+    }
+    vector.store %o0, %partial_view[%split, %tile_row, %c0, %column] : vector<4xf32>, view<32x[%tile]x4x256xf32>
+    vector.store %o1, %partial_view[%split, %tile_row, %c1, %column] : vector<4xf32>, view<32x[%tile]x4x256xf32>
+    vector.store %o2, %partial_view[%split, %tile_row, %c2, %column] : vector<4xf32>, view<32x[%tile]x4x256xf32>
+    vector.store %o3, %partial_view[%split, %tile_row, %c3, %column] : vector<4xf32>, view<32x[%tile]x4x256xf32>
+  }
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected_reduce4(%tile: index) {
+  %heads = index.constant 4 : index
+  %one = index.constant 1 : index
+  %subgroup = target.subgroup.size : index
+  kernel.launch.config workgroups(%tile, %heads, %one) workgroup_size(%subgroup, %one, %one) : index
+} launch(%rows: index, %tile: index, %first: index, %capacity: index, %control_origin: offset, %partials: buffer, %output: buffer) {
+  %tile_row0 = kernel.workgroup.id<x> : index
+  %tile_row = index.assume %tile_row0 [lt(%tile_row0, %tile)] : index
+  %head0 = kernel.workgroup.id<y> : index
+  %head = index.assume %head0 [range(%head0, 0, 3)] : index
+  %row0 = index.add %first, %tile_row : index
+  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
+  %lane = kernel.workitem.id<x> : index
+  %subgroup = target.subgroup.size : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %splits = index.constant 32 : index
+  %lane_width = index.constant 4 : index
+  %packets = index.constant 64 : index
+  %origin = index.constant 0 : offset
+  %partial_view = buffer.view %partials[%origin] : buffer -> view<32x[%tile]x4x256xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x4x256xf32>
+  scf.for %packet = [%lane to %packets step %subgroup] {
+    %column = index.mul %packet, %lane_width : index
+    %firstp = vector.load %partial_view[%zero, %tile_row, %head, %column] : view<32x[%tile]x4x256xf32> -> vector<4xf32>
+    %sum = scf.for %part = [%one to %splits step %one](%acc = %firstp : vector<4xf32>) -> (vector<4xf32>) unroll {
+      %pv = vector.load %partial_view[%part, %tile_row, %head, %column] : view<32x[%tile]x4x256xf32> -> vector<4xf32>
+      %next = vector.addf %acc, %pv : vector<4xf32>
+      scf.yield %next : vector<4xf32>
+    }
+    vector.store %sum, %out[%row, %head, %column] : vector<4xf32>, view<[%rows]x4x256xf32>
+  }
+  kernel.return
+}

@@ -236,7 +236,7 @@ _TAIL_WITNESSES = [
         "tail_conv",
         "//lib/kernels/mistral5/gdp/testing:convolution_fixture",
         "//lib/programs/mistral5:gdp_sources",
-        5,
+        6,
     ),
 ]
 

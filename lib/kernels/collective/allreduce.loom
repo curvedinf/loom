@@ -9,11 +9,8 @@
 // a multiple of four each workitem moves and reduces 16-byte packs, so one
 // round of peer loads covers up to 4096 elements. The arena control words
 // must start zeroed and remain live for the lifetime of all ranks.
-kernel.def @llm.collective.allreduce() {
-  %one = index.constant 1 : index
-  %threads = index.constant 1024 : index
-  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset) {
+func.def public inline @llm.collective.allreduce_body(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_bytes: offset, %arena: buffer, %input_offset: offset, %output_offset: offset) {
+
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -26,19 +23,19 @@ kernel.def @llm.collective.allreduce() {
   %rank = index.assume %rank_arg [range(%rank_arg, 0, 63), lt(%rank_arg, %world_arg)] : index
   %world = index.assume %world_arg [range(%world_arg, 2, 64)] : index
   %tid = kernel.workitem.id<x> : index
-  %arena = buffer.from_address<global> %arena_base, %arena_bytes : i64 -> buffer
   %arena_bytes_index = index.cast %arena_bytes : offset to index
   %arena_elements = index.div %arena_bytes_index, %c4 : index
   %control = buffer.view %arena[%origin] : buffer -> view<64xi32>
   %data = buffer.view %arena[%origin] : buffer -> view<[%arena_elements]xf32>
-  %source = buffer.view %input[%origin] : buffer -> view<[%elements]xf32>
-  %target = buffer.view %output[%origin] : buffer -> view<[%elements]xf32>
+  %source = buffer.view %input[%input_offset] : buffer -> view<[%elements]xf32>
+  %target = buffer.view %output[%output_offset] : buffer -> view<[%elements]xf32>
   %generation32 = view.atomic.load %control[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
   %two_i32 = scalar.constant 2 : i32
   %slot_i32 = scalar.remui %generation32, %two_i32 : i32
   %slot_index = index.cast %slot_i32 : i32 to index
-  %slot_elements = index.mul %world, %elements : index
-  %slot_offset = index.mul %slot_index, %slot_elements : index
+  %data_elements = index.sub %arena_elements, %c64 : index
+  %half_elements = index.div %data_elements, %c2 : index
+  %slot_offset = index.mul %slot_index, %half_elements : index
   %slot_base = index.add %c64, %slot_offset : index
   %rank_offset = index.mul %rank, %elements : index
   %write_base = index.add %slot_base, %rank_offset : index
@@ -122,5 +119,15 @@ kernel.def @llm.collective.allreduce() {
       view.store %sum, %target[%i] : f32, view<[%elements]xf32>
     }
   }
+  func.return
+}
+
+kernel.def @llm.collective.allreduce() {
+  %one = index.constant 1 : index
+  %threads = index.constant 1024 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset, %input_offset: offset, %output_offset: offset) {
+  %arena = buffer.from_address<global> %arena_base, %arena_bytes : i64 -> buffer
+  func.call @llm.collective.allreduce_body(%elements_arg, %rank_arg, %world_arg, %input, %output, %arena_bytes, %arena, %input_offset, %output_offset) : (index, index, index, buffer, buffer, offset, buffer, offset, offset)
   kernel.return
 }

@@ -46,7 +46,7 @@ def _label(value):
         if part in ["", ".", ".."]:
             fail("invalid assembly source/product path: " + value)
 
-def ordinary_assembly(family, resource_stem, unsupported, publication = None, context_limit = None, runtime_pool_keys = ["loom_port.attention.pool_capacity"], late_config_keys = [], architecture_srcs = [], implementation_srcs = [], publisher_symbol = None, source_facts_symbol = None, specialized_decode = True, execution_backbone = None, backbone_excluded_srcs = [], owning_package = None, shared_kv_plane = False):
+def ordinary_assembly(family, resource_stem, unsupported, publication = None, context_limit = None, runtime_pool_keys = ["loom_port.attention.pool_capacity"], late_config_keys = [], architecture_srcs = [], implementation_srcs = [], publisher_symbol = None, source_facts_symbol = None, specialized_decode = True, execution_backbone = None, backbone_excluded_srcs = [], owning_package = None, shared_kv_plane = False, extra_roots = []):
     """Declare an existing ordinary seven-buffer boundary and its source closure."""
     owning_package = owning_package or "lib/architectures/" + family
     return struct(
@@ -65,7 +65,7 @@ def ordinary_assembly(family, resource_stem, unsupported, publication = None, co
         unsupported = unsupported,
         publisher_symbol = publisher_symbol or ("loom_port_publish_epoch_id" if runtime_pool_keys == ["loom_port.attention.pool_capacity"] else family + "_publish_epoch_id"),
         source_facts_symbol = source_facts_symbol,
-        roots = ["generated." + family + "_epoch"] + (["generated." + family + "_decode_epoch"] if specialized_decode else []) + (shape_roots(family) if specialized_decode else []),
+        roots = ["generated." + family + "_epoch"] + (["generated." + family + "_decode_epoch"] if specialized_decode else []) + (shape_roots(family) if specialized_decode else []) + extra_roots,
         decode_root = "generated." + family + "_decode_epoch" if specialized_decode else None,
         products = ["//" + owning_package + ":" + name for name in ["implementation", "prepare_library", "execution"]],
         ordinary = True,

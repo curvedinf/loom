@@ -13,11 +13,47 @@ template.decl @llm.rmsnorm.row(%hidden_size: index, %element_count_f32: f32, %in
 
 func.decl @llm.experts.active(%rows: index, %multiplier: index, %row: index, %count: buffer) -> (i1)
 
-kernel.decl @llm.collective.allreduce() launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset)
+kernel.decl @llm.collective.allreduce() launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset, %input_offset: offset, %output_offset: offset)
 
-kernel.decl @llm.collective.allreduce_large() launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset)
+kernel.decl @llm.collective.allreduce_large() launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset, %input_offset: offset, %output_offset: offset)
 
 kernel.decl @llm.ffn.relu2_bf16_rows(%rows: index, %width: index, %repeat: index) launch(%rows_arg: index, %width_arg: index, %repeat_arg: index, %count: buffer, %values: buffer)
+
+// Reduce a dense tensor-parallel partial [rows x hidden] update across ranks.
+// Row chunks keep each invocation within the double-buffered collective arena;
+// each output element still folds ranks in ascending order, so results are
+// deterministic and independent of chunk boundaries.
+template.decl @llm.mistral5.allreduce_rows(%rows: index, %hidden: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %buffer: buffer)
+
+template.def<@llm.mistral5.allreduce_rows> @llm_mistral5_allreduce_rows(%rows: index, %hidden: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %buffer: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %eight = index.constant 8 : index
+  %chunk_rows = index.constant 64 : index
+  %word = index.constant 4 : offset
+  %large_elements = index.constant 16384 : index
+  // Fixed unrolled row chunks cover the maximum 512-row prefill with eight
+  // launches per layer. Root specialization folds unused chunks away, so
+  // decode and short prefill issue one launch and two barriers per chunk.
+  scf.for %chunk = [%zero to %eight step %one] unroll {
+    %row_begin = index.mul %chunk, %chunk_rows : index
+    %present = index.cmp ult, %row_begin, %rows : index
+    scf.if %present {
+      %remaining = index.sub %rows, %row_begin : index
+      %live_rows = index.min %chunk_rows, %remaining : index
+      %elements = index.mul %live_rows, %hidden : index
+      %element_begin = index.mul %row_begin, %hidden : index
+      %byte_begin = index.scale %element_begin, %word : index, offset -> offset
+      %use_large = index.cmp uge, %elements, %large_elements : index
+      scf.if %use_large {
+        kernel.launch @llm.collective.allreduce_large(%elements, %rank, %world, %buffer, %buffer, %collective_base, %collective_bytes, %byte_begin, %byte_begin) : (index, index, index, buffer, buffer, i64, offset, offset, offset)
+      } else {
+        kernel.launch @llm.collective.allreduce(%elements, %rank, %world, %buffer, %buffer, %collective_base, %collective_bytes, %byte_begin, %byte_begin) : (index, index, index, buffer, buffer, i64, offset, offset, offset)
+      }
+    }
+  }
+  template.return
+}
 
 kernel.def @llm.mistral5.rms_rows(%rows: index, %width: index) {
   %one = index.constant 1 : index
@@ -121,15 +157,16 @@ template.def<@llm.mistral5.latent_relu2_moe> @llm_mistral5_latent_relu2_moe(%C: 
   template.apply<@llm.projection.matrix>(%C, %H, %L, %h2l_tag, %H2LB, %count, %shortcut, %h2l, %latent_buffer) : (index, index, index, index, index, buffer, buffer, view<[%H2LB]xi8>, buffer)
   template.apply<@llm.ffn.latent_relu2_selected>(%C, %L, %F, %X_local, %expert_offset, %T, %expert_up_tag, %expert_down_tag, %EUB, %EDB, %count_view, %latent, %ids, %weights, %expert_up, %expert_down, %routed) : (index, index, index, index, index, index, index, index, index, index, view<3xi32>, view<[%C]x[%L]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>, view<[%EUB]xi8>, view<[%EDB]xi8>, view<[%C]x[%L]xf32>)
   %c1 = index.constant 1 : index
+  %zero_offset = index.constant 0 : offset
   %multi_rank = index.cmp ugt, %world, %c1 : index
   scf.if %multi_rank {
     %collective_elements = index.mul %C, %L : index
     %large_collective = index.constant 16384 : index
     %use_large = index.cmp uge, %collective_elements, %large_collective : index
     scf.if %use_large {
-      kernel.launch @llm.collective.allreduce_large(%collective_elements, %rank, %world, %routed_buffer, %routed_buffer, %collective_base, %collective_bytes) : (index, index, index, buffer, buffer, i64, offset)
+      kernel.launch @llm.collective.allreduce_large(%collective_elements, %rank, %world, %routed_buffer, %routed_buffer, %collective_base, %collective_bytes, %zero_offset, %zero_offset) : (index, index, index, buffer, buffer, i64, offset, offset, offset)
     } else {
-      kernel.launch @llm.collective.allreduce(%collective_elements, %rank, %world, %routed_buffer, %routed_buffer, %collective_base, %collective_bytes) : (index, index, index, buffer, buffer, i64, offset)
+      kernel.launch @llm.collective.allreduce(%collective_elements, %rank, %world, %routed_buffer, %routed_buffer, %collective_base, %collective_bytes, %zero_offset, %zero_offset) : (index, index, index, buffer, buffer, i64, offset, offset, offset)
     }
   }
   %epsilon = scalar.constant 9.9999997473787516e-06 : f32

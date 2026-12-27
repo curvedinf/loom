@@ -1,0 +1,62 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Weight-preparation command for column-parallel dense projections. The staged
+// input begins with a 16-byte header {rows, in_row_bytes, out_row_bytes,
+// begin} followed by the complete source tensor. Output holds `rows` rows of
+// `out_row_bytes` bytes copied from `begin` inside each source row.
+kernel.def @llm.weights.copy_columns() {
+  %groups = index.constant 256 : index
+  %threads = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input_arg: buffer, %output_arg: buffer) {
+  %input, %output = buffer.assume.noalias %input_arg, %output_arg : buffer, buffer
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %header_bytes = index.constant 16 : offset
+  %header = buffer.view %input[%zero] : buffer -> view<4xi32>
+  %rows_word = view.load %header[0] : view<4xi32> -> i32
+  %rows_raw = index.cast %rows_word : i32 to index
+  %rows = index.assume %rows_raw [range(%rows_raw, 1, 1048576)] : index
+  %in_word = view.load %header[1] : view<4xi32> -> i32
+  %in_raw = index.cast %in_word : i32 to index
+  %in_row_bytes = index.assume %in_raw [range(%in_raw, 4, 1048576), multiple_of(%in_raw, 4)] : index
+  %out_word = view.load %header[2] : view<4xi32> -> i32
+  %out_raw = index.cast %out_word : i32 to index
+  %out_row_bytes = index.assume %out_raw [range(%out_raw, 4, 1048576), multiple_of(%out_raw, 4)] : index
+  %begin_word = view.load %header[3] : view<4xi32> -> i32
+  %begin_raw = index.cast %begin_word : i32 to index
+  %begin_bytes = index.assume %begin_raw [ge(%begin_raw, 0), multiple_of(%begin_raw, 4)] : index
+  %in_row_words = index.div %in_row_bytes, %four : index
+  %out_row_words = index.div %out_row_bytes, %four : index
+  %begin_words = index.div %begin_bytes, %four : index
+  %in_words = index.mul %rows, %in_row_words : index
+  %out_words = index.mul %rows, %out_row_words : index
+  %source = buffer.view %input[%header_bytes] : buffer -> view<[%in_words]xi32>
+  %target = buffer.view %output[%zero] : buffer -> view<[%out_words]xi32>
+  %workgroup = kernel.workgroup.id<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %threads = index.constant 128 : index
+  %groups = index.constant 256 : index
+  %workers = index.mul %groups, %threads : index
+  %gtid = index.madd %workgroup, %threads, %thread : index
+  scf.for %word = [%gtid to %out_words step %workers] {
+    %word_bounded = index.assume %word [lt(%word, %out_words)] : index
+    %row = index.div %word_bounded, %out_row_words : index
+    %column = index.rem %word_bounded, %out_row_words : index
+    %source_base = index.mul %row, %in_row_words : index
+    %source_at = index.add %source_base, %begin_words : index
+    %source_index0 = index.add %source_at, %column : index
+    %source_index = index.assume %source_index0 [ge(%source_index0, 0), lt(%source_index0, %in_words)] : index
+    %value = view.load %source[%source_index] : view<[%in_words]xi32> -> i32
+    view.store %value, %target[%word_bounded] : i32, view<[%out_words]xi32>
+  }
+  kernel.return
+}
+
+command.def public @llm.weights.shard_columns() launch(%output: buffer, %input: buffer) {
+  kernel.launch @llm.weights.copy_columns(%input, %output) : (buffer, buffer)
+  command.return
+}

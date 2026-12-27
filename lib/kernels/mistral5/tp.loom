@@ -1,0 +1,272 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Tensor-parallel support kernels: local vocabulary argmax, the tiny
+// deterministic cross-rank argmax exchange, and the sampled-policy logits
+// gather. All exchanges use the shared system-coherent collective arena and
+// the same double-buffered generation protocol as the all-reduce kernels.
+
+func.def inline @mistral5.argmax.better(%best_logit: f32, %best_id: i32, %candidate_logit: f32, %candidate_id: i32) -> (f32, i32) {
+  %is_greater = scalar.cmpf ogt, %candidate_logit, %best_logit : f32
+  %is_equal = scalar.cmpf oeq, %candidate_logit, %best_logit : f32
+  %is_lower = scalar.cmpi slt, %candidate_id, %best_id : i32
+  %tie = scalar.andi %is_equal, %is_lower : i1
+  %better = scalar.ori %is_greater, %tie : i1
+  %next_logit = scf.select %better, %candidate_logit, %best_logit : f32
+  %next_id = scf.select %better, %candidate_id, %best_id : i32
+  func.return %next_logit, %next_id : f32, i32
+}
+
+kernel.def @mistral5.local_argmax_rows_f32(%grid_slots: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%grid_slots, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%slots_arg: index, %vocab_arg: index, %control: buffer, %logits: buffer, %values: buffer, %ids: buffer) {
+  %slots = index.assume %slots_arg [range(%slots_arg, 1, 16)] : index
+  %vocab = index.assume %vocab_arg [range(%vocab_arg, 1, 262208)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %neg_large = scalar.constant -3.4028234663852886e+38 : f32
+  %largest_i32 = scalar.constant 2147483647 : i32
+  %header = buffer.view %control[%origin] : buffer -> view<3xi32>
+  %output_word = view.load %header[2] : view<3xi32> -> i32
+  %output_count = index.cast %output_word : i32 to index
+  %slot0 = kernel.workgroup.id<x> : index
+  %slot = index.assume %slot0 [lt(%slot0, %slots)] : index
+  %active = index.cmp ult, %slot, %output_count : index
+  %thread0 = kernel.workitem.id<x> : index
+  %thread = index.assume %thread0 [range(%thread0, 0, 255)] : index
+  %threads = index.constant 256 : index
+  %logits_view = buffer.view %logits[%origin] : buffer -> view<[%slots]x[%vocab]xf32>
+  %values_view = buffer.view %values[%origin] : buffer -> view<[%slots]xf32>
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<[%slots]xi32>
+  scf.if %active {
+    %local_logit, %local_id = scf.for %candidate = [%thread to %vocab step %threads](%best_logit = %neg_large : f32, %best_id = %largest_i32 : i32) -> (f32, i32) {
+      %value = view.load %logits_view[%slot, %candidate] : view<[%slots]x[%vocab]xf32> -> f32
+      %candidate_id = index.cast %candidate : index to i32
+      %next_logit, %next_id = func.call @mistral5.argmax.better(%best_logit, %best_id, %value, %candidate_id) : (f32, i32, f32, i32) -> (f32, i32)
+      scf.yield %next_logit, %next_id : f32, i32
+    }
+    %winning_logit = kernel.workgroup.reduce<maxnumf> %local_logit : f32
+    %owns = scalar.cmpf oeq, %local_logit, %winning_logit : f32
+    %candidate_winning_id = scf.select %owns, %local_id, %largest_i32 : i32
+    %winning_id = kernel.workgroup.reduce<minsi> %candidate_winning_id : i32
+    %writer = index.cmp eq, %thread, %zero : index
+    scf.if %writer {
+      view.store %winning_logit, %values_view[%slot] : f32, view<[%slots]xf32>
+      view.store %winning_id, %ids_view[%slot] : i32, view<[%slots]xi32>
+    }
+  } else {
+    %writer = index.cmp eq, %thread, %zero : index
+    scf.if %writer {
+      view.store %neg_large, %values_view[%slot] : f32, view<[%slots]xf32>
+      view.store %largest_i32, %ids_view[%slot] : i32, view<[%slots]xi32>
+    }
+  }
+  kernel.return
+}
+
+// Exchange each rank's per-row (max value, local best id) through the arena.
+// The reduction visits ranks in ascending order and compares global token ids
+// on ties, so the selected token is independent of arrival order.
+func.def public inline @llm.collective.argmax_exchange_body(%slots_arg: index, %vocab_local_arg: index, %rank_arg: index, %world_arg: index, %arena_bytes: offset, %arena: buffer, %values: buffer, %ids: buffer, %token: buffer) {
+
+  %slots = index.assume %slots_arg [range(%slots_arg, 1, 16)] : index
+  %vocab_local = index.assume %vocab_local_arg [range(%vocab_local_arg, 1, 262208)] : index
+  %rank = index.assume %rank_arg [range(%rank_arg, 0, 63), lt(%rank_arg, %world_arg)] : index
+  %world = index.assume %world_arg [range(%world_arg, 1, 64)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %c64 = index.constant 64 : index
+  %arrive_slot = index.constant 2 : index
+  %generation_slot = index.constant 16 : index
+  %origin = index.constant 0 : offset
+  %tid0 = kernel.workitem.id<x> : index
+  %tid = index.assume %tid0 [range(%tid0, 0, 1023)] : index
+  %arena_bytes_index = index.cast %arena_bytes : offset to index
+  %arena_elements = index.div %arena_bytes_index, %four : index
+  %control = buffer.view %arena[%origin] : buffer -> view<64xi32>
+  %data = buffer.view %arena[%origin] : buffer -> view<[%arena_elements]xi32>
+  %values_view = buffer.view %values[%origin] : buffer -> view<[%slots]xf32>
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<[%slots]xi32>
+  %token_view = buffer.view %token[%origin] : buffer -> view<[%slots]xi32>
+  %generation32 = view.atomic.load %control[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
+  %two_i32 = scalar.constant 2 : i32
+  %slot_i32 = scalar.remui %generation32, %two_i32 : i32
+  %slot_index = index.cast %slot_i32 : i32 to index
+  %words_per_rank = index.mul %slots, %two : index
+  %data_words = index.sub %arena_elements, %c64 : index
+  %half_words = index.div %data_words, %two : index
+  %slot_offset = index.mul %slot_index, %half_words : index
+  %slot_base = index.add %c64, %slot_offset : index
+  %rank_base = index.mul %rank, %words_per_rank : index
+  %write_base = index.add %slot_base, %rank_base : index
+  %has_row = index.cmp ult, %tid, %slots : index
+  scf.if %has_row {
+    %value = view.load %values_view[%tid] : view<[%slots]xf32> -> f32
+    %value_bits = scalar.bitcast %value : f32 to i32
+    %local_id = view.load %ids_view[%tid] : view<[%slots]xi32> -> i32
+    %rank_i32 = index.cast %rank : index to i32
+    %vocab_i32 = index.cast %vocab_local : index to i32
+    %global_base = scalar.muli %rank_i32, %vocab_i32 : i32
+    %global_id = scalar.addi %global_base, %local_id : i32
+    %word0 = index.mul %tid, %two : index
+    %at0 = index.add %write_base, %word0 : index
+    %at1 = index.add %at0, %one : index
+    view.store %value_bits, %data[%at0] : i32, view<[%arena_elements]xi32>
+    view.store %global_id, %data[%at1] : i32, view<[%arena_elements]xi32>
+  }
+  buffer.fence scope(system) ordering(release)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %leader = index.cmp eq, %tid, %zero : index
+  %one_i32 = scalar.constant 1 : i32
+  %world_i32 = index.cast %world : index to i32
+  %last_rank = scalar.subi %world_i32, %one_i32 : i32
+  scf.if %leader {
+    %old = view.atomic.rmw<addi> %one_i32, %control[%arrive_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
+    %remainder = scalar.remui %old, %world_i32 : i32
+    %is_last = scalar.cmpi eq, %remainder, %last_rank : i32
+    scf.if %is_last {
+      %next = scalar.addi %generation32, %one_i32 : i32
+      %published = view.atomic.rmw<xchgi> %next, %control[%generation_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
+    }
+    %ready = scf.while(%current = %generation32 : i32) -> (i32) {
+      %waiting = scalar.cmpi sle, %current, %generation32 : i32
+      scf.condition %waiting, %current : i1, i32
+    } do(%current: i32) {
+      %observed = view.atomic.load %control[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
+      scf.yield %observed : i32
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  buffer.fence scope(system) ordering(acquire)
+  scf.if %has_row {
+    %neg_large = scalar.constant -3.4028234663852886e+38 : f32
+    %largest_i32 = scalar.constant 2147483647 : i32
+    %best_logit, %best_id = scf.for %r = [%zero to %world step %one](%acc_logit = %neg_large : f32, %acc_id = %largest_i32 : i32) -> (f32, i32) {
+      %r_base = index.mul %r, %words_per_rank : index
+      %row_at = index.mul %tid, %two : index
+      %base = index.add %slot_base, %r_base : index
+      %at = index.add %base, %row_at : index
+      %other_at = index.add %at, %one : index
+      %bits = view.load %data[%at] : view<[%arena_elements]xi32> -> i32
+      %other_logit = scalar.bitcast %bits : i32 to f32
+      %other_id = view.load %data[%other_at] : view<[%arena_elements]xi32> -> i32
+      %next_logit, %next_id = func.call @mistral5.argmax.better(%acc_logit, %acc_id, %other_logit, %other_id) : (f32, i32, f32, i32) -> (f32, i32)
+      scf.yield %next_logit, %next_id : f32, i32
+    }
+    view.store %best_id, %token_view[%tid] : i32, view<[%slots]xi32>
+  }
+  func.return
+}
+
+kernel.def @llm.collective.argmax_exchange() {
+  %one = index.constant 1 : index
+  %threads = index.constant 1024 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%slots_arg: index, %vocab_local_arg: index, %rank_arg: index, %world_arg: index, %arena_base: i64, %arena_bytes: offset, %values: buffer, %ids: buffer, %token: buffer) {
+  %arena = buffer.from_address<global> %arena_base, %arena_bytes : i64 -> buffer
+  func.call @llm.collective.argmax_exchange_body(%slots_arg, %vocab_local_arg, %rank_arg, %world_arg, %arena_bytes, %arena, %values, %ids, %token) : (index, index, index, index, offset, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Sampled-policy fallback: when the control packet requests sampling, gather
+// every rank's local logits row into the full vocabulary row. Greedy requests
+// return immediately so no collective traffic or generation advance occurs.
+func.def public inline @llm.collective.gather_logits_body(%slots_arg: index, %vocab_local_arg: index, %vocab_full_arg: index, %rank_arg: index, %world_arg: index, %arena_bytes: offset, %arena: buffer, %control: buffer, %local_logits: buffer, %full_logits: buffer) {
+
+  %slots = index.assume %slots_arg [range(%slots_arg, 1, 16)] : index
+  %vocab_local = index.assume %vocab_local_arg [range(%vocab_local_arg, 1, 262208)] : index
+  %vocab_full = index.assume %vocab_full_arg [range(%vocab_full_arg, 1, 262208)] : index
+  %rank = index.assume %rank_arg [range(%rank_arg, 0, 63), lt(%rank_arg, %world_arg)] : index
+  %world = index.assume %world_arg [range(%world_arg, 1, 64)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %c64 = index.constant 64 : index
+  %arrive_slot = index.constant 3 : index
+  %generation_slot = index.constant 16 : index
+  %origin = index.constant 0 : offset
+  %params_origin = index.constant 1804 : offset
+  %tid0 = kernel.workitem.id<x> : index
+  %tid = index.assume %tid0 [range(%tid0, 0, 1023)] : index
+  %threads = index.constant 1024 : index
+  %params = buffer.view %control[%params_origin] : buffer -> view<8xi32>
+  %flag = view.load %params[7] : view<8xi32> -> i32
+  %zero_i32 = scalar.constant 0 : i32
+  %two_i32 = scalar.constant 2 : i32
+  %sampling = scalar.cmpi ne, %flag, %zero_i32 : i32
+  scf.if %sampling {
+    %header = buffer.view %control[%origin] : buffer -> view<3xi32>
+    %output_word = view.load %header[2] : view<3xi32> -> i32
+    %output_count = index.cast %output_word : i32 to index
+    %active = index.min %output_count, %slots : index
+    %arena_bytes_index = index.cast %arena_bytes : offset to index
+    %arena_elements = index.div %arena_bytes_index, %four : index
+    %arena_f32 = buffer.view %arena[%origin] : buffer -> view<[%arena_elements]xf32>
+    %control_i32 = buffer.view %arena[%origin] : buffer -> view<64xi32>
+    %local_view = buffer.view %local_logits[%origin] : buffer -> view<[%slots]x[%vocab_local]xf32>
+    %full_view = buffer.view %full_logits[%origin] : buffer -> view<[%slots]x[%vocab_full]xf32>
+    %leader = index.cmp eq, %tid, %zero : index
+    %one_i32 = scalar.constant 1 : i32
+    %world_i32 = index.cast %world : index to i32
+    %last_rank = scalar.subi %world_i32, %one_i32 : i32
+    scf.for %row = [%zero to %active step %one] {
+      %generation32 = view.atomic.load %control_i32[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
+      %slot_i32 = scalar.remui %generation32, %two_i32 : i32
+      %slot_index = index.cast %slot_i32 : i32 to index
+      %data_words = index.sub %arena_elements, %c64 : index
+      %half_words = index.div %data_words, %two : index
+      %slot_offset = index.mul %slot_index, %half_words : index
+      %slot_base = index.add %c64, %slot_offset : index
+      %rank_base = index.mul %rank, %vocab_local : index
+      %write_base = index.add %slot_base, %rank_base : index
+      scf.for %i = [%tid to %vocab_local step %threads] {
+        %value = view.load %local_view[%row, %i] : view<[%slots]x[%vocab_local]xf32> -> f32
+        %at = index.add %write_base, %i : index
+        view.store %value, %arena_f32[%at] : f32, view<[%arena_elements]xf32>
+      }
+      buffer.fence scope(system) ordering(release)
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.if %leader {
+        %old = view.atomic.rmw<addi> %one_i32, %control_i32[%arrive_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
+        %remainder = scalar.remui %old, %world_i32 : i32
+        %is_last = scalar.cmpi eq, %remainder, %last_rank : i32
+        scf.if %is_last {
+          %next = scalar.addi %generation32, %one_i32 : i32
+          %published = view.atomic.rmw<xchgi> %next, %control_i32[%generation_slot] {ordering = acq_rel, scope = system} : i32, view<64xi32> -> i32
+        }
+        %ready = scf.while(%current = %generation32 : i32) -> (i32) {
+          %waiting = scalar.cmpi sle, %current, %generation32 : i32
+          scf.condition %waiting, %current : i1, i32
+        } do(%current: i32) {
+          %observed = view.atomic.load %control_i32[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
+          scf.yield %observed : i32
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      buffer.fence scope(system) ordering(acquire)
+      scf.for %i = [%tid to %vocab_full step %threads] {
+        %at = index.add %slot_base, %i : index
+        %value = view.load %arena_f32[%at] : view<[%arena_elements]xf32> -> f32
+        view.store %value, %full_view[%row, %i] : f32, view<[%slots]x[%vocab_full]xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  func.return
+}
+
+kernel.def @llm.collective.gather_logits() {
+  %one = index.constant 1 : index
+  %threads = index.constant 1024 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%slots_arg: index, %vocab_local_arg: index, %vocab_full_arg: index, %rank_arg: index, %world_arg: index, %arena_base: i64, %arena_bytes: offset, %control: buffer, %local_logits: buffer, %full_logits: buffer) {
+  %arena = buffer.from_address<global> %arena_base, %arena_bytes : i64 -> buffer
+  func.call @llm.collective.gather_logits_body(%slots_arg, %vocab_local_arg, %vocab_full_arg, %rank_arg, %world_arg, %arena_bytes, %arena, %control, %local_logits, %full_logits) : (index, index, index, index, index, offset, buffer, buffer, buffer, buffer)
+  kernel.return
+}

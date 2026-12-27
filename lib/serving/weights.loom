@@ -14,6 +14,187 @@ func.decl import("weights") @input_buffer(%data: buffer, %alignment: i64) -> (i6
 
 func.decl import("weights") @input(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64, %offset: i64, %length: i64, %alignment: i64) -> (i64)
 
+func.decl import("weights") @output(%length: i64)
+
+// Locate the first occurrence of one byte in [%begin, %end).
+func.def @find_byte(%key: buffer, %begin: offset, %end: offset, %want: i32) -> (offset, i1) {
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : offset
+  %false = scalar.constant false : i1
+  %pos, %found = scf.for %i = [%begin to %end step %one](%pos = %zero : offset, %found = %false : i1) -> (offset, i1) {
+    %byte = buffer.load.i8.u %key[%i]
+    %match = scalar.cmpi eq, %byte, %want : i32
+    %absent = scalar.cmpi eq, %found, %false : i1
+    %take = scalar.andi %match, %absent : i1
+    %next_pos = scf.select %take, %i, %pos : offset
+    %next_found = scalar.ori %found, %match : i1
+    scf.yield %next_pos, %next_found : offset, i1
+  }
+  func.return %pos, %found : offset, i1
+}
+
+// Load one rank shard of an update-major tensor. The suffix
+// '#u<groups>r<rank>x<world>' splits every group across ranks and places the
+// surviving slices contiguously in group order.
+func.def @prepare_update_shard(%key: buffer, %hash_pos: offset, %key_length: offset, %prefix_len: i64, %total: i64) -> (i64) {
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : offset
+  %zero_i = index.constant 0 : index
+  %one_i = index.constant 1 : index
+  %zero64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %source = scalar.constant 0 : i32
+  %two = index.constant 2 : offset
+  %digits_begin = index.add %hash_pos, %two : offset
+  %r_byte = scalar.constant 114 : i32
+  %x_byte = scalar.constant 120 : i32
+  %r_pos, %has_r = func.call @find_byte(%key, %digits_begin, %key_length, %r_byte) : (buffer, offset, offset, i32) -> (offset, i1)
+  %rank_begin = index.add %r_pos, %one : offset
+  %x_pos, %has_x = func.call @find_byte(%key, %rank_begin, %key_length, %x_byte) : (buffer, offset, offset, i32) -> (offset, i1)
+  %world_begin = index.add %x_pos, %one : offset
+  %ordered = index.cmp ugt, %r_pos, %digits_begin : offset
+  %world_ok = index.cmp ult, %world_begin, %key_length : offset
+  %shape0 = scalar.andi %has_r, %has_x : i1
+  %shape1 = scalar.andi %ordered, %world_ok : i1
+  %shape_ok = scalar.andi %shape0, %shape1 : i1
+  %shape_ok32 = scalar.extui %shape_ok : i1 to i32
+  %shape_error = buffer.constant utf8("update-major sharded weight key requires '#u<groups>r<rank>x<world>'") : buffer
+  func.call @require(%shape_ok32, %shape_error) : (i32, buffer)
+  %groups, %g_ok = func.call @decode_decimal(%key, %digits_begin, %r_pos) : (buffer, offset, offset) -> (i64, i1)
+  %rank, %r_ok = func.call @decode_decimal(%key, %rank_begin, %x_pos) : (buffer, offset, offset) -> (i64, i1)
+  %world, %w_ok = func.call @decode_decimal(%key, %world_begin, %key_length) : (buffer, offset, offset) -> (i64, i1)
+  %digits0 = scalar.andi %g_ok, %r_ok : i1
+  %digits = scalar.andi %digits0, %w_ok : i1
+  %digits32 = scalar.extui %digits : i1 to i32
+  %digits_error = buffer.constant utf8("update-major sharded weight key requires bounded decimal fields") : buffer
+  func.call @require(%digits32, %digits_error) : (i32, buffer)
+  %groups_pos = scalar.cmpi sgt, %groups, %zero64 : i64
+  %rank_nonneg = scalar.cmpi sge, %rank, %zero64 : i64
+  %world_pos = scalar.cmpi sgt, %world, %zero64 : i64
+  %rank_below = scalar.cmpi slt, %rank, %world : i64
+  %range0 = scalar.andi %groups_pos, %rank_nonneg : i1
+  %range1 = scalar.andi %world_pos, %rank_below : i1
+  %range_ok = scalar.andi %range0, %range1 : i1
+  %range_ok32 = scalar.extui %range_ok : i1 to i32
+  %range_error = buffer.constant utf8("update-major sharded weight key requires groups>0 and 0 <= rank < world") : buffer
+  func.call @require(%range_ok32, %range_error) : (i32, buffer)
+  %total_pos = scalar.cmpi sgt, %total, %zero64 : i64
+  %g_rem = scalar.remui %total, %groups : i64
+  %g_div = scalar.cmpi eq, %g_rem, %zero64 : i64
+  %group_bytes = scalar.divui %total, %groups : i64
+  %w_rem = scalar.remui %group_bytes, %world : i64
+  %w_div = scalar.cmpi eq, %w_rem, %zero64 : i64
+  %split_ok = scalar.andi %total_pos, %g_div : i1
+  %split = scalar.andi %split_ok, %w_div : i1
+  %split32 = scalar.extui %split : i1 to i32
+  %split_error = buffer.constant utf8("update-major weight tensor must split groups evenly across ranks") : buffer
+  func.call @require(%split32, %split_error) : (i32, buffer)
+  %shard_per = scalar.divui %group_bytes, %world : i64
+  %rank_rel = scalar.muli %rank, %shard_per : i64
+  %c64 = scalar.constant 64 : i64
+  %c4 = scalar.constant 4 : i64
+  %mod64 = scalar.remui %shard_per, %c64 : i64
+  %mod4 = scalar.remui %shard_per, %c4 : i64
+  %div64 = scalar.cmpi eq, %mod64, %zero64 : i64
+  %div4 = scalar.cmpi eq, %mod4, %zero64 : i64
+  %align1 = scf.select %div4, %c4, %one64 : i64
+  %alignment = scf.select %div64, %c64, %align1 : i64
+  %groups_index = index.cast %groups : i64 to index
+  scf.for %g = [%zero_i to %groups_index step %one_i] {
+    %g64 = index.cast %g : index to i64
+    %base = scalar.muli %g64, %group_bytes : i64
+    %offset = scalar.addi %base, %rank_rel : i64
+    %ignored = func.call @input(%source, %key, %zero64, %prefix_len, %offset, %shard_per, %alignment) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+  }
+  %shard_bytes = scalar.divui %total, %world : i64
+  func.return %shard_bytes : i64
+}
+
+// Load one rank's contiguous column slice of a row-major matrix.
+// '#n<rows>r<rank>x<world>' names N output rows; rows are split evenly across
+// world and a GPU preparer extracts the rank's columns from a single staged
+// copy. The header carries {rows, in_row_bytes, out_row_bytes, begin}.
+func.def @prepare_column_shard(%key: buffer, %hash_pos: offset, %key_length: offset, %prefix_len: i64, %total: i64) -> (i64) {
+  %zero = index.constant 0 : offset
+  %one = index.constant 1 : offset
+  %two = index.constant 2 : offset
+  %begin = index.constant 0 : offset
+  %source = scalar.constant 0 : i32
+  %digits_begin = index.add %hash_pos, %two : offset
+  %r_byte = scalar.constant 114 : i32
+  %x_byte = scalar.constant 120 : i32
+  %r_pos, %has_r = func.call @find_byte(%key, %digits_begin, %key_length, %r_byte) : (buffer, offset, offset, i32) -> (offset, i1)
+  %rank_begin = index.add %r_pos, %one : offset
+  %x_pos, %has_x = func.call @find_byte(%key, %rank_begin, %key_length, %x_byte) : (buffer, offset, offset, i32) -> (offset, i1)
+  %world_begin = index.add %x_pos, %one : offset
+  %ordered = index.cmp ugt, %r_pos, %digits_begin : offset
+  %world_after_x = index.cmp ult, %world_begin, %key_length : offset
+  %shape0 = scalar.andi %has_r, %has_x : i1
+  %shape1 = scalar.andi %ordered, %world_after_x : i1
+  %shape_ok = scalar.andi %shape0, %shape1 : i1
+  %shape_ok32 = scalar.extui %shape_ok : i1 to i32
+  %shape_error = buffer.constant utf8("column sharded weight key requires '#n<rows>r<rank>x<world>'") : buffer
+  func.call @require(%shape_ok32, %shape_error) : (i32, buffer)
+  %rows, %rows_ok = func.call @decode_decimal(%key, %digits_begin, %r_pos) : (buffer, offset, offset) -> (i64, i1)
+  %rank, %rank_ok = func.call @decode_decimal(%key, %rank_begin, %x_pos) : (buffer, offset, offset) -> (i64, i1)
+  %world, %world_ok = func.call @decode_decimal(%key, %world_begin, %key_length) : (buffer, offset, offset) -> (i64, i1)
+  %digits0 = scalar.andi %rows_ok, %rank_ok : i1
+  %digits = scalar.andi %digits0, %world_ok : i1
+  %digits32 = scalar.extui %digits : i1 to i32
+  %digits_error = buffer.constant utf8("column sharded weight key requires bounded decimal fields") : buffer
+  func.call @require(%digits32, %digits_error) : (i32, buffer)
+  %zero64 = scalar.constant 0 : i64
+  %rows_pos = scalar.cmpi sgt, %rows, %zero64 : i64
+  %rank_nonneg = scalar.cmpi sge, %rank, %zero64 : i64
+  %world_pos = scalar.cmpi sgt, %world, %zero64 : i64
+  %rank_below = scalar.cmpi slt, %rank, %world : i64
+  %range0 = scalar.andi %rows_pos, %rank_nonneg : i1
+  %range1 = scalar.andi %world_pos, %rank_below : i1
+  %range_ok = scalar.andi %range0, %range1 : i1
+  %range_ok32 = scalar.extui %range_ok : i1 to i32
+  %range_error = buffer.constant utf8("column sharded weight key requires rows>0 and 0 <= rank < world") : buffer
+  func.call @require(%range_ok32, %range_error) : (i32, buffer)
+  %total_pos = scalar.cmpi sgt, %total, %zero64 : i64
+  %row_rem = scalar.remui %total, %rows : i64
+  %row_div = scalar.cmpi eq, %row_rem, %zero64 : i64
+  %row_bytes = scalar.divui %total, %rows : i64
+  %col_rem = scalar.remui %row_bytes, %world : i64
+  %col_div = scalar.cmpi eq, %col_rem, %zero64 : i64
+  %split0 = scalar.andi %total_pos, %row_div : i1
+  %split1 = scalar.andi %split0, %col_div : i1
+  %c4 = scalar.constant 4 : i64
+  %row_mod4 = scalar.remui %row_bytes, %c4 : i64
+  %row_align = scalar.cmpi eq, %row_mod4, %zero64 : i64
+  %shard_row = scalar.divui %row_bytes, %world : i64
+  %shard_mod4 = scalar.remui %shard_row, %c4 : i64
+  %shard_align = scalar.cmpi eq, %shard_mod4, %zero64 : i64
+  %split2 = scalar.andi %split1, %row_align : i1
+  %split = scalar.andi %split2, %shard_align : i1
+  %split32 = scalar.extui %split : i1 to i32
+  %split_error = buffer.constant utf8("column weight shard requires exact rows and 4-byte row alignment") : buffer
+  func.call @require(%split32, %split_error) : (i32, buffer)
+  %shard_bytes = scalar.muli %rows, %shard_row : i64
+  %begin_bytes = scalar.muli %rank, %shard_row : i64
+  %rows_i32 = scalar.trunci %rows : i64 to i32
+  %row_bytes_i32 = scalar.trunci %row_bytes : i64 to i32
+  %shard_row_i32 = scalar.trunci %shard_row : i64 to i32
+  %begin_i32 = scalar.trunci %begin_bytes : i64 to i32
+  %header_size = index.constant 16 : offset
+  %header = buffer.alloca<private> align(16) %header_size : buffer
+  %header_view = buffer.view %header[%begin] : buffer -> view<4xi32>
+  view.store %rows_i32, %header_view[0] : i32, view<4xi32>
+  view.store %row_bytes_i32, %header_view[1] : i32, view<4xi32>
+  view.store %shard_row_i32, %header_view[2] : i32, view<4xi32>
+  view.store %begin_i32, %header_view[3] : i32, view<4xi32>
+  %alignment = scalar.constant 16 : i64
+  %header_offset = func.call @input_buffer(%header, %alignment) : (buffer, i64) -> (i64)
+  %data_offset = func.call @input(%source, %key, %zero64, %prefix_len, %zero64, %total, %alignment) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+  func.call @output(%shard_bytes) : (i64)
+  %root = buffer.constant utf8("llm.weights.shard_columns") : buffer
+  %stage = func.call @stage(%root, %zero64) : (buffer, i64) -> (i32)
+  func.return %shard_bytes : i64
+}
+
 // Decode one bounded nonempty decimal field as an unsigned i64.
 func.def @decode_decimal(%key: buffer, %begin: offset, %end: offset) -> (i64, i1) {
   %zero = index.constant 0 : offset
@@ -68,53 +249,76 @@ func.def @prepare_shard(%key: buffer) -> (i64) {
     scf.yield %next_pos, %next_found : offset, i1
   }
   %result = scf.if %has_hash -> (i64) {
-    %rank_begin = index.add %hash_pos, %one : offset
-    %x_pos, %has_x = scf.for %i = [%rank_begin to %key_length step %one](%pos = %zero : offset, %found = %false : i1) -> (offset, i1) {
-      %byte = buffer.load.i8.u %key[%i]
-      %is_x = scalar.cmpi eq, %byte, %x_byte : i32
-      %not_found = scalar.cmpi eq, %found, %false : i1
-      %take = scalar.andi %is_x, %not_found : i1
-      %next_pos = scf.select %take, %i, %pos : offset
-      %next_found = scalar.ori %found, %is_x : i1
-      scf.yield %next_pos, %next_found : offset, i1
-    }
-    %world_begin = index.add %x_pos, %one : offset
-    %ordered = index.cmp ugt, %x_pos, %hash_pos : offset
-    %rank_nonempty = index.cmp ugt, %x_pos, %rank_begin : offset
-    %world_nonempty = index.cmp ult, %world_begin, %key_length : offset
-    %ok0 = scalar.andi %has_x, %ordered : i1
-    %ok1 = scalar.andi %ok0, %rank_nonempty : i1
-    %key_ok = scalar.andi %ok1, %world_nonempty : i1
-    %key_ok32 = scalar.extui %key_ok : i1 to i32
-    %key_error = buffer.constant utf8("sharded weight key requires a '#<rank>x<world>' suffix") : buffer
-    func.call @require(%key_ok32, %key_error) : (i32, buffer)
-    %rank, %rank_valid = func.call @decode_decimal(%key, %rank_begin, %x_pos) : (buffer, offset, offset) -> (i64, i1)
-    %world, %world_valid = func.call @decode_decimal(%key, %world_begin, %key_length) : (buffer, offset, offset) -> (i64, i1)
-    %digits_ok = scalar.andi %rank_valid, %world_valid : i1
-    %digits_ok32 = scalar.extui %digits_ok : i1 to i32
-    %digits_error = buffer.constant utf8("sharded weight key requires bounded decimal rank and world") : buffer
-    func.call @require(%digits_ok32, %digits_error) : (i32, buffer)
-    %rank_nonnegative = scalar.cmpi sge, %rank, %zero64 : i64
-    %world_positive = scalar.cmpi sgt, %world, %zero64 : i64
-    %rank_below_world = scalar.cmpi slt, %rank, %world : i64
-    %range0 = scalar.andi %rank_nonnegative, %world_positive : i1
-    %range_ok = scalar.andi %range0, %rank_below_world : i1
-    %range_ok32 = scalar.extui %range_ok : i1 to i32
-    %range_error = buffer.constant utf8("sharded weight key requires 0 <= rank < world") : buffer
-    func.call @require(%range_ok32, %range_error) : (i32, buffer)
+    %tag_origin = index.add %hash_pos, %one : offset
+    %tag = buffer.load.i8.u %key[%tag_origin]
+    %u_byte = scalar.constant 117 : i32
+    %n_byte = scalar.constant 110 : i32
+    %is_update = scalar.cmpi eq, %tag, %u_byte : i32
+    %is_column = scalar.cmpi eq, %tag, %n_byte : i32
     %key_length64 = index.cast %hash_pos : offset to i64
     %metadata, %total = func.call @parameter(%source, %key, %zero64, %key_length64) : (i32, buffer, i64, i64) -> (buffer, i64)
-    %total_positive = scalar.cmpi sgt, %total, %zero64 : i64
-    %remainder = scalar.remui %total, %world : i64
-    %divides = scalar.cmpi eq, %remainder, %zero64 : i64
-    %total_ok = scalar.andi %total_positive, %divides : i1
-    %total_ok32 = scalar.extui %total_ok : i1 to i32
-    %total_error = buffer.constant utf8("sharded weight tensor length must split evenly across ranks") : buffer
-    func.call @require(%total_ok32, %total_error) : (i32, buffer)
-    %shard_bytes = scalar.divui %total, %world : i64
-    %rank_offset = scalar.muli %rank, %shard_bytes : i64
-    %ignored = func.call @input(%source, %key, %zero64, %key_length64, %rank_offset, %shard_bytes, %alignment) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
-    scf.yield %shard_bytes : i64
+    %out = scf.if %is_update -> (i64) {
+      %updated = func.call @prepare_update_shard(%key, %hash_pos, %key_length, %key_length64, %total) : (buffer, offset, offset, i64, i64) -> (i64)
+      scf.yield %updated : i64
+    } else {
+      %column = scf.if %is_column -> (i64) {
+        %extracted = func.call @prepare_column_shard(%key, %hash_pos, %key_length, %key_length64, %total) : (buffer, offset, offset, i64, i64) -> (i64)
+        scf.yield %extracted : i64
+      } else {
+        scf.yield %zero64 : i64
+      }
+      %legacy = scf.if %is_column -> (i64) {
+        scf.yield %column : i64
+      } else {
+        %rank_begin = index.add %hash_pos, %one : offset
+        %x_pos, %has_x = scf.for %i = [%rank_begin to %key_length step %one](%pos = %zero : offset, %found = %false : i1) -> (offset, i1) {
+          %byte = buffer.load.i8.u %key[%i]
+          %is_x = scalar.cmpi eq, %byte, %x_byte : i32
+          %not_found = scalar.cmpi eq, %found, %false : i1
+          %take = scalar.andi %is_x, %not_found : i1
+          %next_pos = scf.select %take, %i, %pos : offset
+          %next_found = scalar.ori %found, %is_x : i1
+          scf.yield %next_pos, %next_found : offset, i1
+        }
+        %world_begin = index.add %x_pos, %one : offset
+        %ordered = index.cmp ugt, %x_pos, %hash_pos : offset
+        %rank_nonempty = index.cmp ugt, %x_pos, %rank_begin : offset
+        %world_nonempty = index.cmp ult, %world_begin, %key_length : offset
+        %ok0 = scalar.andi %has_x, %ordered : i1
+        %ok1 = scalar.andi %ok0, %rank_nonempty : i1
+        %key_ok = scalar.andi %ok1, %world_nonempty : i1
+        %key_ok32 = scalar.extui %key_ok : i1 to i32
+        %key_error = buffer.constant utf8("sharded weight key requires a '#<rank>x<world>' suffix") : buffer
+        func.call @require(%key_ok32, %key_error) : (i32, buffer)
+        %rank, %rank_valid = func.call @decode_decimal(%key, %rank_begin, %x_pos) : (buffer, offset, offset) -> (i64, i1)
+        %world, %world_valid = func.call @decode_decimal(%key, %world_begin, %key_length) : (buffer, offset, offset) -> (i64, i1)
+        %digits_ok = scalar.andi %rank_valid, %world_valid : i1
+        %digits_ok32 = scalar.extui %digits_ok : i1 to i32
+        %digits_error = buffer.constant utf8("sharded weight key requires bounded decimal rank and world") : buffer
+        func.call @require(%digits_ok32, %digits_error) : (i32, buffer)
+        %rank_nonnegative = scalar.cmpi sge, %rank, %zero64 : i64
+        %world_positive = scalar.cmpi sgt, %world, %zero64 : i64
+        %rank_below_world = scalar.cmpi slt, %rank, %world : i64
+        %range0 = scalar.andi %rank_nonnegative, %world_positive : i1
+        %range_ok = scalar.andi %range0, %rank_below_world : i1
+        %range_ok32 = scalar.extui %range_ok : i1 to i32
+        %range_error = buffer.constant utf8("sharded weight key requires 0 <= rank < world") : buffer
+        func.call @require(%range_ok32, %range_error) : (i32, buffer)
+        %total_positive = scalar.cmpi sgt, %total, %zero64 : i64
+        %remainder = scalar.remui %total, %world : i64
+        %divides = scalar.cmpi eq, %remainder, %zero64 : i64
+        %total_ok = scalar.andi %total_positive, %divides : i1
+        %total_ok32 = scalar.extui %total_ok : i1 to i32
+        %total_error = buffer.constant utf8("sharded weight tensor length must split evenly across ranks") : buffer
+        func.call @require(%total_ok32, %total_error) : (i32, buffer)
+        %shard_bytes = scalar.divui %total, %world : i64
+        %rank_offset = scalar.muli %rank, %shard_bytes : i64
+        %ignored = func.call @input(%source, %key, %zero64, %key_length64, %rank_offset, %shard_bytes, %alignment) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+        scf.yield %shard_bytes : i64
+      }
+      scf.yield %legacy : i64
+    }
+    scf.yield %out : i64
   } else {
     scf.yield %zero64 : i64
   }

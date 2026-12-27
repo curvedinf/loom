@@ -50,3 +50,46 @@ py_test(
         "resources:gpu:1",
     ],
 )
+
+genrule(
+    name = "tp_witness_fixture",
+    testonly = True,
+    srcs = ["tp_witnesses.py"],
+    outs = ["tp_witnesses_fixture.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location tp_witnesses.py) $@",
+)
+
+loom_merge(
+    name = "tp_witnesses",
+    testonly = True,
+    srcs = [
+        ":tp_witness_fixture",
+        "//lib/kernels/collective:allreduce.loom",
+        "//lib/kernels/mistral5:tp.loom",
+        "//lib/kernels/projection:shard_columns.loom",
+        "//lib/programs/mistral5:sparse_attention_sources",
+        "//lib/platforms/amdgpu/gfx908:targets.loom",
+    ],
+    output_format = "text",
+)
+
+py_test(
+    name = "gfx908_tp_witnesses_test",
+    size = "medium",
+    srcs = ["gfx908_tp_witnesses_test.py"],
+    args = [
+        "$(rootpath @hrx_system//loom/src/loom/tools/loom-test)",
+        "$(rootpath :tp_witnesses)",
+    ],
+    data = [
+        "@hrx_system//loom/src/loom/tools/loom-test",
+        ":tp_witnesses",
+    ],
+    main = "gfx908_tp_witnesses_test.py",
+    tags = [
+        "amdgpu",
+        "gfx908",
+        "gpu",
+        "resources:gpu:1",
+    ],
+)

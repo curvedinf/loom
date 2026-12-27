@@ -59,6 +59,7 @@ filegroup(
         "//lib/kernels/attention:kv_position.loom",
         "//lib/kernels/attention:sparse_tiles.loom",
         "//lib/kernels/mistral5:sparse_attention.loom",
+        "//lib/kernels/mistral5:sparse_attention_tp.loom",
         "//lib/kernels/mistral5:sparse_indexer.loom",
         "//lib/kernels/normalization:layernorm_row.loom",
         "//lib/platforms/portable/recurrent:bfloat_storage.loom",

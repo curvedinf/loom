@@ -7,11 +7,64 @@
 namespace hrx::loom_port::internal {
 namespace {
 
+struct Mistral5TpPlan {
+  bool gdp = false;
+  bool sparse = false;
+  bool output = false;
+  uint64_t gdp_heads = 0;
+  uint64_t sparse_heads = 0;
+  uint64_t local_vocab = 0;
+  uint64_t output_shard_bytes = 0;
+};
+
+Mistral5TpPlan ComputeTpPlan(const model::ModelDescriptor &m,
+                             const ConfigurationSettings &settings) {
+  Mistral5TpPlan plan;
+  if (!m.mistral5 || !m.ssm || !m.routed_experts || m.layers.size() != 40)
+    return plan;
+  const uint64_t world = settings.serving_world_size;
+  plan.gdp_heads = m.ssm->key_heads;
+  for (const auto &layer : m.layers) {
+    if (layer.kind == model::LayerKind::kAttention) {
+      plan.sparse_heads = layer.query_heads;
+      break;
+    }
+  }
+  const auto *head = Role(m.globals, "output");
+  plan.local_vocab = m.vocabulary_size;
+  plan.output_shard_bytes = head ? head->byte_size : 0;
+  if (!world || world <= 1 || !head)
+    return plan;
+  // Sparse head sharding currently has specialized kernels for four local
+  // query heads (16 heads across four ranks). Other divisible worlds keep the
+  // replicated sparse attention path and still shard GDP attention/head.
+  plan.sparse = plan.sparse_heads == 16 && (plan.sparse_heads % world) == 0 &&
+                (plan.sparse_heads / world) == 4 && m.key_head_width == 256 &&
+                m.value_head_width == 256;
+  plan.gdp = plan.gdp_heads == 24 && (plan.gdp_heads % world) == 0 &&
+             m.ssm->value_heads == plan.gdp_heads &&
+             m.mistral5->gdp_updates == 3 && m.mistral5->gdp_key_width == 128 &&
+             m.mistral5->gdp_value_width == 64;
+  plan.output = m.vocabulary_size % world == 0 &&
+                (m.vocabulary_size / world) >= 256 &&
+                head->byte_size % world == 0;
+  if (plan.output) {
+    plan.local_vocab = m.vocabulary_size / world;
+    plan.output_shard_bytes = head->byte_size / world;
+  } else {
+    plan.local_vocab = m.vocabulary_size;
+    plan.output_shard_bytes = head->byte_size;
+  }
+  return plan;
+}
+
 // The descriptor has already assigned semantic roles to physical names.
 // Keep checkpoint spellings out of the numerical graph.
-bool BindWeights(Producer &p, const model::ModelDescriptor &m) {
+bool BindWeights(Producer &p, const model::ModelDescriptor &m,
+                 const Mistral5TpPlan &tp, uint64_t world) {
   std::map<std::string, std::vector<std::vector<uint64_t>>> shapes;
   for (const auto &layer : m.layers) {
+    const bool gdp = layer.kind == model::LayerKind::kGatedDeltaProduct;
     for (const auto &[role, tensor] : layer.tensors) {
       if (!p.Parameter(tensor, role, layer.index))
         return false;
@@ -29,23 +82,62 @@ bool BindWeights(Producer &p, const model::ModelDescriptor &m) {
       }
       rows[layer.index] = {tensor.storage_type, tensor.byte_size};
 
-      const bool sharded = role == "expert_up" || role == "expert_down";
+      const bool expert_shard = role == "expert_up" || role == "expert_down";
+      bool dense_shard = false;
+      bool update_major = false;
+      bool column_shard = false;
+      uint64_t column_rows = 0;
+      if (!expert_shard && world > 1 && tensor.byte_size % world == 0) {
+        if (gdp && tp.gdp) {
+          if (role == "query" || role == "gdp_gate" || role == "gdp_decay" ||
+              role == "gdp_decay_base" || role == "gdp_decay_bias" ||
+              role == "gdp_output_norm") {
+            dense_shard = true;
+          } else if (role == "key" || role == "value" || role == "gdp_beta") {
+            dense_shard = true;
+            update_major = true;
+          } else if (role == "attention_output") {
+            dense_shard = true;
+            column_shard = true;
+            column_rows = tensor.normalized_extents[1];
+          }
+        } else if (!gdp && tp.sparse) {
+          if (role == "query") {
+            dense_shard = true;
+          } else if (role == "attention_output") {
+            dense_shard = true;
+            column_shard = true;
+            column_rows = tensor.normalized_extents[1];
+          }
+        }
+      }
+
       p.text
           << "template.def<@mistral5.weight." << role << "> @mistral5.bind."
           << role << '_' << layer.index
           << "(%layer: index, %parameters: buffer) -> (buffer) where [eq(%layer, "
           << layer.index << ")] {\n";
-      if (sharded) {
-        // Routed expert banks are partitioned by contiguous expert range.
-        // The reflected view covers one rank shard; the key suffix carries
-        // the shard coordinate to the package preparation policy.
+      if (expert_shard || dense_shard) {
+        // Routed expert banks and tensor-parallel dense projections are
+        // partitioned by rank; the key suffix carries the shard coordinate and
+        // the layout policy to package preparation.
+        std::string key;
+        if (expert_shard) {
+          key = tensor.name + "#{}x{}";
+        } else if (update_major) {
+          key = tensor.name + "#u3r{}x{}";
+        } else if (column_shard) {
+          key = tensor.name + "#n" + std::to_string(column_rows) + "r{}x{}";
+        } else {
+          key = tensor.name + "#{}x{}";
+        }
         p.text
             << "  %world = config.get @loom_port.serving.world_size : index\n"
             << "  %rank = config.get @loom_port.serving.rank : index\n"
             << "  %total = index.constant " << tensor.byte_size << " : index\n"
             << "  %shard = index.div %total, %world : index\n"
-            << "  %value = command.parameter %parameters, \"" << tensor.name
-            << "#{}x{}\"[%rank, %world] : view<[%shard]xi8>\n"
+            << "  %value = command.parameter %parameters, \"" << key
+            << "\"[%rank, %world] : view<[%shard]xi8>\n"
             << "  %binding = command.parameter.base %value : view<[%shard]xi8>"
                " -> buffer\n"
             << "  template.return %binding : buffer\n}\n";
@@ -73,6 +165,32 @@ bool BindWeights(Producer &p, const model::ModelDescriptor &m) {
       << "\" : view<3xf32>\n"
          "  %binding = command.parameter.base %value : view<3xf32> -> buffer\n"
          "  template.return %binding : buffer\n}\n";
+  const auto *head = Role(m.globals, "output");
+  if (!head)
+    return Fail(p.error, "missing Mistral5 output head");
+  p.text << "template.decl @mistral5.weight.output(%parameters: buffer) -> "
+            "(buffer)\n";
+  if (tp.output) {
+    p.text << "template.def<@mistral5.weight.output> @mistral5.bind.output"
+              "(%parameters: buffer) -> (buffer) {\n"
+           << "  %world = config.get @loom_port.serving.world_size : index\n"
+           << "  %rank = config.get @loom_port.serving.rank : index\n"
+           << "  %total = index.constant " << head->byte_size << " : index\n"
+           << "  %shard = index.div %total, %world : index\n"
+           << "  %value = command.parameter %parameters, \"" << head->name
+           << "#{}x{}\"[%rank, %world] : view<[%shard]xi8>\n"
+           << "  %binding = command.parameter.base %value : view<[%shard]xi8>"
+              " -> buffer\n"
+           << "  template.return %binding : buffer\n}\n";
+  } else {
+    p.text << "template.def<@mistral5.weight.output> @mistral5.bind.output"
+              "(%parameters: buffer) -> (buffer) {\n"
+           << "  %value = command.parameter %parameters, \"" << head->name
+           << "\" : view<" << head->byte_size << "xi8>\n"
+           << "  %binding = command.parameter.base %value : view<"
+           << head->byte_size << "xi8> -> buffer\n"
+           << "  template.return %binding : buffer\n}\n";
+  }
   return true;
 }
 
@@ -111,8 +229,19 @@ bool EmitMistral5Facts(Producer &p, const model::ModelDescriptor &m,
       !p.Parameter(*norm, "output_norm", std::nullopt))
     return false;
   p.Projection(*head, m.embedding_width, m.vocabulary_size);
-  if (!BindWeights(p, m))
+  const auto tp = ComputeTpPlan(m, settings);
+  if (!BindWeights(p, m, tp, settings.serving_world_size))
     return false;
+  p.Index("mistral5.gdp_tp", tp.gdp ? 1 : 0);
+  p.Index("mistral5.gdp_heads",
+          tp.gdp ? tp.gdp_heads / settings.serving_world_size : tp.gdp_heads);
+  p.Index("mistral5.sparse_tp", tp.sparse ? 1 : 0);
+  p.Index("mistral5.sparse_heads",
+          tp.sparse ? tp.sparse_heads / settings.serving_world_size
+                    : tp.sparse_heads);
+  p.Index("mistral5.output_tp", tp.output ? 1 : 0);
+  p.Index("mistral5.output_local_vocab", tp.local_vocab);
+  p.Index("mistral5.output_local_bytes", tp.output_shard_bytes);
 
   const auto &facts = *m.mistral5;
   const auto &ssm = *m.ssm;

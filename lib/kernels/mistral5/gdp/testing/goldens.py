@@ -244,6 +244,8 @@ def fixture(name, capacity, count, position, fork, *, handoff=False, baked=False
             "  %zero = index.constant 0 : offset",
             f"  %eps = scalar.constant {EPSILON} : f32",
             f"  %baked = scalar.constant {str(baked).lower()} : i1",
+            "  %world = index.constant 1 : index",
+            "  %rank = index.constant 0 : index",
         ]
     )
     controls = ("epoch", "decode_epoch") if handoff else ("epoch",)
@@ -252,7 +254,7 @@ def fixture(name, capacity, count, position, fork, *, handoff=False, baked=False
             f"%{control if arg == 'epoch' else arg}" for arg in launch_args
         )
         lines.append(
-            f"  command.launch @mistral5.gdp[%tokens, %spans, %heads, %kd, %vd, %updates, %zero, %zero, %zero, %zero, %eps, %baked]({operands}) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1]("
+            f"  command.launch @mistral5.gdp[%tokens, %spans, %heads, %kd, %vd, %updates, %zero, %zero, %zero, %zero, %eps, %baked, %world, %rank]({operands}) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1, index, index]("
             + ", ".join(["buffer"] * len(launch_args))
             + ")"
         )
@@ -313,7 +315,9 @@ def production_root(name, key_width):
   %origin = index.constant 0 : offset
   %eps = scalar.constant {EPSILON} : f32
   %baked = scalar.constant true : i1
-  command.launch @mistral5.gdp[%tokens, %spans, %heads, %kd, %vd, %updates, %origin, %origin, %origin, %origin, %eps, %baked]({arguments}) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1]({types})
+  %world = index.constant 1 : index
+  %rank = index.constant 0 : index
+  command.launch @mistral5.gdp[%tokens, %spans, %heads, %kd, %vd, %updates, %origin, %origin, %origin, %origin, %eps, %baked, %world, %rank]({arguments}) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1, index, index]({types})
   command.return
 }}"""
 

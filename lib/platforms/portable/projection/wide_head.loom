@@ -521,7 +521,47 @@ kernel.def target(@llm.platform.target.wave32) @llm.portable.head_logits_rows_q8
 template.decl @llm.platform.output.wide_head_rows(%K: index, %N: index, %tag: index, %B: index, %rows: index, %control: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
 
 template.def<@llm.platform.output.wide_head_rows> priority(10) @llm_portable_wide_head_rows(%K: index, %N: index, %tag: index, %B: index, %rows: index, %control: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1) {
-  %valid = template.apply<@llm.platform.output.wide_head_supported>(%K, %N, %tag, %B) : (index, index, index, index) -> (i1)
+  %supported = scf.switch %tag -> (i1) {
+    case 1 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    case 8 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    case 12 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    case 14 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    case 30 {
+      %yes = scalar.constant true : i1
+      scf.yield %yes : i1
+    }
+    default {
+      %no = scalar.constant false : i1
+      scf.yield %no : i1
+    }
+  }
+  %valid = scf.if %supported -> (i1) {
+    %zero = index.constant 0 : index
+    %block, %wire_bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+    %rem = index.rem %K, %block : index
+    %aligned = index.cmp eq, %rem, %zero : index
+    %blocks = index.div %K, %block : index
+    %row_bytes = index.mul %blocks, %wire_bytes : index
+    %required = index.mul %row_bytes, %N : index
+    %exact = index.cmp eq, %required, %B : index
+    %legal = scalar.andi %aligned, %exact : i1
+    scf.yield %legal : i1
+  } else {
+    %no = scalar.constant false : i1
+    scf.yield %no : i1
+  }
   scf.if %valid {
     %block, %wire_bytes = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
     %blocks = index.div %K, %block : index

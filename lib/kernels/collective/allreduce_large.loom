@@ -38,7 +38,7 @@ kernel.def @llm.collective.allreduce_large() {
   %groups = index.constant 64 : index
   %threads = index.constant 256 : index
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset) {
+} launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset, %input_offset: offset, %output_offset: offset) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -62,14 +62,15 @@ kernel.def @llm.collective.allreduce_large() {
   %arena_elements = index.div %arena_bytes_index, %c4 : index
   %control = buffer.view %arena[%origin] : buffer -> view<64xi32>
   %data = buffer.view %arena[%origin] : buffer -> view<[%arena_elements]xf32>
-  %source = buffer.view %input[%origin] : buffer -> view<[%elements]xf32>
-  %target = buffer.view %output[%origin] : buffer -> view<[%elements]xf32>
+  %source = buffer.view %input[%input_offset] : buffer -> view<[%elements]xf32>
+  %target = buffer.view %output[%output_offset] : buffer -> view<[%elements]xf32>
   %generation32 = view.atomic.load %control[%generation_slot] {ordering = acquire, scope = system} : view<64xi32> -> i32
   %two_i32 = scalar.constant 2 : i32
   %slot_i32 = scalar.remui %generation32, %two_i32 : i32
   %slot_index = index.cast %slot_i32 : i32 to index
-  %slot_elements = index.mul %world, %elements : index
-  %slot_offset = index.mul %slot_index, %slot_elements : index
+  %data_elements = index.sub %arena_elements, %c64 : index
+  %half_elements = index.div %data_elements, %c2 : index
+  %slot_offset = index.mul %slot_index, %half_elements : index
   %slot_base = index.add %c64, %slot_offset : index
   %rank_offset = index.mul %rank, %elements : index
   %write_base = index.add %slot_base, %rank_offset : index

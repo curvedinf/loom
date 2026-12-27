@@ -4,13 +4,13 @@
 // Multi-row output path for ordinary Mistral5 epochs. Selected output slots
 // are mapped by the metadata header and selection table produced by the
 // control encoder, so one epoch can produce tokens for several resident rows.
-template.decl @llm.mistral5.output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32)
+template.decl @llm.mistral5.output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %collective_base: i64, %collective_bytes: offset, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32)
 
 template.decl @llm.platform.output.wide_head_rows(%K: index, %N: index, %tag: index, %B: index, %rows: index, %control: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
 
 template.decl @llm.output.transform_logits(%vocab: index, %logits: buffer)
 
-kernel.decl @mistral5.output_norm_selected(%grid_slots: index) launch(%slots: index, %input_rows: index, %width: index, %epsilon: f32, %control: buffer, %input: buffer, %gamma: buffer, %output: buffer)
+kernel.decl @mistral5.output_norm_selected(%grid_slots: index) launch(%slots: index, %input_rows: index, %width: index, %epsilon: f32, %control: buffer, %input: buffer, %gamma: buffer, %output: buffer, %collective_base: i64, %collective_bytes: offset)
 
 kernel.decl @mistral5.output_sample_logits_rows_f32(%grid_slots: index) launch(%slots: index, %vocab_arg: index, %logits: buffer, %control: buffer, %token: buffer)
 
@@ -18,7 +18,47 @@ kernel.decl @qwen38_greedy_argmax_partial_rows_f32(%rows$32: index, %vocab$33: i
 
 kernel.decl @qwen38_greedy_argmax_reduce_rows_f32(%rows$39: index, %vocab$40: index) launch(%rows$41: index, %vocab$42: index, %partial_logits: buffer, %partial_ids: buffer, %output: buffer)
 
-template.def<@llm.mistral5.output_policy> @mistral5_output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32) {
+kernel.decl @mistral5.local_argmax_rows_f32(%grid_slots: index) launch(%slots: index, %vocab: index, %control: buffer, %logits: buffer, %values: buffer, %ids: buffer)
+
+kernel.decl @llm.collective.argmax_exchange() launch(%slots: index, %vocab_local: index, %rank: index, %world: index, %arena_base: i64, %arena_bytes: offset, %values: buffer, %ids: buffer, %token: buffer)
+
+kernel.decl @llm.collective.gather_logits() launch(%slots: index, %vocab_local: index, %vocab_full: index, %rank: index, %world: index, %arena_base: i64, %arena_bytes: offset, %control: buffer, %local_logits: buffer, %full_logits: buffer)
+
+// Tensor-parallel output head. Each rank owns one contiguous vocabulary slice
+// of the output matrix. Greedy selection exchanges one (max logit, global id)
+// per row; sampled requests additionally gather the full logit row before the
+// existing sampler runs.
+template.decl @mistral5.sharded_output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab_full: index, %vocab_local: index, %weight_bytes: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32)
+
+template.def<@mistral5.sharded_output_policy> @mistral5_sharded_output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab_full: index, %vocab_local: index, %weight_bytes: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32) {
+  %word = index.constant 4 : offset
+  %four = index.constant 4 : index
+  %sixteen = index.constant 16 : index
+  %slots_raw = index.min %capacity, %sixteen : index
+  %slots = index.assume %slots_raw [range(%slots_raw, 1, 16)] : index
+  %normalized_elements = index.mul %slots, %hidden : index
+  %normalized_bytes = index.scale %normalized_elements, %word : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
+  kernel.launch @mistral5.output_norm_selected[%slots](%slots, %capacity, %hidden, %epsilon, %control, %input, %gamma, %normalized, %collective_base, %collective_bytes) : [index](index, index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer, i64, offset)
+  %local_elements = index.mul %slots, %vocab_local : index
+  %local_bytes = index.scale %local_elements, %word : index, offset -> offset
+  %local_logits = buffer.alloca<global> align(256) %local_bytes : buffer
+  %supported = template.apply<@llm.platform.output.wide_head_rows>(%hidden, %vocab_local, %weight_tag, %weight_bytes, %slots, %control, %normalized, %weight, %local_logits) : (index, index, index, index, index, buffer, buffer, view<[%weight_bytes]xi8>, buffer) -> (i1)
+  template.apply<@llm.output.transform_logits>(%vocab_local, %local_logits) : (index, buffer)
+  %value_bytes = index.scale %slots, %word : index, offset -> offset
+  %local_values = buffer.alloca<global> align(256) %value_bytes : buffer
+  %local_ids = buffer.alloca<global> align(256) %value_bytes : buffer
+  kernel.launch @mistral5.local_argmax_rows_f32[%slots](%slots, %vocab_local, %control, %local_logits, %local_values, %local_ids) : [index](index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @llm.collective.argmax_exchange(%slots, %vocab_local, %rank, %world, %collective_base, %collective_bytes, %local_values, %local_ids, %token) : (index, index, index, index, i64, offset, buffer, buffer, buffer)
+  %full_elements = index.mul %slots, %vocab_full : index
+  %full_bytes = index.scale %full_elements, %word : index, offset -> offset
+  %full_logits = buffer.alloca<global> align(256) %full_bytes : buffer
+  kernel.launch @llm.collective.gather_logits(%slots, %vocab_local, %vocab_full, %rank, %world, %collective_base, %collective_bytes, %control, %local_logits, %full_logits) : (index, index, index, index, index, i64, offset, buffer, buffer, buffer)
+  kernel.launch @mistral5.output_sample_logits_rows_f32[%slots](%slots, %vocab_full, %full_logits, %control, %token) : [index](index, index, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.mistral5.output_policy> @mistral5_output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %collective_base: i64, %collective_bytes: offset, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32) {
   %word = index.constant 4 : offset
   %sixteen = index.constant 16 : index
   %slots_raw = index.min %capacity, %sixteen : index
@@ -26,7 +66,7 @@ template.def<@llm.mistral5.output_policy> @mistral5_output_policy(%capacity: ind
   %normalized_elements = index.mul %slots, %hidden : index
   %normalized_bytes = index.scale %normalized_elements, %word : index, offset -> offset
   %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
-  kernel.launch @mistral5.output_norm_selected[%slots](%slots, %capacity, %hidden, %epsilon, %control, %input, %gamma, %normalized) : [index](index, index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer)
+  kernel.launch @mistral5.output_norm_selected[%slots](%slots, %capacity, %hidden, %epsilon, %control, %input, %gamma, %normalized, %collective_base, %collective_bytes) : [index](index, index, index, f32, buffer, buffer, view<[%hidden]xf32>, buffer, i64, offset)
   %logit_elements = index.mul %slots, %vocab : index
   %logit_bytes = index.scale %logit_elements, %word : index, offset -> offset
   %logits = buffer.alloca<global> align(256) %logit_bytes : buffer

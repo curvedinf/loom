@@ -770,6 +770,7 @@ ASSEMBLIES = [
             "loom_port.serving.collective_base",
             "loom_port.serving.collective_bytes",
         ],
+        extra_roots = ["llm.weights.shard_columns"],
         architecture_srcs = [
             "//lib/architectures/mistral5:control.loom",
             "//lib/architectures/mistral5:drafter.loom",
@@ -785,6 +786,8 @@ ASSEMBLIES = [
             "//lib/kernels/mistral5:output.loom",
             "//lib/kernels/mistral5:propose.loom",
             "//lib/kernels/mistral5:verify.loom",
+            "//lib/kernels/mistral5:tp.loom",
+            "//lib/kernels/projection:shard_columns.loom",
             "//lib/kernels/epoch:recurrent_counts.loom",
             "//lib/kernels/publication:epoch_two_stops.loom",
             "//lib/programs/mistral5:ffn_sources",

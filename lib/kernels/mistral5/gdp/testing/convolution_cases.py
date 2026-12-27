@@ -107,9 +107,29 @@ def repeated_initializer(name, args, fixed, rows, streams, widths, input_side):
     )
 
 
-def fixture(name, rows, position, widths, baseline):
+def fixture(name, rows, position, widths, baseline, mapping=None):
     name = f"gdp_conv.{name}"
+    mapping = mapping or {
+        leg: (width, width, width, 0) for leg, width in widths.items()
+    }
     streams = {leg: stream(width, rows, position) for leg, width in widths.items()}
+    # For mapped channel layouts, keep the oracle's local taps but place them
+    # at the rows the kernel's update-major/rank mapping selects in the full
+    # weight tensor. Unselected rows hold unrelated finite values.
+    mapped_weights = {}
+    for leg, width in widths.items():
+        weight_channels, full_group, local_group, head_base = mapping[leg]
+        local_taps = struct.unpack(f"<{width * TAPS}f", streams[leg][0])
+        full_rows = [
+            data(TAPS, 10000 + row) for row in range(weight_channels)
+        ]
+        for channel in range(width):
+            group, within = divmod(channel, local_group)
+            row = group * full_group + head_base + within
+            full_rows[row] = list(
+                local_taps[channel * TAPS : (channel + 1) * TAPS]
+            )
+        mapped_weights[leg] = floats([x for taps in full_rows for x in taps])
     starts = {}
     anchor, saved = bytearray(), bytearray()
     for leg, (_, old, new, _, _) in streams.items():
@@ -126,7 +146,7 @@ def fixture(name, rows, position, widths, baseline):
     buffers = {key: f"tensor<{len(value)}xi8>" for key, value in fixed.items()}
     for leg, width in widths.items():
         weight = "weights_" + leg
-        fixed[weight] = streams[leg][0]
+        fixed[weight] = mapped_weights[leg]
         buffers[weight] = f"tensor<{len(fixed[weight])}xi8>"
         buffers["input_" + leg] = f"tensor<{rows * width}xf32>"
         buffers["output_" + leg] = f"tensor<{rows * width}xf32>"
@@ -154,11 +174,17 @@ def fixture(name, rows, position, widths, baseline):
             "  %zero = index.constant 0 : offset",
         ]
         for leg, width in widths.items():
+            weight_channels, full_group, local_group, head_base = mapping[leg]
             lines.extend(
                 [
                     f"  %width_{leg} = index.constant {width} : index",
                     f"  %origin_{leg} = index.constant {starts[leg]} : offset",
-                    f"  kernel.launch @{kernel}[%width_{leg}, %one, %tokens](%tokens, %width_{leg}, %origin_{leg}, %zero, %epoch, %rows, %input_{leg}, %weights_{leg}, %state, %output_{leg}) : [index, index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)",
+                    f"  %weight_channels_{leg} = index.constant {weight_channels} : index",
+                    f"  %full_group_{leg} = index.constant {full_group} : index",
+                    f"  %local_group_{leg} = index.constant {local_group} : index",
+                    f"  %head_base_{leg} = index.constant {head_base} : index",
+                    f"  %weight_origin_identity_{leg} = index.constant 0 : offset",
+                    f"  kernel.launch @{kernel}[%width_{leg}, %one, %tokens](%tokens, %width_{leg}, %origin_{leg}, %weight_origin_identity_{leg}, %weight_channels_{leg}, %full_group_{leg}, %local_group_{leg}, %head_base_{leg}, %epoch, %rows, %input_{leg}, %weights_{leg}, %state, %output_{leg}) : [index, index, index](index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)",
                 ]
             )
         return "\n".join([*lines, "  command.return", "}"])
@@ -206,7 +232,7 @@ def main():
     lines = [
         "// Copyright 2026 AMD ROCm™ Software\n// SPDX-License-Identifier: MIT",
         *(
-            f"kernel.decl @{kernel}(%channels: index, %spans: index, %tokens: index) launch(%tokens: index, %columns: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer)"
+            f"kernel.decl @{kernel}(%channels: index, %spans: index, %tokens: index) launch(%tokens: index, %columns: index, %layer: offset, %weight_origin: offset, %weight_channels: index, %full_group: index, %local_group: index, %head_base: index, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer)"
             for kernel in kernels
         ),
         *(
@@ -215,6 +241,14 @@ def main():
             for mode, position in (("fresh", 0), ("continuation", 2048))
         ),
         fixture("partial_tile", 1, 2048, {"q": 65, "k": 129, "v": 67}, baseline),
+        fixture(
+            "mapped_rank",
+            4,
+            16,
+            {"q": 3, "k": 6, "v": 6},
+            baseline,
+            {"q": (6, 6, 3, 3), "k": (12, 4, 2, 2), "v": (12, 4, 2, 2)},
+        ),
     ]
     output.write_text("\n\n".join(lines) + "\n")
 
