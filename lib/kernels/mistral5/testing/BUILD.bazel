@@ -1,7 +1,52 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
 
+load("@rules_python//python:defs.bzl", "py_test")
+load("//build_tools:loom_merge.bzl", "loom_merge")
+
+package(default_visibility = ["//visibility:public"])
+
 exports_files(
     ["oracle.py"],
     visibility = ["//lib/programs/mistral5/testing:__pkg__"],
+)
+
+genrule(
+    name = "sparse_witness_fixture",
+    testonly = True,
+    srcs = ["sparse_witnesses.py"],
+    outs = ["sparse_witnesses_fixture.loom"],
+    cmd = "$(LOOM_PORT_PYTHON) $(location sparse_witnesses.py) $@",
+)
+
+loom_merge(
+    name = "sparse_witnesses",
+    testonly = True,
+    srcs = [
+        ":sparse_witness_fixture",
+        "//lib/programs/mistral5:sparse_attention_sources",
+        "//lib/platforms/amdgpu/gfx908:targets.loom",
+    ],
+    output_format = "text",
+)
+
+py_test(
+    name = "gfx908_sparse_witnesses_test",
+    size = "medium",
+    srcs = ["gfx908_sparse_witnesses_test.py"],
+    args = [
+        "$(rootpath @hrx_system//loom/src/loom/tools/loom-test)",
+        "$(rootpath :sparse_witnesses)",
+    ],
+    data = [
+        "@hrx_system//loom/src/loom/tools/loom-test",
+        ":sparse_witnesses",
+    ],
+    main = "gfx908_sparse_witnesses_test.py",
+    tags = [
+        "amdgpu",
+        "gfx908",
+        "gpu",
+        "resources:gpu:1",
+    ],
 )
