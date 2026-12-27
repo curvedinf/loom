@@ -86,6 +86,25 @@ _MMA_WAVE64_SOURCES = [
     ]
 ]
 
+[
+    genrule(
+        name = "tail_" + mode + "_fixture",
+        testonly = True,
+        srcs = [
+            "tail_fixtures.py",
+            "//lib/programs/projection/testing/matrix:scenario_helpers",
+        ],
+        outs = ["tail_" + mode + "_checks.loom"],
+        cmd = "$(LOOM_PORT_PYTHON) $(location tail_fixtures.py) $(locations //lib/programs/projection/testing/matrix:scenario_helpers) %s $@" % mode,
+    )
+    for mode in [
+        "gdp",
+        "wide",
+        "head",
+        "ln",
+    ]
+]
+
 genrule(
     name = "gemv_q8_fixtures",
     testonly = True,
@@ -173,11 +192,84 @@ genrule(
     )
     for name, expected in [
         ("projection", 102),
-        ("routing", 6),
+        ("routing", 8),
         ("expert", 16),
         ("projection_mma", 27),
     ]
     for form in [
         "bc",
     ]
+]
+
+_TAIL_WITNESSES = [
+    (
+        "tail_gdp",
+        ":tail_gdp_checks.loom",
+        "//lib/programs/mistral5:gdp_sources",
+        2,
+    ),
+    (
+        "tail_wide",
+        ":tail_wide_checks.loom",
+        "//lib/programs/mistral5:wide_residual_sources",
+        2,
+    ),
+    (
+        "tail_head",
+        ":tail_head_checks.loom",
+        [
+            "//lib/platforms/portable/projection:wide_head.loom",
+            "//lib/platforms/portable/projection:vec_decode.loom",
+            "//lib/kernels/projection:q8_values.loom",
+            "//lib/kernels/projection:storage_geometry.loom",
+            "//lib/kernels/quantization:q8_1_x4.loom",
+        ],
+        2,
+    ),
+    (
+        "tail_ln",
+        ":tail_ln_checks.loom",
+        "//lib/programs/mistral5:sparse_attention_sources",
+        2,
+    ),
+    (
+        "tail_conv",
+        "//lib/kernels/mistral5/gdp/testing:convolution_fixture",
+        "//lib/programs/mistral5:gdp_sources",
+        5,
+    ),
+]
+
+[
+    loom_merge(
+        name = name + "_checks_bc",
+        testonly = True,
+        srcs = [fixture] + (sources if type(sources) == "list" else [sources]) + [_TARGETS],
+    )
+    for name, fixture, sources, _ in _TAIL_WITNESSES
+]
+
+[
+    py_test(
+        name = name + "_bc_test",
+        size = "medium",
+        srcs = ["wave64_test.py"],
+        args = [
+            "$(rootpath %s)" % _LOOM_TEST,
+            "$(rootpath :%s_checks_bc)" % name,
+            str(expected),
+        ],
+        data = [
+            _LOOM_TEST,
+            ":%s_checks_bc" % name,
+        ],
+        main = "wave64_test.py",
+        tags = [
+            "amdgpu",
+            "gfx908",
+            "gpu",
+            "resources:gpu:1",
+        ],
+    )
+    for name, _, _, expected in _TAIL_WITNESSES
 ]

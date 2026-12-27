@@ -15,8 +15,11 @@ template.decl @llm.normalization.centered_row_topology(%threads: index, %subgrou
 
 kernel.def target(@llm.platform.target.wave32) @mistral5.index_layernorm(%grid_rows: index) {
   %one = index.constant 1 : index
-  %subgroup = target.subgroup.size : index
-  kernel.launch.config workgroups(%grid_rows, %one, %one) workgroup_size(%subgroup, %one, %one) : index
+  %eight = index.constant 8 : index
+  %wave = target.subgroup.size : index
+  %factor = index.min %wave, %eight : index
+  %threads = index.mul %wave, %factor : index
+  kernel.launch.config workgroups(%grid_rows, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%rows: index, %width: index, %control_origin: offset, %control: buffer, %input: buffer, %gamma: buffer, %bias: buffer, %output: buffer) {
   %row0 = kernel.workgroup.id<x> : index
   %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
@@ -29,12 +32,21 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.index_layernorm(%grid_r
   scf.if %valid {
     %epsilon = scalar.constant 9.9999999999999995e-07 : f32
     %yes = scalar.constant true : i1
-    template.apply<@llm.normalization.centered_row_topology>(%subgroup, %yes, %width, %rows, %row, %epsilon, %input, %gamma, %bias, %yes, %result_origin, %output) : (index, i1, index, index, index, f32, buffer, buffer, buffer, i1, offset, buffer)
+    %no = scalar.constant false : i1
+    %eight = index.constant 8 : index
+    %wave = target.subgroup.size : index
+    %factor = index.min %wave, %eight : index
+    %threads = index.mul %wave, %factor : index
+    template.apply<@llm.normalization.centered_row_topology>(%threads, %no, %width, %rows, %row, %epsilon, %input, %gamma, %bias, %yes, %result_origin, %output) : (index, i1, index, index, index, f32, buffer, buffer, buffer, i1, offset, buffer)
   } else {
     %lane = kernel.workitem.id<x> : index
     %fzero = scalar.constant 0.0 : f32
+    %eight = index.constant 8 : index
+    %wave = target.subgroup.size : index
+    %factor = index.min %wave, %eight : index
+    %threads = index.mul %wave, %factor : index
     %out = buffer.view %output[%result_origin] : buffer -> view<[%width]xf32>
-    scf.for %column = [%lane to %width step %subgroup] {
+    scf.for %column = [%lane to %width step %threads] {
       view.store %fzero, %out[%column] : f32, view<[%width]xf32>
     }
   }

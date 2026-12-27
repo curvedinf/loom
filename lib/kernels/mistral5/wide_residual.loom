@@ -367,10 +367,10 @@ func.def inline @llm.mistral5.wide_row_body(%rows: index, %width: index, %thread
 
 kernel.def @llm.mistral5.wide_row(%rows: index) {
   %one = index.constant 1 : index
-  %threads = index.constant 128 : index
+  %threads = index.constant 768 : index
   kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%rows: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer) {
-  %threads = index.constant 128 : index
+  %threads = index.constant 768 : index
   func.call @llm.mistral5.wide_row_body(%rows, %width, %threads, %mode, %encoding, %baked_read, %epsilon, %count, %update, %read_weights, %write_weights, %retention, %gamma, %state, %output) : (index, index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
@@ -382,5 +382,195 @@ kernel.def @llm.mistral5.wide_row_serial(%rows: index) {
 } launch(%rows: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer) {
   %threads = index.constant 1 : index
   func.call @llm.mistral5.wide_row_body(%rows, %width, %threads, %mode, %encoding, %baked_read, %epsilon, %count, %update, %read_weights, %write_weights, %retention, %gamma, %state, %output) : (index, index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Two normalized reads share one pass over the three residual streams.
+// Each output keeps the original per-element combination and reduction order.
+func.def inline @llm.mistral5.wide_row_pair_body(%rows: index, %width: index, %threads: index, %baked_read: i1, %epsilon: f32, %count: buffer, %read0: buffer, %read1: buffer, %gamma0: buffer, %gamma1: buffer, %state: buffer, %output0: buffer, %output1: buffer) {
+  %group = kernel.workgroup.id<x> : index
+  %row = index.assume %group [lt(%group, %rows)] : index
+  %unit = index.constant 1 : index
+  %single = index.cmp eq, %threads, %unit : index
+  %lane = scf.if %single -> (index) {
+    %start = index.constant 0 : index
+    scf.yield %start : index
+  } else {
+    %thread = kernel.workitem.id<x> : index
+    scf.yield %thread : index
+  }
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %origin = index.constant 0 : offset
+  %empty = scalar.constant 0.0 : f32
+  %remainder = index.rem %width, %four : index
+  %multiple = index.cmp eq, %remainder, %zero : index
+  %vectorized = scf.if %single -> (i1) {
+    %disabled = scalar.constant false : i1
+    scf.yield %disabled : i1
+  } else {
+    scf.yield %multiple : i1
+  }
+  %active = func.call @llm.decoder.active_row(%row, %rows, %count) : (index, index, buffer) -> (i1)
+  %streams = buffer.view %state[%origin] : buffer -> view<[%rows]x3x[%width]xf32>
+  %out0 = buffer.view %output0[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %out1 = buffer.view %output1[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %g0 = buffer.view %gamma0[%origin] : buffer -> view<[%width]xf32>
+  %g1 = buffer.view %gamma1[%origin] : buffer -> view<[%width]xf32>
+  scf.if %active {
+    %r00 = func.call @llm.mistral5.read_scale(%baked_read, %zero, %read0) : (i1, index, buffer) -> (f32)
+    %r01 = func.call @llm.mistral5.read_scale(%baked_read, %one, %read0) : (i1, index, buffer) -> (f32)
+    %r02 = func.call @llm.mistral5.read_scale(%baked_read, %two, %read0) : (i1, index, buffer) -> (f32)
+    %r10 = func.call @llm.mistral5.read_scale(%baked_read, %zero, %read1) : (i1, index, buffer) -> (f32)
+    %r11 = func.call @llm.mistral5.read_scale(%baked_read, %one, %read1) : (i1, index, buffer) -> (f32)
+    %r12 = func.call @llm.mistral5.read_scale(%baked_read, %two, %read1) : (i1, index, buffer) -> (f32)
+    %sum0, %sum1 = scf.if %vectorized -> (f32, f32) {
+      %column0 = index.mul %lane, %four : index
+      %step = index.mul %threads, %four : index
+      %s00 = vector.splat %r00 : vector<4xf32>
+      %s01 = vector.splat %r01 : vector<4xf32>
+      %s02 = vector.splat %r02 : vector<4xf32>
+      %s10 = vector.splat %r10 : vector<4xf32>
+      %s11 = vector.splat %r11 : vector<4xf32>
+      %s12 = vector.splat %r12 : vector<4xf32>
+      %acc0, %acc1 = scf.for %column = [%column0 to %width step %step](%a0 = %empty : f32, %a1 = %empty : f32) -> (f32, f32) {
+        %v0 = vector.load %streams[%row, %zero, %column] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+        %v1 = vector.load %streams[%row, %one, %column] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+        %v2 = vector.load %streams[%row, %two, %column] : view<[%rows]x3x[%width]xf32> -> vector<4xf32>
+        %p00 = vector.mulf %s00, %v0 : vector<4xf32>
+        %p01 = vector.mulf %s01, %v1 : vector<4xf32>
+        %p02 = vector.mulf %s02, %v2 : vector<4xf32>
+        %a00 = vector.addf %p00, %p01 : vector<4xf32>
+        %c0 = vector.addf %a00, %p02 : vector<4xf32>
+        %p10 = vector.mulf %s10, %v0 : vector<4xf32>
+        %p11 = vector.mulf %s11, %v1 : vector<4xf32>
+        %p12 = vector.mulf %s12, %v2 : vector<4xf32>
+        %a10 = vector.addf %p10, %p11 : vector<4xf32>
+        %c1 = vector.addf %a10, %p12 : vector<4xf32>
+        vector.store %c0, %out0[%row, %column] : vector<4xf32>, view<[%rows]x[%width]xf32>
+        vector.store %c1, %out1[%row, %column] : vector<4xf32>, view<[%rows]x[%width]xf32>
+        %q0 = vector.mulf %c0, %c0 : vector<4xf32>
+        %q1 = vector.mulf %c1, %c1 : vector<4xf32>
+        %ps0 = vector.reduce<addf> %q0, %empty : vector<4xf32>, f32
+        %ps1 = vector.reduce<addf> %q1, %empty : vector<4xf32>, f32
+        %n0 = scalar.addf %a0, %ps0 : f32
+        %n1 = scalar.addf %a1, %ps1 : f32
+        scf.yield %n0, %n1 : f32, f32
+      }
+      scf.yield %acc0, %acc1 : f32, f32
+    } else {
+      %acc0, %acc1 = scf.for %column = [%lane to %width step %threads](%a0 = %empty : f32, %a1 = %empty : f32) -> (f32, f32) {
+        %v0 = view.load %streams[%row, %zero, %column] : view<[%rows]x3x[%width]xf32> -> f32
+        %v1 = view.load %streams[%row, %one, %column] : view<[%rows]x3x[%width]xf32> -> f32
+        %v2 = view.load %streams[%row, %two, %column] : view<[%rows]x3x[%width]xf32> -> f32
+        %p00 = scalar.mulf %r00, %v0 : f32
+        %p01 = scalar.mulf %r01, %v1 : f32
+        %p02 = scalar.mulf %r02, %v2 : f32
+        %a00 = scalar.addf %p00, %p01 : f32
+        %c0 = scalar.addf %a00, %p02 : f32
+        %p10 = scalar.mulf %r10, %v0 : f32
+        %p11 = scalar.mulf %r11, %v1 : f32
+        %p12 = scalar.mulf %r12, %v2 : f32
+        %a10 = scalar.addf %p10, %p11 : f32
+        %c1 = scalar.addf %a10, %p12 : f32
+        view.store %c0, %out0[%row, %column] : f32, view<[%rows]x[%width]xf32>
+        view.store %c1, %out1[%row, %column] : f32, view<[%rows]x[%width]xf32>
+        %q0 = scalar.mulf %c0, %c0 : f32
+        %q1 = scalar.mulf %c1, %c1 : f32
+        %n0 = scalar.addf %a0, %q0 : f32
+        %n1 = scalar.addf %a1, %q1 : f32
+        scf.yield %n0, %n1 : f32, f32
+      }
+      scf.yield %acc0, %acc1 : f32, f32
+    }
+    %total0 = scf.if %single -> (f32) {
+      scf.yield %sum0 : f32
+    } else {
+      %reduced = kernel.workgroup.reduce<addf> %sum0 : f32
+      scf.yield %reduced : f32
+    }
+    %total1 = scf.if %single -> (f32) {
+      scf.yield %sum1 : f32
+    } else {
+      %reduced = kernel.workgroup.reduce<addf> %sum1 : f32
+      scf.yield %reduced : f32
+    }
+    %width_word = index.cast %width : index to i32
+    %divisor = scalar.uitofp %width_word : i32 to f32
+    %mean0 = scalar.divf %total0, %divisor : f32
+    %biased0 = scalar.addf %mean0, %epsilon : f32
+    %inverse0 = scalar.rsqrtf<afn> %biased0 : f32
+    %mean1 = scalar.divf %total1, %divisor : f32
+    %biased1 = scalar.addf %mean1, %epsilon : f32
+    %inverse1 = scalar.rsqrtf<afn> %biased1 : f32
+    scf.if %vectorized {
+      %column0 = index.mul %lane, %four : index
+      %step = index.mul %threads, %four : index
+      %inv0 = vector.splat %inverse0 : vector<4xf32>
+      %inv1 = vector.splat %inverse1 : vector<4xf32>
+      scf.for %column = [%column0 to %width step %step] {
+        %x0 = vector.load %out0[%row, %column] : view<[%rows]x[%width]xf32> -> vector<4xf32>
+        %w0 = vector.load %g0[%column] : view<[%width]xf32> -> vector<4xf32>
+        %u0 = vector.mulf %x0, %inv0 : vector<4xf32>
+        %y0 = vector.mulf %u0, %w0 : vector<4xf32>
+        vector.store %y0, %out0[%row, %column] : vector<4xf32>, view<[%rows]x[%width]xf32>
+        %x1 = vector.load %out1[%row, %column] : view<[%rows]x[%width]xf32> -> vector<4xf32>
+        %w1 = vector.load %g1[%column] : view<[%width]xf32> -> vector<4xf32>
+        %u1 = vector.mulf %x1, %inv1 : vector<4xf32>
+        %y1 = vector.mulf %u1, %w1 : vector<4xf32>
+        vector.store %y1, %out1[%row, %column] : vector<4xf32>, view<[%rows]x[%width]xf32>
+      }
+    } else {
+      scf.for %column = [%lane to %width step %threads] {
+        %x0 = view.load %out0[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+        %w0 = view.load %g0[%column] : view<[%width]xf32> -> f32
+        %u0 = scalar.mulf %x0, %inverse0 : f32
+        %y0 = scalar.mulf %u0, %w0 : f32
+        view.store %y0, %out0[%row, %column] : f32, view<[%rows]x[%width]xf32>
+        %x1 = view.load %out1[%row, %column] : view<[%rows]x[%width]xf32> -> f32
+        %w1 = view.load %g1[%column] : view<[%width]xf32> -> f32
+        %u1 = scalar.mulf %x1, %inverse1 : f32
+        %y1 = scalar.mulf %u1, %w1 : f32
+        view.store %y1, %out1[%row, %column] : f32, view<[%rows]x[%width]xf32>
+      }
+    }
+  } else {
+    scf.if %vectorized {
+      %column0 = index.mul %lane, %four : index
+      %step = index.mul %threads, %four : index
+      %zeros = vector.splatf 0.0 : vector<4xf32>
+      scf.for %column = [%column0 to %width step %step] {
+        vector.store %zeros, %out0[%row, %column] : vector<4xf32>, view<[%rows]x[%width]xf32>
+        vector.store %zeros, %out1[%row, %column] : vector<4xf32>, view<[%rows]x[%width]xf32>
+      }
+    } else {
+      scf.for %column = [%lane to %width step %threads] {
+        view.store %empty, %out0[%row, %column] : f32, view<[%rows]x[%width]xf32>
+        view.store %empty, %out1[%row, %column] : f32, view<[%rows]x[%width]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+kernel.def @llm.mistral5.wide_row_pair(%rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 768 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %baked_read: i1, %epsilon: f32, %count: buffer, %read0: buffer, %read1: buffer, %gamma0: buffer, %gamma1: buffer, %state: buffer, %output0: buffer, %output1: buffer) {
+  %threads = index.constant 768 : index
+  func.call @llm.mistral5.wide_row_pair_body(%rows, %width, %threads, %baked_read, %epsilon, %count, %read0, %read1, %gamma0, %gamma1, %state, %output0, %output1) : (index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @llm.mistral5.wide_row_pair_serial(%rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 1 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %width: index, %baked_read: i1, %epsilon: f32, %count: buffer, %read0: buffer, %read1: buffer, %gamma0: buffer, %gamma1: buffer, %state: buffer, %output0: buffer, %output1: buffer) {
+  %threads = index.constant 1 : index
+  func.call @llm.mistral5.wide_row_pair_body(%rows, %width, %threads, %baked_read, %epsilon, %count, %read0, %read1, %gamma0, %gamma1, %state, %output0, %output1) : (index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }

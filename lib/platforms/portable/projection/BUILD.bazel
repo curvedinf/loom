@@ -87,6 +87,7 @@ exports_files(
         "qkv_decode.loom",
         "small_batch.loom",
         "vec_decode.loom",
+        "wide_head.loom",
     ],
     visibility = [
         "//lib/platforms/portable/testing:__pkg__",

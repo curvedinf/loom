@@ -68,7 +68,9 @@ def selection(logits, bias, topk, scale, groups=0, selected=0):
                 eligible.extend(range(group * width, (group + 1) * width))
         if selected < groups:
             ordered_groups = sorted(range(groups), key=lambda g: (-totals[g], g))
-            margin = abs(totals[ordered_groups[selected - 1]] - totals[ordered_groups[selected]])
+            margin = abs(
+                totals[ordered_groups[selected - 1]] - totals[ordered_groups[selected]]
+            )
             assert margin > 1e-3, ("group margin", margin, totals)
     else:
         eligible = list(range(experts))
@@ -78,9 +80,7 @@ def selection(logits, bias, topk, scale, groups=0, selected=0):
         margin = scores[ids[-1]] - scores[ordered[topk]]
         assert margin > 1e-3, ("expert margin", margin, ids, ordered[topk])
     if topk > 1:
-        assert min(
-            scores[ids[i]] - scores[ids[i + 1]] for i in range(topk - 1)
-        ) > 1e-4
+        assert min(scores[ids[i]] - scores[ids[i + 1]] for i in range(topk - 1)) > 1e-4
     total = 0.0
     for expert in ids:
         total = f32(total + probabilities[expert])
@@ -96,8 +96,7 @@ def routing_file(prep):
     tokens, experts, width, topk, groups, selected = 1, 256, 512, 8, 8, 4
     scale = f32(3.0)
     inputs = [
-        [f32((((k * 3) % 11) - 5) / 8.0) for k in range(width)]
-        for _ in range(tokens)
+        [f32((((k * 3) % 11) - 5) / 8.0) for k in range(width)] for _ in range(tokens)
     ]
     router = [
         [f32((((k * 7 + e * 5) % 13) - 6) / 8.0) for k in range(width)]
@@ -203,6 +202,127 @@ def routing_file(prep):
                 "weights": prep.bytes_of([v for row in wide_weights for v in row], "f"),
             },
             wide_command,
+            approximate=("weights",),
+            tolerances={"weights": (2e-4, 5e-4)},
+        )
+    )
+    # Un-grouped production wide routing: exercises the split-K singleton
+    # projection and packed-key selection path with independent F64 goldens.
+    tokens, experts, width, topk = 1, 512, 512, 10
+    scale = f32(3.16)
+    inputs = [
+        [f32((((k * 5) % 17) - 8) / 32.0) for k in range(width)] for _ in range(tokens)
+    ]
+    router = [
+        [f32((((k * 7 + e * 3) % 23) - 11) / 32.0) for k in range(width)]
+        for e in range(experts)
+    ]
+    bias = [f32((((e * 37) % 512) - 256) / 64.0) for e in range(experts)]
+    logits = [
+        [f32(sum(x[k] * router[e][k] for k in range(width))) for e in range(experts)]
+        for x in inputs
+    ]
+    ids, weights = selection(logits[0], bias, topk, scale)
+    command = f"""  %tokens = index.constant 1 : index
+  %experts = index.constant {experts} : index
+  %width = index.constant {width} : index
+  %top = index.constant {topk} : index
+  %scale = scalar.constant 3.1600000000000001 : f32
+  %biased = scalar.constant true : i1
+  %softmax = scalar.constant false : i1
+  %normalization = index.constant 0 : index
+  %groups = index.constant 0 : index
+  %selected = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %input_view = buffer.view %input[%origin] : buffer -> view<1x512xf32>
+  %router_view = buffer.view %router[%origin] : buffer -> view<512x512xf32>
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %bias_view = buffer.view %bias[%origin] : buffer -> view<512xf32>
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<1x{topk}xi32>
+  %weights_view = buffer.view %weights[%origin] : buffer -> view<1x{topk}xf32>
+  template.apply<@llm.routing.wide_topk>(%tokens, %experts, %width, %top, %scale, %biased, %softmax, %normalization, %groups, %selected, %input_view, %router_view, %count_view, %bias_view, %ids_view, %weights_view) : (index, index, index, index, f32, i1, i1, index, index, index, view<1x512xf32>, view<512x512xf32>, view<3xi32>, view<512xf32>, view<1x{topk}xi32>, view<1x{topk}xf32>)
+"""
+    lines.append(
+        prep.scenario(
+            "gfx908.routing_wide_ungrouped",
+            [
+                ("input", "f32", tokens * width, -777.0),
+                ("router", "f32", experts * width, -777.0),
+                ("bias", "f32", experts, -777.0),
+                ("count", "i32", 3, -99),
+                ("ids", "i32", tokens * topk, -99),
+                ("weights", "f32", tokens * topk, -777.0),
+            ],
+            {
+                "input": prep.bytes_of([v for row in inputs for v in row], "f"),
+                "router": prep.bytes_of([v for row in router for v in row], "f"),
+                "bias": prep.bytes_of(bias, "f"),
+                "count": prep.bytes_of([1, 0, 0], "i"),
+            },
+            {
+                "ids": prep.bytes_of(ids, "i"),
+                "weights": prep.bytes_of(weights, "f"),
+            },
+            command,
+            approximate=("weights",),
+            tolerances={"weights": (2e-4, 5e-4)},
+        )
+    )
+
+    # Direct selection with exact score ties verifies deterministic lower-id
+    # ordering and round-ordered weight accumulation.
+    lines.append(
+        "kernel.decl @llm.routing.select_wide_singleton_logits() "
+        "launch(%experts_arg: index, %top_arg: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %selected: index, %logits: buffer, %count: buffer, %bias: buffer, %ids: buffer, %weights: buffer)\n"
+    )
+    tie_experts, tie_topk = 512, 10
+    tie_scale = f32(1.5)
+    tie_logits = [f32((((e * 17) % 41) - 20) / 8.0) for e in range(tie_experts)]
+    tie_bias = [f32((((e * 5) % 13) - 6) / 8.0) for e in range(tie_experts)]
+    # Force exact ties at the top and one shared pair deeper in the ordering.
+    tie_logits[400] = tie_logits[5]
+    tie_bias[400] = tie_bias[5]
+    tie_logits[17] = tie_logits[290]
+    tie_bias[17] = tie_bias[290]
+    tie_probs = [sigmoid(value) for value in tie_logits]
+    tie_scores = [f32(p + b) for p, b in zip(tie_probs, tie_bias)]
+    tie_order = sorted(range(tie_experts), key=lambda e: (-tie_scores[e], e))
+    tie_ids = tie_order[:tie_topk]
+    tie_total = 0.0
+    for e in tie_ids:
+        tie_total = f32(tie_total + tie_probs[e])
+    tie_denom = max(tie_total, 6.103515625e-05)
+    tie_weights = [f32(f32(tie_probs[e] / tie_denom) * tie_scale) for e in tie_ids]
+    tie_command = """  %experts = index.constant 512 : index
+  %top = index.constant 10 : index
+  %scale = scalar.constant 1.5 : f32
+  %biased = scalar.constant true : i1
+  %softmax = scalar.constant false : i1
+  %normalization = index.constant 0 : index
+  %groups = index.constant 0 : index
+  %selected = index.constant 0 : index
+  kernel.launch @llm.routing.select_wide_singleton_logits(%experts, %top, %scale, %biased, %softmax, %normalization, %groups, %selected, %logits, %count, %bias, %ids, %weights) : (index, index, f32, i1, i1, index, index, index, buffer, buffer, buffer, buffer, buffer)
+"""
+    lines.append(
+        prep.scenario(
+            "gfx908.routing_wide_ties",
+            [
+                ("logits", "f32", tie_experts, -777.0),
+                ("bias", "f32", tie_experts, -777.0),
+                ("count", "i32", 3, -99),
+                ("ids", "i32", tie_topk, -99),
+                ("weights", "f32", tie_topk, -777.0),
+            ],
+            {
+                "logits": prep.bytes_of(tie_logits, "f"),
+                "bias": prep.bytes_of(tie_bias, "f"),
+                "count": prep.bytes_of([1, 0, 0], "i"),
+            },
+            {
+                "ids": prep.bytes_of(tie_ids, "i"),
+                "weights": prep.bytes_of(tie_weights, "f"),
+            },
+            tie_command,
             approximate=("weights",),
             tolerances={"weights": (2e-4, 5e-4)},
         )
@@ -338,7 +458,9 @@ def order_sensitive(input_words, router_words, width):
                 partial = f32(partial + f32(inputs[k] * router[k]))
         partials.append(partial)
     while len(partials) > 1:
-        partials = [f32(partials[i] + partials[i + 1]) for i in range(0, len(partials), 2)]
+        partials = [
+            f32(partials[i] + partials[i + 1]) for i in range(0, len(partials), 2)
+        ]
     return sequential != partials[0]
 
 
@@ -360,8 +482,7 @@ def wide_projection_checks(prep):
     # order.
     tokens, experts, width = 4, 512, 3072
     inputs = [
-        [f32((((k * 3) % 11) - 5) / 8.0) for k in range(width)]
-        for _ in range(tokens)
+        [f32((((k * 3) % 11) - 5) / 8.0) for k in range(width)] for _ in range(tokens)
     ]
     router = [
         [f32((((k * 7 + e * 5) % 13) - 6) / 8.0) for k in range(width)]
@@ -439,9 +560,7 @@ def mxfp4_row(width, channel, operand):
     wire, values = bytearray(), []
     for block in range(width // 32):
         exponent = 116 + (block + operand) % 3
-        codes = [
-            (i * 3 + block + channel * 5 + operand) % 16 for i in range(32)
-        ]
+        codes = [(i * 3 + block + channel * 5 + operand) % 16 for i in range(32)]
         wire.append(exponent)
         wire.extend(codes[i] | (codes[i + 16] << 4) for i in range(16))
         values.extend(table[q] * 2.0 ** (exponent - 128) for q in codes)
@@ -543,7 +662,9 @@ def experts_file(prep):
         for column in range(N):
             acc = 0.0
             for k in range(K):
-                acc = f32(acc + f32(f32(wave_inputs[src][k]) * f32(gate_columns[column][k])))
+                acc = f32(
+                    acc + f32(f32(wave_inputs[src][k]) * f32(gate_columns[column][k]))
+                )
             wave_output.append(f32(acc * inverse))
     wave_command = f"""  %G = index.constant {G} : index
   %M = index.constant {M_wave} : index
@@ -609,8 +730,16 @@ def experts_file(prep):
     assignments = C_latent * T_latent
     forward = [5, 17, 63, 0, -1, 30]
     forward_left = forward[:assignments]
-    weights = [(row * 7 + slot + 1) / 32.0 for row in range(C_latent) for slot in range(T_latent)]
-    grouped = [((row * 13 + ch * 3) % 29 - 14) / 8.0 for row in range(G_latent) for ch in range(L_latent)]
+    weights = [
+        (row * 7 + slot + 1) / 32.0
+        for row in range(C_latent)
+        for slot in range(T_latent)
+    ]
+    grouped = [
+        ((row * 13 + ch * 3) % 29 - 14) / 8.0
+        for row in range(G_latent)
+        for ch in range(L_latent)
+    ]
     latent_output = []
     for row in range(C_latent):
         for ch in range(L_latent):
@@ -621,7 +750,9 @@ def experts_file(prep):
             for slot in range(T_latent):
                 group = forward_left[row * T_latent + slot]
                 if 0 <= group < G_latent:
-                    acc += (weights[row * T_latent + slot] * grouped[group * L_latent + ch])
+                    acc += (
+                        weights[row * T_latent + slot] * grouped[group * L_latent + ch]
+                    )
             latent_output.append(f32(acc))
     lines.insert(
         0,
@@ -723,20 +854,53 @@ def experts_file(prep):
     # Greedy MTP/speculative acceptance-vector execution scenario.
     mtp_rows, mtp_candidates = 3, 4
     mtp_target = [
-        10, 20, 99, 41, 99,
-        9, 2, 3, 4, 5,
-        7, 8, 9, 10, 11,
+        10,
+        20,
+        99,
+        41,
+        99,
+        9,
+        2,
+        3,
+        4,
+        5,
+        7,
+        8,
+        9,
+        10,
+        11,
     ]
     mtp_drafts = [
-        10, 20, 30, 40,
-        1, 2, 3, 4,
-        7, 8, 9, 10,
+        10,
+        20,
+        30,
+        40,
+        1,
+        2,
+        3,
+        4,
+        7,
+        8,
+        9,
+        10,
     ]
     mtp_counts = [2, 0, 4]
     mtp_tokens = [
-        10, 20, 99, -99, -99,
-        9, -99, -99, -99, -99,
-        7, 8, 9, 10, 11,
+        10,
+        20,
+        99,
+        -99,
+        -99,
+        9,
+        -99,
+        -99,
+        -99,
+        -99,
+        7,
+        8,
+        9,
+        10,
+        11,
     ]
     mtp_offsets = [0, 5, 10]
     lines.insert(
@@ -843,7 +1007,12 @@ def experts_file(prep):
     committed = words(48, -4)
     committed[6], committed[7], committed[8] = 7, 8, 9
     local_rows = words(128, -9)
-    local_rows[16], local_rows[18], local_rows[20], local_rows[22] = 1000, 2000, 3000, 17
+    local_rows[16], local_rows[18], local_rows[20], local_rows[22] = (
+        1000,
+        2000,
+        3000,
+        17,
+    )
     local_rows[17] = local_rows[19] = local_rows[21] = local_rows[23] = 0
     seq_ids = words(16, -9)
     seq_ids[0], seq_ids[1], seq_ids[2], seq_ids[3] = 42, 7, 8, 9
@@ -1028,7 +1197,9 @@ def experts_file(prep):
     span1_local_rows = words(128, -9)
     span1_local_rows[24], span1_local_rows[26] = 1000, 2000
     span1_local_rows[28], span1_local_rows[30] = 3000, 9
-    span1_local_rows[25] = span1_local_rows[27] = span1_local_rows[29] = span1_local_rows[31] = 0
+    span1_local_rows[25] = span1_local_rows[27] = span1_local_rows[29] = (
+        span1_local_rows[31]
+    ) = 0
     span1_seq_ids = words(16, -9)
     span1_seq_ids[0], span1_seq_ids[1], span1_seq_ids[2], span1_seq_ids[3] = 55, 7, 8, 9
     span1_verify_meta = [4, 1, 1, 4, 9, 0, 3, -1, 0, 0, 0, 0, 0, 0, 0, 0]

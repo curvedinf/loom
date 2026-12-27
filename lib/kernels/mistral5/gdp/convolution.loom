@@ -1,6 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+target.decl @llm.platform.target.wave32
+
 func.decl pure @llm.portable.recurrent.conv4(%x0: f32, %x1: f32, %x2: f32, %x3: f32, %w0: f32, %w1: f32, %w2: f32, %w3: f32) -> (f32)
 
 func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
@@ -77,20 +79,128 @@ kernel.def @llm.mistral5.gdp.convolution(%channels: index, %spans: index) {
   kernel.return
 }
 
-// Adjacent lanes own adjacent channels so token loads and stores coalesce.
-kernel.def @llm.mistral5.gdp.convolution_tiled(%channels: index, %spans: index) {
+// The raw BF16 bits for a position in the span history or a prior input.
+func.def inline @llm.mistral5.gdp.conv_prior_bits(%tokens: index, %channels: index, %begin: index, %channel: index, %rel: index, %fresh: i1, %src: view<[%channels]x3xi16>, %input: view<[%tokens]x[%channels]xf32>) -> (i16) {
+  %three = index.constant 3 : index
+  %zero16 = scalar.constant 0 : i16
+  %before = index.cmp ult, %rel, %three : index
+  %bits = scf.if %before -> (i16) {
+    %slot = index.assume %rel [ge(%rel, 0), lt(%rel, %three)] : index
+    %value = scf.if %fresh -> (i16) {
+      scf.yield %zero16 : i16
+    } else {
+      %loaded = view.load %src[%channel, %slot] : view<[%channels]x3xi16> -> i16
+      scf.yield %loaded : i16
+    }
+    scf.yield %value : i16
+  } else {
+    %delta = index.sub %rel, %three : index
+    %at0 = index.add %begin, %delta : index
+    %at = index.assume %at0 [ge(%at0, 0), lt(%at0, %tokens)] : index
+    %raw = view.load %input[%at, %channel] : view<[%tokens]x[%channels]xf32> -> f32
+    %encoded = func.call @llm.portable.recurrent.encode_bf16(%raw) : (f32) -> (i16)
+    scf.yield %encoded : i16
+  }
+  func.return %bits : i16
+}
+
+// One workgroup owns one channel group and one tile of up to 16 tokens. The
+// first workgroup token may begin before the span, so its initial history is
+// loaded from state; the final tile writes the span's last three raw values.
+func.def inline @llm.mistral5.gdp.convolve_tile(%tokens: index, %channels: index, %channel_id: index, %span: index, %tile: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer) {
+  %span_active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
+  %valid = index.cmp ult, %channel_id, %channels : index
+  %active = scalar.andi %span_active, %valid : i1
+  scf.if %active {
+    %begin, %end, %read, %write, %fresh = func.call @llm.mistral5.gdp.span(%epoch, %rows, %span, %layer) : (buffer, buffer, index, offset) -> (index, index, offset, offset, i1)
+    %nonempty = index.cmp ult, %begin, %end : index
+    scf.if %nonempty {
+      %channel = index.assume %channel_id [lt(%channel_id, %channels)] : index
+      %zero = index.constant 0 : index
+      %one = index.constant 1 : index
+      %two = index.constant 2 : index
+      %three = index.constant 3 : index
+      %four = index.constant 4 : index
+      %sixteen = index.constant 16 : index
+      %origin = index.constant 0 : offset
+      %in = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%channels]xf32>
+      %out = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%channels]xf32>
+      %w = buffer.view %weights[%weight_origin] : buffer -> view<[%channels]x4xf32>
+      %src = buffer.view %state[%read] : buffer -> view<[%channels]x3xi16>
+      %dst = buffer.view %state[%write] : buffer -> view<[%channels]x3xi16>
+      %tile_start0 = index.mul %tile, %sixteen : index
+      %tile_start = index.assume %tile_start0 [ge(%tile_start0, 0), lt(%tile_start0, %tokens)] : index
+      %tile_next = index.add %tile_start, %sixteen : index
+      %tile_end = index.min %tile_next, %tokens : index
+      %after_begin = index.cmp ugt, %begin, %tile_start : index
+      %start_raw = scf.select %after_begin, %begin, %tile_start : index
+      %before_end = index.cmp ult, %end, %tile_end : index
+      %stop_raw = scf.select %before_end, %end, %tile_end : index
+      %live = index.cmp ult, %start_raw, %stop_raw : index
+      scf.if %live {
+        %start = index.assume %start_raw [lt(%start_raw, %tokens)] : index
+        %stop = index.assume %stop_raw [le(%stop_raw, %tokens)] : index
+        %d = index.sub %start, %begin : index
+        %r0 = func.call @llm.mistral5.gdp.conv_prior_bits(%tokens, %channels, %begin, %channel, %d, %fresh, %src, %in) : (index, index, index, index, index, i1, view<[%channels]x3xi16>, view<[%tokens]x[%channels]xf32>) -> (i16)
+        %d1 = index.add %d, %one : index
+        %r1 = func.call @llm.mistral5.gdp.conv_prior_bits(%tokens, %channels, %begin, %channel, %d1, %fresh, %src, %in) : (index, index, index, index, index, i1, view<[%channels]x3xi16>, view<[%tokens]x[%channels]xf32>) -> (i16)
+        %d2 = index.add %d, %two : index
+        %r2 = func.call @llm.mistral5.gdp.conv_prior_bits(%tokens, %channels, %begin, %channel, %d2, %fresh, %src, %in) : (index, index, index, index, index, i1, view<[%channels]x3xi16>, view<[%tokens]x[%channels]xf32>) -> (i16)
+        %w0 = view.load %w[%channel, 0] : view<[%channels]x4xf32> -> f32
+        %w1 = view.load %w[%channel, 1] : view<[%channels]x4xf32> -> f32
+        %w2 = view.load %w[%channel, 2] : view<[%channels]x4xf32> -> f32
+        %w3 = view.load %w[%channel, 3] : view<[%channels]x4xf32> -> f32
+        %f0, %f1, %f2 = scf.for %token = [%start to %stop step %one](%a = %r0 : i16, %b = %r1 : i16, %c = %r2 : i16) -> (i16, i16, i16) {
+          %tok = index.assume %token [lt(%token, %tokens)] : index
+          %raw = view.load %in[%tok, %channel] : view<[%tokens]x[%channels]xf32> -> f32
+          %next = func.call @llm.portable.recurrent.encode_bf16(%raw) : (f32) -> (i16)
+          %x0 = func.call @llm.portable.recurrent.decode_bf16(%a) : (i16) -> (f32)
+          %x1 = func.call @llm.portable.recurrent.decode_bf16(%b) : (i16) -> (f32)
+          %x2 = func.call @llm.portable.recurrent.decode_bf16(%c) : (i16) -> (f32)
+          %x3 = func.call @llm.portable.recurrent.decode_bf16(%next) : (i16) -> (f32)
+          %sum = func.call pure @llm.portable.recurrent.conv4(%x0, %x1, %x2, %x3, %w0, %w1, %w2, %w3) : (f32, f32, f32, f32, f32, f32, f32, f32) -> (f32)
+          %silu = func.call @llm.mistral5.gdp.silu(%sum) : (f32) -> (f32)
+          %half = func.call @llm.portable.recurrent.encode_bf16(%silu) : (f32) -> (i16)
+          %result = func.call @llm.portable.recurrent.decode_bf16(%half) : (i16) -> (f32)
+          view.store %result, %out[%tok, %channel] : f32, view<[%tokens]x[%channels]xf32>
+          scf.yield %b, %c, %next : i16, i16, i16
+        }
+        %contains_end = index.cmp eq, %stop, %end : index
+        scf.if %contains_end {
+          view.store %f0, %dst[%channel, 0] : i16, view<[%channels]x3xi16>
+          view.store %f1, %dst[%channel, 1] : i16, view<[%channels]x3xi16>
+          view.store %f2, %dst[%channel, 2] : i16, view<[%channels]x3xi16>
+        }
+      }
+    }
+  }
+  func.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_tiled(%channels: index, %spans: index, %tokens: index) {
   %one = index.constant 1 : index
-  %threads = index.constant 64 : index
-  %padding = index.constant 63 : index
+  %threads = target.subgroup.size : index
+  %padding = index.sub %threads, %one : index
   %rounded = index.add %channels, %padding : index
   %groups = index.div %rounded, %threads : index
-  kernel.launch.config workgroups(%groups, %spans, %one) workgroup_size(%threads, %one, %one) : index
+  %tile = index.constant 16 : index
+  %tile_tail = index.constant 15 : index
+  %tile_rounded = index.add %tokens, %tile_tail : index
+  %tiles = index.div %tile_rounded, %tile : index
+  kernel.launch.config workgroups(%groups, %spans, %tiles) workgroup_size(%threads, %one, %one) : index
 } launch(%tokens: index, %channels: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer) {
   %span = kernel.workgroup.id<y> : index
   %group = kernel.workgroup.id<x> : index
+  %tile = kernel.workgroup.id<z> : index
   %lane = kernel.workitem.id<x> : index
-  %threads = index.constant 64 : index
+  %threads = target.subgroup.size : index
+  %sixteen = index.constant 16 : index
   %channel = index.madd %group, %threads, %lane : index
-  func.call @llm.mistral5.gdp.convolve_channel(%tokens, %channels, %channel, %span, %layer, %weight_origin, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  %small = index.cmp ule, %tokens, %sixteen : index
+  scf.if %small {
+    func.call @llm.mistral5.gdp.convolve_channel(%tokens, %channels, %channel, %span, %layer, %weight_origin, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    func.call @llm.mistral5.gdp.convolve_tile(%tokens, %channels, %channel, %span, %tile, %layer, %weight_origin, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
   kernel.return
 }

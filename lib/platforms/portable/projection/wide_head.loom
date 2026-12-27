@@ -6,6 +6,8 @@ func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
 
 template.decl @llm.portable.projection.gemv_dot(%tag: index, %rows: index, %width: index, %row: index, %origin: offset, %input: buffer, %weight: buffer, %wide_load: i1) -> (f32)
 
+func.decl @ggml.q8_0.codes16(%weight: buffer, %row_origin: offset, %column: index) -> (vector<16xi8>, f16)
+
 func.def inline @llm_portable_head_dot(%tag: index, %K: index, %origin: offset, %input: buffer, %weight: buffer) -> (f32) {
   %one = index.constant 1 : index
   %row = index.constant 0 : index
@@ -233,7 +235,6 @@ kernel.def target(@llm.platform.target.wave32) @llm.portable.head_reduce() {
   kernel.return
 }
 
-
 // Multi-row selected logits: each output slot owns one normalized hidden row.
 kernel.def target(@llm.platform.target.wave32) @llm.portable.head_logits_rows(%vocab: index, %rows: index) {
   %one = index.constant 1 : index
@@ -273,6 +274,250 @@ kernel.def target(@llm.platform.target.wave32) @llm.portable.head_logits_rows(%v
   kernel.return
 }
 
+// Q8_0 multi-row head: each workgroup stages up to four activation rows in
+// padded workgroup memory and reuses them across eight column tiles. Each
+// subgroup owns one vocabulary row per tile and shares every decoded weight
+// block across the staged rows. Arithmetic and reduction order match the
+// single-row portable gemv path.
+kernel.def target(@llm.platform.target.wave32) @llm.portable.head_logits_rows_q8(%vocab: index, %rows: index) {
+  %one = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %col_tiles = index.constant 16 : index
+  %tile = index.constant 4 : index
+  %tail = index.constant 3 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %waves : index
+  %tile_columns = index.mul %waves, %col_tiles : index
+  %groups = func.call pure @llm_portable_head_grid(%vocab, %tile_columns) : (index, index) -> (index)
+  %rounded = index.add %rows, %tail : index
+  %row_groups = index.div %rounded, %tile : index
+  kernel.launch.config workgroups(%groups, %row_groups, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%width: index, %vocab: index, %rows: index, %tag: index, %stride: offset, %control: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %K = index.assume %width [range(%width, 256, 8192), multiple_of(%width, 32)] : index
+  %bounded_rows = index.assume %rows [range(%rows, 1, 16)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %thirty_two = index.constant 32 : index
+  %base = index.constant 0 : offset
+  %empty = scalar.constant 0.0 : f32
+  %waves = index.constant 4 : index
+  %tile = index.constant 4 : index
+  %col_tiles = index.constant 16 : index
+  %blocks = index.div %K, %thirty_two : index
+  %tile_rows = index.min %bounded_rows, %tile : index
+  %total_blocks = index.mul %blocks, %tile_rows : index
+  %block_bytes = index.constant 144 : index
+  %stage_bytes_i = index.mul %total_blocks, %block_bytes : index
+  %stage_bytes = index.cast %stage_bytes_i : index to offset
+  %stage_buffer = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %stage = buffer.view %stage_buffer[%base] : buffer -> view<[%tile_rows]x[%blocks]x36xf32>
+  %header = buffer.view %control[%base] : buffer -> view<3xi32>
+  %output_word = view.load %header[2] : view<3xi32> -> i32
+  %output_count = index.cast %output_word : i32 to index
+  %row_group = kernel.workgroup.id<y> : index
+  %slot_base = index.mul %row_group, %tile : index
+  %slot0 = index.assume %slot_base [ge(%slot_base, 0), lt(%slot_base, %sixteen)] : index
+  %slot1_raw = index.add %slot0, %one : index
+  %slot1 = index.assume %slot1_raw [lt(%slot1_raw, %sixteen)] : index
+  %slot2_raw = index.add %slot0, %two : index
+  %slot2 = index.assume %slot2_raw [lt(%slot2_raw, %sixteen)] : index
+  %slot3_raw = index.add %slot0, %three : index
+  %slot3 = index.assume %slot3_raw [lt(%slot3_raw, %sixteen)] : index
+  %a0 = index.cmp ult, %slot0, %output_count : index
+  %a1o = index.cmp ult, %slot1, %output_count : index
+  %a1r = index.cmp ult, %slot1, %bounded_rows : index
+  %a1 = scalar.andi %a1o, %a1r : i1
+  %a2o = index.cmp ult, %slot2, %output_count : index
+  %a2r = index.cmp ult, %slot2, %bounded_rows : index
+  %a2 = scalar.andi %a2o, %a2r : i1
+  %a3o = index.cmp ult, %slot3, %output_count : index
+  %a3r = index.cmp ult, %slot3, %bounded_rows : index
+  %a3 = scalar.andi %a3o, %a3r : i1
+  %any = scalar.ori %a0, %a1 : i1
+  %any2 = scalar.ori %any, %a2 : i1
+  %any_active = scalar.ori %any2, %a3 : i1
+  %thread = kernel.workitem.id<x> : index
+  %stage_threads = kernel.workgroup.size<x> : index
+  %stage_step = index.mul %stage_threads, %four : index
+  %column0 = index.mul %thread, %four : index
+  %xflat = buffer.view %input[%base] : buffer -> view<[%bounded_rows]x[%K]xf32>
+  scf.if %any_active {
+    scf.if %a0 {
+      %sa0 = index.assume %slot0 [lt(%slot0, %bounded_rows)] : index
+      scf.for %c = [%column0 to %K step %stage_step] {
+        %column = index.assume %c [lt(%c, %K), multiple_of(%c, 4)] : index
+        %value = vector.load %xflat[%sa0, %column] : view<[%bounded_rows]x[%K]xf32> -> vector<4xf32>
+        %block = index.div %column, %thirty_two : index
+        %within = index.rem %column, %thirty_two : index
+        %b = index.assume %block [lt(%block, %blocks)] : index
+        %w = index.assume %within [lt(%within, 32), multiple_of(%within, 4)] : index
+        vector.store %value, %stage[%zero, %b, %w] : vector<4xf32>, view<[%tile_rows]x[%blocks]x36xf32>
+      }
+    }
+    scf.if %a1 {
+      %sa1 = index.assume %slot1 [lt(%slot1, %bounded_rows)] : index
+      %r1 = index.assume %one [lt(%one, %tile_rows)] : index
+      scf.for %c = [%column0 to %K step %stage_step] {
+        %column = index.assume %c [lt(%c, %K), multiple_of(%c, 4)] : index
+        %value = vector.load %xflat[%sa1, %column] : view<[%bounded_rows]x[%K]xf32> -> vector<4xf32>
+        %block = index.div %column, %thirty_two : index
+        %within = index.rem %column, %thirty_two : index
+        %b = index.assume %block [lt(%block, %blocks)] : index
+        %w = index.assume %within [lt(%within, 32), multiple_of(%within, 4)] : index
+        vector.store %value, %stage[%r1, %b, %w] : vector<4xf32>, view<[%tile_rows]x[%blocks]x36xf32>
+      }
+    }
+    scf.if %a2 {
+      %sa2 = index.assume %slot2 [lt(%slot2, %bounded_rows)] : index
+      %r2 = index.assume %two [lt(%two, %tile_rows)] : index
+      scf.for %c = [%column0 to %K step %stage_step] {
+        %column = index.assume %c [lt(%c, %K), multiple_of(%c, 4)] : index
+        %value = vector.load %xflat[%sa2, %column] : view<[%bounded_rows]x[%K]xf32> -> vector<4xf32>
+        %block = index.div %column, %thirty_two : index
+        %within = index.rem %column, %thirty_two : index
+        %b = index.assume %block [lt(%block, %blocks)] : index
+        %w = index.assume %within [lt(%within, 32), multiple_of(%within, 4)] : index
+        vector.store %value, %stage[%r2, %b, %w] : vector<4xf32>, view<[%tile_rows]x[%blocks]x36xf32>
+      }
+    }
+    scf.if %a3 {
+      %sa3 = index.assume %slot3 [lt(%slot3, %bounded_rows)] : index
+      %r3 = index.assume %three [lt(%three, %tile_rows)] : index
+      scf.for %c = [%column0 to %K step %stage_step] {
+        %column = index.assume %c [lt(%c, %K), multiple_of(%c, 4)] : index
+        %value = vector.load %xflat[%sa3, %column] : view<[%bounded_rows]x[%K]xf32> -> vector<4xf32>
+        %block = index.div %column, %thirty_two : index
+        %within = index.rem %column, %thirty_two : index
+        %b = index.assume %block [lt(%block, %blocks)] : index
+        %w = index.assume %within [lt(%within, 32), multiple_of(%within, 4)] : index
+        vector.store %value, %stage[%r3, %b, %w] : vector<4xf32>, view<[%tile_rows]x[%blocks]x36xf32>
+      }
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %group = kernel.workgroup.id<x> : index
+  %subgroup = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %wave = target.subgroup.size : index
+  %leader = index.cmp eq, %lane, %zero : index
+  %logits = buffer.view %output[%base] : buffer -> view<[%bounded_rows]x[%vocab]xf32>
+  %group_columns = index.mul %waves, %col_tiles : index
+  %group_begin = index.mul %group, %group_columns : index
+  scf.if %any_active {
+    scf.for %t = [%zero to %col_tiles step %one] {
+      %column = index.madd %t, %waves, %subgroup : index
+      %column_abs = index.add %group_begin, %column : index
+      %inside = index.cmp ult, %column_abs, %vocab : index
+      scf.if %inside {
+        %origin = index.scale %column_abs, %stride : index, offset -> offset
+        %zeros = vector.splatf 0.0 : vector<16xf32>
+        %acc0, %acc1, %acc2, %acc3 = scf.for %b = [%lane to %blocks step %wave](%p0 = %zeros : vector<16xf32>, %p1 = %zeros : vector<16xf32>, %p2 = %zeros : vector<16xf32>, %p3 = %zeros : vector<16xf32>) -> (vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>) {
+          %block = index.assume %b [lt(%b, %blocks)] : index
+          %low = index.mul %block, %thirty_two : index
+          %high = index.add %low, %sixteen : index
+          %q0, %d = func.call @ggml.q8_0.codes16(%weight, %origin, %low) : (buffer, offset, index) -> (vector<16xi8>, f16)
+          %q1, %unused = func.call @ggml.q8_0.codes16(%weight, %origin, %high) : (buffer, offset, index) -> (vector<16xi8>, f16)
+          %scale8 = scalar.extf %d : f16 to f32
+          %scales = vector.splat %scale8 : vector<16xf32>
+          %v0 = vector.sitofp %q0 : vector<16xi8> to vector<16xf32>
+          %v1 = vector.sitofp %q1 : vector<16xi8> to vector<16xf32>
+          %n0 = scf.if %a0 -> (vector<16xf32>) {
+            %x0 = vector.load %stage[%zero, %block, %zero] : view<[%tile_rows]x[%blocks]x36xf32> -> vector<16xf32>
+            %x1 = vector.load %stage[%zero, %block, %sixteen] : view<[%tile_rows]x[%blocks]x36xf32> -> vector<16xf32>
+            %d0 = vector.mulf %x0, %v0 : vector<16xf32>
+            %d1 = vector.mulf %x1, %v1 : vector<16xf32>
+            %pair0 = vector.addf %d0, %d1 : vector<16xf32>
+            %scaled0 = vector.mulf %pair0, %scales : vector<16xf32>
+            %sum0 = vector.addf %p0, %scaled0 : vector<16xf32>
+            scf.yield %sum0 : vector<16xf32>
+          } else {
+            scf.yield %p0 : vector<16xf32>
+          }
+          %n1 = scf.if %a1 -> (vector<16xf32>) {
+            %rm1 = index.assume %one [lt(%one, %tile_rows)] : index
+            %x0 = vector.load %stage[%rm1, %block, %zero] : view<[%tile_rows]x[%blocks]x36xf32> -> vector<16xf32>
+            %x1 = vector.load %stage[%rm1, %block, %sixteen] : view<[%tile_rows]x[%blocks]x36xf32> -> vector<16xf32>
+            %d0 = vector.mulf %x0, %v0 : vector<16xf32>
+            %d1 = vector.mulf %x1, %v1 : vector<16xf32>
+            %pair0 = vector.addf %d0, %d1 : vector<16xf32>
+            %scaled0 = vector.mulf %pair0, %scales : vector<16xf32>
+            %sum0 = vector.addf %p1, %scaled0 : vector<16xf32>
+            scf.yield %sum0 : vector<16xf32>
+          } else {
+            scf.yield %p1 : vector<16xf32>
+          }
+          %n2 = scf.if %a2 -> (vector<16xf32>) {
+            %rm2 = index.assume %two [lt(%two, %tile_rows)] : index
+            %x0 = vector.load %stage[%rm2, %block, %zero] : view<[%tile_rows]x[%blocks]x36xf32> -> vector<16xf32>
+            %x1 = vector.load %stage[%rm2, %block, %sixteen] : view<[%tile_rows]x[%blocks]x36xf32> -> vector<16xf32>
+            %d0 = vector.mulf %x0, %v0 : vector<16xf32>
+            %d1 = vector.mulf %x1, %v1 : vector<16xf32>
+            %pair0 = vector.addf %d0, %d1 : vector<16xf32>
+            %scaled0 = vector.mulf %pair0, %scales : vector<16xf32>
+            %sum0 = vector.addf %p2, %scaled0 : vector<16xf32>
+            scf.yield %sum0 : vector<16xf32>
+          } else {
+            scf.yield %p2 : vector<16xf32>
+          }
+          %n3 = scf.if %a3 -> (vector<16xf32>) {
+            %rm3 = index.assume %three [lt(%three, %tile_rows)] : index
+            %x0 = vector.load %stage[%rm3, %block, %zero] : view<[%tile_rows]x[%blocks]x36xf32> -> vector<16xf32>
+            %x1 = vector.load %stage[%rm3, %block, %sixteen] : view<[%tile_rows]x[%blocks]x36xf32> -> vector<16xf32>
+            %d0 = vector.mulf %x0, %v0 : vector<16xf32>
+            %d1 = vector.mulf %x1, %v1 : vector<16xf32>
+            %pair0 = vector.addf %d0, %d1 : vector<16xf32>
+            %scaled0 = vector.mulf %pair0, %scales : vector<16xf32>
+            %sum0 = vector.addf %p3, %scaled0 : vector<16xf32>
+            scf.yield %sum0 : vector<16xf32>
+          } else {
+            scf.yield %p3 : vector<16xf32>
+          }
+          scf.yield %n0, %n1, %n2, %n3 : vector<16xf32>, vector<16xf32>, vector<16xf32>, vector<16xf32>
+        }
+        %id = index.assume %column_abs [lt(%column_abs, %vocab)] : index
+        scf.if %a0 {
+          %so0 = index.assume %slot0 [lt(%slot0, %bounded_rows)] : index
+          %local0 = vector.reduce<addf> %acc0, %empty : vector<16xf32>, f32
+          %sum0 = kernel.subgroup.reduce<addf> %local0 : f32
+          scf.if %leader {
+            view.store %sum0, %logits[%so0, %id] : f32, view<[%bounded_rows]x[%vocab]xf32>
+          }
+        }
+        scf.if %a1 {
+          %so1 = index.assume %slot1 [lt(%slot1, %bounded_rows)] : index
+          %local1 = vector.reduce<addf> %acc1, %empty : vector<16xf32>, f32
+          %sum1 = kernel.subgroup.reduce<addf> %local1 : f32
+          scf.if %leader {
+            view.store %sum1, %logits[%so1, %id] : f32, view<[%bounded_rows]x[%vocab]xf32>
+          }
+        }
+        scf.if %a2 {
+          %so2 = index.assume %slot2 [lt(%slot2, %bounded_rows)] : index
+          %local2 = vector.reduce<addf> %acc2, %empty : vector<16xf32>, f32
+          %sum2 = kernel.subgroup.reduce<addf> %local2 : f32
+          scf.if %leader {
+            view.store %sum2, %logits[%so2, %id] : f32, view<[%bounded_rows]x[%vocab]xf32>
+          }
+        }
+        scf.if %a3 {
+          %so3 = index.assume %slot3 [lt(%slot3, %bounded_rows)] : index
+          %local3 = vector.reduce<addf> %acc3, %empty : vector<16xf32>, f32
+          %sum3 = kernel.subgroup.reduce<addf> %local3 : f32
+          scf.if %leader {
+            view.store %sum3, %logits[%so3, %id] : f32, view<[%bounded_rows]x[%vocab]xf32>
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
 template.decl @llm.platform.output.wide_head_rows(%K: index, %N: index, %tag: index, %B: index, %rows: index, %control: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1)
 
 template.def<@llm.platform.output.wide_head_rows> priority(10) @llm_portable_wide_head_rows(%K: index, %N: index, %tag: index, %B: index, %rows: index, %control: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) -> (i1) {
@@ -282,7 +527,16 @@ template.def<@llm.platform.output.wide_head_rows> priority(10) @llm_portable_wid
     %blocks = index.div %K, %block : index
     %row_bytes = index.mul %blocks, %wire_bytes : index
     %stride = index.cast %row_bytes : index to offset
-    kernel.launch @llm.portable.head_logits_rows[%N, %rows](%K, %N, %rows, %tag, %stride, %control, %input, %weight, %output) : [index, index](index, index, index, index, offset, buffer, buffer, view<[%B]xi8>, buffer)
+    %eight = index.constant 8 : index
+    %limit = index.constant 3072 : index
+    %is_q8 = index.cmp eq, %tag, %eight : index
+    %fits = index.cmp ule, %K, %limit : index
+    %q8 = scalar.andi %is_q8, %fits : i1
+    scf.if %q8 {
+      kernel.launch @llm.portable.head_logits_rows_q8[%N, %rows](%K, %N, %rows, %tag, %stride, %control, %input, %weight, %output) : [index, index](index, index, index, index, offset, buffer, buffer, view<[%B]xi8>, buffer)
+    } else {
+      kernel.launch @llm.portable.head_logits_rows[%N, %rows](%K, %N, %rows, %tag, %stride, %control, %input, %weight, %output) : [index, index](index, index, index, index, offset, buffer, buffer, view<[%B]xi8>, buffer)
+    }
   }
   template.return %valid : i1
 }

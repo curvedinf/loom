@@ -8,6 +8,7 @@ func.decl @llm.routing.project_f32_expert_tail(%tokens: index, %token: index, %e
 func.decl @llm.routing.project_f32_expert_wave(%tokens: index, %token: index, %experts: index, %expert: index, %groups: index, %input: buffer, %weights: buffer) -> (f32)
 
 func.decl @llm.routing.project_f32_token_pair(%experts: index, %width: index, %rows: buffer, %router: buffer, %logits0: buffer, %logits1: buffer)
+
 func.decl @llm.routing.project_f32_token_triple(%experts: index, %width: index, %rows: buffer, %router: buffer, %logits0: buffer, %logits1: buffer, %logits2: buffer)
 
 func.decl @llm.routing.normalize_selected(%probability: f32, %total: f32) -> (f32)
@@ -127,8 +128,14 @@ func.def inline @llm.routing.group_eligible(%thread: index, %experts: index, %gr
 
 func.def inline @llm.routing.sigmoid_select_grouped_mode(%tokens: index, %token: index, %cE: index, %topk: index, %scale: f32, %biased: i1, %normalization: index, %groups: index, %groups_used: index, %softmax: i1, %lg: buffer, %bias: buffer, %ids: buffer, %wts: buffer) {
   %zero = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %slots = index.constant 16 : index
+  %top_bytes = index.constant 64 : offset
+  %selected_buffer = buffer.alloca<workgroup> align(16) %top_bytes : buffer
+  %selected_probs = buffer.view %selected_buffer[%zero] : buffer -> view<[%slots]xf32>
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
+  %yes_i1 = scalar.constant true : i1
   %zero_f = scalar.constant 0.0 : f32
   %lg_view = buffer.view %lg[%zero] : buffer -> view<[%cE]xf32>
   %t0 = kernel.workitem.id<x> : index
@@ -193,38 +200,57 @@ func.def inline @llm.routing.sigmoid_select_grouped_mode(%tokens: index, %token:
   %t32 = index.cast %tb : index to i32
   %big_id = scalar.constant 1000000 : i32
   %cKU = index.assume %topk [range(%topk, 1, 16)] : index
+  %i32_zero = scalar.constant 0 : i32
+  %i32_sign = scalar.constant -2147483648 : i32
+  %i32_all = scalar.constant -1 : i32
+  %i32_abs_mask = scalar.constant 2147483647 : i32
+  %i32_infinity = scalar.constant 2139095040 : i32
+  // Select top-k with monotonic score keys and lower-id tie breaks. Winners
+  // publish their probability by round; the denominator is accumulated in the
+  // original round order and every output remains deterministic.
+  %bits = scalar.bitcast %score : f32 to i32
+  %absolute = scalar.andi %bits, %i32_abs_mask : i32
+  %is_zero = scalar.cmpi eq, %absolute, %i32_zero : i32
+  %nan = scalar.cmpi ugt, %absolute, %i32_infinity : i32
+  %canonical = scf.select %is_zero, %i32_zero, %bits : i32
+  %negative = scalar.cmpi slt, %canonical, %i32_zero : i32
+  %mask = scf.select %negative, %i32_all, %i32_sign : i32
+  %ordered = scalar.xori %canonical, %mask : i32
+  %thread_key = scf.select %nan, %i32_zero, %ordered : i32
   %minus1 = scalar.constant -1 : i32
-  %rest, %total, %my_w, %my_k = scf.for %round = [%c0 to %cKU step %c1](%eligible = %selected : i1, %sum = %zero_f : f32, %mw = %zero_f : f32, %mk = %minus1 : i32) -> (i1, f32, f32, i32) {
-    %masked_score = scf.select %eligible, %score, %removed : f32
-    %best = kernel.workgroup.reduce<maxnumf> %masked_score : f32
-    %is_best = scalar.cmpf oeq, %score, %best : f32
+  %rest, %my_k = scf.for %round = [%c0 to %cKU step %c1](%eligible = %selected : i1, %mk = %minus1 : i32) -> (i1, i32) {
+    %masked_key = scf.select %eligible, %thread_key, %i32_zero : i32
+    %best = kernel.workgroup.reduce<maxui> %masked_key : i32
+    %is_best = scalar.cmpi eq, %masked_key, %best : i32
     %candidate = scalar.andi %eligible, %is_best : i1
     %cand = scf.select %candidate, %t32, %big_id : i32
     %winner = kernel.workgroup.reduce<minsi> %cand : i32
     %won = scalar.cmpi eq, %winner, %t32 : i32
     %br = index.assume %round [range(%round, 0, 15), lt(%round, %topk)] : index
     scf.if %won {
-      view.store %t32, %ids_view[%token, %br] : i32, view<[%tokens]x[%topk]xi32>
+      %slot = index.assume %br [ge(%br, 0), lt(%br, %cKU)] : index
+      view.store %t32, %ids_view[%token, %slot] : i32, view<[%tokens]x[%topk]xi32>
+      view.store %prob, %selected_probs[%slot] : f32, view<[%slots]xf32>
     }
-    %mine = scf.select %won, %prob, %zero_f : f32
-    %wp = kernel.workgroup.reduce<addf> %mine : f32
     %round32 = index.cast %br : index to i32
-    %next_mw = scf.select %won, %prob, %mw : f32
     %next_mk = scf.select %won, %round32, %mk : i32
-    %remaining = scalar.cmpi ne, %winner, %t32 : i32
-    %next_eligible = scalar.andi %eligible, %remaining : i1
-    %next_sum = scalar.addf %sum, %wp : f32
-    scf.yield %next_eligible, %next_sum, %next_mw, %next_mk : i1, f32, f32, i32
+    %not_won = scalar.xori %won, %yes_i1 : i1
+    %next_eligible = scalar.andi %eligible, %not_won : i1
+    scf.yield %next_eligible, %next_mk : i1, i32
   }
-  // The winner thread of each round keeps its prob in registers and writes the normalized weight
-  // itself: reading back other threads' global stores raced through the per-WGP cache when
-  // neighboring tokens' workgroups share a cache line (prefill outputs varied run to run).
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %c0_i32r = scalar.constant 0 : i32
   %writer = scalar.cmpi sge, %my_k, %c0_i32r : i32
   scf.if %writer {
     %kb = scalar.assume %my_k [range(%my_k, 0, 15)] : i32
     %bk0 = index.cast %kb : i32 to index
-    %bk = index.assume %bk0 [lt(%bk0, %topk)] : index
+    %bk = index.assume %bk0 [lt(%bk0, %topk), lt(%bk0, %cKU)] : index
+    %my_w = view.load %selected_probs[%bk] : view<[%slots]xf32> -> f32
+    %total = scf.for %slot = [%c0 to %cKU step %c1](%sum = %zero_f : f32) -> (f32) {
+      %value = view.load %selected_probs[%slot] : view<[%slots]xf32> -> f32
+      %next = scalar.addf %sum, %value : f32
+      scf.yield %next : f32
+    }
     %mode = index.assume %normalization [range(%normalization, 0, 2)] : index
     %epsilon_mode = index.cmp eq, %mode, %c1 : index
     %raw_mode = index.cmp ugt, %mode, %c1 : index
@@ -522,35 +548,67 @@ kernel.def target(@llm.platform.target.wave32) @llm.routing.probability_topk_wid
 }
 
 // A singleton with a wide expert bank has too little parallelism when one
-// workgroup does the whole projection. Give each wave one expert dot product.
+// wave does each expert dot product. Four waves split every expert's width in
+// quarters; each wave reduces in registers and the four partial sums combine
+// in fixed wave order, raising occupancy while keeping deterministic output.
 kernel.def target(@llm.platform.target.wave32) @llm.routing.wide_singleton_logits(%experts: index) {
   %one = index.constant 1 : index
   %four = index.constant 4 : index
   %wave = target.subgroup.size : index
   %threads = index.mul %four, %wave : index
-  %groups = index.div %experts, %four : index
-  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+  kernel.launch.config workgroups(%experts, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%experts_arg: index, %width_arg: index, %input: buffer, %router: buffer, %count: buffer, %logits: buffer) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
   %origin = index.constant 0 : offset
+  %partial_bytes = index.constant 16 : offset
+  %partials_buffer = buffer.alloca<workgroup> align(16) %partial_bytes : buffer
+  %partials = buffer.view %partials_buffer[%origin] : buffer -> view<4xf32>
   %active = func.call @llm.experts.active(%one, %one, %zero, %count) : (index, index, index, buffer) -> (i1)
   scf.if %active {
-    %warp = index.constant 32 : index
-    %four = index.constant 4 : index
     %experts = index.assume %experts_arg [range(%experts_arg, 224, 512), multiple_of(%experts_arg, 32)] : index
     %width = index.assume %width_arg [range(%width_arg, 512, 8192), multiple_of(%width_arg, 32)] : index
-    %groups = index.div %width, %warp : index
-    %row_group = kernel.workgroup.id<x> : index
-    %wave = kernel.subgroup.id : index
+    %expert_id = kernel.workgroup.id<x> : index
+    %expert = index.assume %expert_id [lt(%expert_id, %experts)] : index
+    %wave_width = target.subgroup.size : index
+    %subgroup0 = kernel.subgroup.id : index
+    %subgroup = index.assume %subgroup0 [range(%subgroup0, 0, 3)] : index
     %lane = kernel.subgroup.lane.id : index
-    %first_expert = index.mul %row_group, %four : index
-    %expert0 = index.add %first_expert, %wave : index
-    %expert = index.assume %expert0 [lt(%expert0, %experts)] : index
+    %groups8 = index.div %width, %eight : index
+    %quarter = index.div %groups8, %four : index
+    %begin = index.mul %subgroup, %quarter : index
+    %end = index.add %begin, %quarter : index
+    %start = index.add %begin, %lane : index
+    %x = buffer.view %input[%origin] : buffer -> view<1x[%groups8]x8xf32>
+    %w = buffer.view %router[%origin] : buffer -> view<[%experts]x[%groups8]x8xf32>
     %output = buffer.view %logits[%origin] : buffer -> view<[%experts]xf32>
-    %value = func.call @llm.routing.project_f32_expert_wave(%one, %zero, %experts, %expert, %groups, %input, %router) : (index, index, index, index, index, buffer, buffer) -> (f32)
+    %initial = scalar.constant 0.0 : f32
+    %partial = scf.for %g = [%start to %end step %wave_width](%acc = %initial : f32) -> (f32) {
+      %group = index.assume %g [lt(%g, %groups8)] : index
+      %xv = vector.load %x[%zero, %group, %zero] : view<1x[%groups8]x8xf32> -> vector<8xf32>
+      %wv = vector.load %w[%expert, %group, %zero] : view<[%experts]x[%groups8]x8xf32> -> vector<8xf32>
+      %dot = vector.dotf<reassoc|contract> %xv, %wv, %initial : vector<8xf32>, vector<8xf32>, f32
+      %next = scalar.addf %acc, %dot : f32
+      scf.yield %next : f32
+    }
+    %wave_sum = kernel.subgroup.reduce<addf> %partial : f32
     %leader = index.cmp eq, %lane, %zero : index
     scf.if %leader {
+      view.store %wave_sum, %partials[%subgroup] : f32, view<4xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %first = index.cmp eq, %subgroup, %zero : index
+    %writer = scalar.andi %first, %leader : i1
+    scf.if %writer {
+      %p0 = view.load %partials[0] : view<4xf32> -> f32
+      %p1 = view.load %partials[1] : view<4xf32> -> f32
+      %p2 = view.load %partials[2] : view<4xf32> -> f32
+      %p3 = view.load %partials[3] : view<4xf32> -> f32
+      %s01 = scalar.addf %p0, %p1 : f32
+      %s012 = scalar.addf %s01, %p2 : f32
+      %value = scalar.addf %s012, %p3 : f32
       view.store %value, %output[%expert] : f32, view<[%experts]xf32>
     }
   }

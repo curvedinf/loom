@@ -75,6 +75,7 @@ genrule(
     ],
     outs = ["convolution_checks.loom"],
     cmd = "$(LOOM_PORT_PYTHON) $(location convolution_cases.py) $@",
+    visibility = ["//lib/platforms/amdgpu/gfx908/testing:__pkg__"],
 )
 
 [loom_merge(

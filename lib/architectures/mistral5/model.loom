@@ -150,11 +150,14 @@ template.decl @llm.mistral5.wide_residual_seed(%rows: index, %width: index, %cou
 
 template.decl @llm.mistral5.wide_residual(%rows: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer)
 
+template.decl @llm.mistral5.wide_residual_read2(%rows: index, %width: index, %baked_read: i1, %epsilon: f32, %count: buffer, %read_weights0: buffer, %read_weights1: buffer, %gamma0: buffer, %gamma1: buffer, %state: buffer, %output0: buffer, %output1: buffer)
+
 template.decl @llm.embedding.ordinary_f32(%rows: index, %hidden: index, %vocabulary: index, %tag: index, %weight_bytes: index, %control_origin: offset, %epoch: buffer, %count: buffer, %ids: buffer, %weight: view<[%weight_bytes]xi8>, %output: view<[%rows]x[%hidden]xf32>)
 
 template.decl @llm.output.last_greedy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
 
 template.decl @llm.output.last_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer)
+
 template.decl @llm.mistral5.output_policy(%capacity: index, %begin: index, %origin: offset, %hidden: index, %vocab: index, %weight_bytes: index, %policy: index, %weight_tag: index, %input: buffer, %control: buffer, %gamma: view<[%hidden]xf32>, %weight: view<[%weight_bytes]xi8>, %token: buffer, %epsilon: f32)
 
 command.decl @mistral5.gdp(%tokens: index, %spans: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %q_weight_at: offset, %k_weight_at: offset, %v_weight_at: offset, %epsilon: f32, %baked_decay: i1) launch(%epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %gate: buffer, %q_weight: buffer, %k_weight: buffer, %v_weight: buffer, %a: buffer, %bias: buffer, %norm: buffer, %state: buffer, %output: buffer)
@@ -359,15 +362,15 @@ command.def @mistral5.block(%layer: index, %rows: index) launch(%parameters: buf
     %logits = template.apply<@mistral5.weight.mixer_retention>(%layer, %parameters) : (index, buffer) -> (buffer)
     scf.yield %logits : buffer
   }
-  template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %three, %mixer_encoding, %baked, %epsilon, %epoch, %input, %mixer_read, %mixer_write, %mixer_retention, %input_norm, %streams, %input) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   %shortcut = scf.if %is_moe -> (buffer) {
     %shortcut_rows_size = index.scale %physical, %hidden_stride : index, offset -> offset
     %shortcut_rows = buffer.alloca<global> align(256) %shortcut_rows_size : buffer
     %expert_shortcut_read = template.apply<@mistral5.weight.expert_shortcut_read>(%layer, %parameters) : (index, buffer) -> (buffer)
     %expert_shortcut_norm = template.apply<@mistral5.weight.expert_shortcut_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
-    template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %three, %mixer_encoding, %baked, %epsilon, %epoch, %input, %expert_shortcut_read, %mixer_write, %mixer_retention, %expert_shortcut_norm, %streams, %shortcut_rows) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    template.apply<@llm.mistral5.wide_residual_read2>(%rows, %hidden, %baked, %epsilon, %epoch, %mixer_read, %expert_shortcut_read, %input_norm, %expert_shortcut_norm, %streams, %input, %shortcut_rows) : (index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
     scf.yield %shortcut_rows : buffer
   } else {
+    template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %three, %mixer_encoding, %baked, %epsilon, %epoch, %input, %mixer_read, %mixer_write, %mixer_retention, %input_norm, %streams, %input) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
     scf.yield %input : buffer
   }
   scf.if %gdp {

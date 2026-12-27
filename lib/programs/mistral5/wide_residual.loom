@@ -9,6 +9,10 @@ kernel.decl @llm.mistral5.wide_row(%rows$8: index) launch(%rows$9: index, %width
 
 kernel.decl @llm.mistral5.wide_row_serial(%rows$23: index) launch(%rows$24: index, %width: index, %mode: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %output: buffer)
 
+kernel.decl @llm.mistral5.wide_row_pair(%rows$28: index) launch(%rows$29: index, %width: index, %baked_read: i1, %epsilon: f32, %count: buffer, %read0: buffer, %read1: buffer, %gamma0: buffer, %gamma1: buffer, %state: buffer, %output0: buffer, %output1: buffer)
+
+kernel.decl @llm.mistral5.wide_row_pair_serial(%rows$39: index) launch(%rows$40: index, %width: index, %baked_read: i1, %epsilon: f32, %count: buffer, %read0: buffer, %read1: buffer, %gamma0: buffer, %gamma1: buffer, %state: buffer, %output0: buffer, %output1: buffer)
+
 // Set one workitem for a serial CPU target.
 config.def @llm.mistral5.wide_residual_serial = 0 : %serial: index where [range(%serial, 0, 1)]
 
@@ -44,6 +48,23 @@ template.def<@llm.mistral5.wide_residual> @llm_mistral5_wide_residual(%rows: ind
     kernel.launch @llm.mistral5.wide_row_serial[%rows](%rows, %width, %mode, %encoding, %baked_read, %epsilon, %count, %update, %read_weights, %write_weights, %retention, %gamma, %state, %output) : [index](index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   } else {
     kernel.launch @llm.mistral5.wide_row[%rows](%rows, %width, %mode, %encoding, %baked_read, %epsilon, %count, %update, %read_weights, %write_weights, %retention, %gamma, %state, %output) : [index](index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  template.return
+}
+
+// Two read/RMSNorm rows from the same residual streams. Equivalent to two
+// mode-3 wide_residual calls; the streams are loaded once and both outputs
+// retain their independent normalization and gamma.
+template.decl @llm.mistral5.wide_residual_read2(%rows: index, %width: index, %baked_read: i1, %epsilon: f32, %count: buffer, %read_weights0: buffer, %read_weights1: buffer, %gamma0: buffer, %gamma1: buffer, %state: buffer, %output0: buffer, %output1: buffer)
+
+template.def<@llm.mistral5.wide_residual_read2> @llm_mistral5_wide_residual_read2(%rows: index, %width: index, %baked_read: i1, %epsilon: f32, %count: buffer, %read_weights0: buffer, %read_weights1: buffer, %gamma0: buffer, %gamma1: buffer, %state: buffer, %output0: buffer, %output1: buffer) where [range(%rows, 1, 512), range(%width, 1, 8192)] {
+  %serial_mode = config.get @llm.mistral5.wide_residual_serial : index
+  %one = index.constant 1 : index
+  %serial = index.cmp eq, %serial_mode, %one : index
+  scf.if %serial {
+    kernel.launch @llm.mistral5.wide_row_pair_serial[%rows](%rows, %width, %baked_read, %epsilon, %count, %read_weights0, %read_weights1, %gamma0, %gamma1, %state, %output0, %output1) : [index](index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.mistral5.wide_row_pair[%rows](%rows, %width, %baked_read, %epsilon, %count, %read_weights0, %read_weights1, %gamma0, %gamma1, %state, %output0, %output1) : [index](index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   }
   template.return
 }

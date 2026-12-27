@@ -158,7 +158,7 @@ def fixture(name, rows, position, widths, baseline):
                 [
                     f"  %width_{leg} = index.constant {width} : index",
                     f"  %origin_{leg} = index.constant {starts[leg]} : offset",
-                    f"  kernel.launch @{kernel}[%width_{leg}, %one](%tokens, %width_{leg}, %origin_{leg}, %zero, %epoch, %rows, %input_{leg}, %weights_{leg}, %state, %output_{leg}) : [index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)",
+                    f"  kernel.launch @{kernel}[%width_{leg}, %one, %tokens](%tokens, %width_{leg}, %origin_{leg}, %zero, %epoch, %rows, %input_{leg}, %weights_{leg}, %state, %output_{leg}) : [index, index, index](index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)",
                 ]
             )
         return "\n".join([*lines, "  command.return", "}"])
@@ -206,7 +206,7 @@ def main():
     lines = [
         "// Copyright 2026 AMD ROCm™ Software\n// SPDX-License-Identifier: MIT",
         *(
-            f"kernel.decl @{kernel}(%channels: index, %spans: index) launch(%tokens: index, %columns: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer)"
+            f"kernel.decl @{kernel}(%channels: index, %spans: index, %tokens: index) launch(%tokens: index, %columns: index, %layer: offset, %weight_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer)"
             for kernel in kernels
         ),
         *(
