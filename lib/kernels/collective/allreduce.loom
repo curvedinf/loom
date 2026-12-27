@@ -5,11 +5,13 @@
 // slot, advances the generation barrier with system-scope atomics, and sums
 // every participating rank's slice into the output. The rank/world/element
 // counts are explicit launch operands so any model width can use the same
-// kernel. A single 256-thread workgroup owns one invocation; the arena control
-// words must start zeroed and remain live for the lifetime of all ranks.
+// kernel. A single workgroup owns one invocation; when the element count is
+// a multiple of four each workitem moves and reduces 16-byte packs, so one
+// round of peer loads covers up to 4096 elements. The arena control words
+// must start zeroed and remain live for the lifetime of all ranks.
 kernel.def @llm.collective.allreduce() {
   %one = index.constant 1 : index
-  %threads = index.constant 256 : index
+  %threads = index.constant 1024 : index
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset) {
   %c0 = index.constant 0 : index
@@ -40,12 +42,28 @@ kernel.def @llm.collective.allreduce() {
   %slot_base = index.add %c64, %slot_offset : index
   %rank_offset = index.mul %rank, %elements : index
   %write_base = index.add %slot_base, %rank_offset : index
-  %step = index.constant 256 : index
-  scf.for %i = [%tid to %elements step %step] {
-    %value = view.load %source[%i] : view<[%elements]xf32> -> f32
-    %position = index.add %write_base, %i : index
-    %bounded_position = index.assume %position [ge(%position, 0), lt(%position, %arena_elements)] : index
-    view.store %value, %data[%bounded_position] : f32, view<[%arena_elements]xf32>
+  %step = index.constant 1024 : index
+  %element_tail = index.rem %elements, %c4 : index
+  %packed = index.cmp eq, %element_tail, %c0 : index
+  %quads = index.div %elements, %c4 : index
+  %last_vec = index.sub %elements, %c4 : index
+  %arena_last_vec = index.sub %arena_elements, %c4 : index
+  scf.if %packed {
+    scf.for %q = [%tid to %quads step %step] {
+      %i4_raw = index.mul %q, %c4 : index
+      %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
+      %position = index.add %write_base, %i4 : index
+      %packed_position = index.assume %position [ge(%position, 0), le(%position, %arena_last_vec), multiple_of(%position, 4)] : index
+      %value = vector.load %source[%i4] : view<[%elements]xf32> -> vector<4xf32>
+      vector.store %value, %data[%packed_position] : vector<4xf32>, view<[%arena_elements]xf32>
+    }
+  } else {
+    scf.for %i = [%tid to %elements step %step] {
+      %value = view.load %source[%i] : view<[%elements]xf32> -> f32
+      %position = index.add %write_base, %i : index
+      %bounded_position = index.assume %position [ge(%position, 0), lt(%position, %arena_elements)] : index
+      view.store %value, %data[%bounded_position] : f32, view<[%arena_elements]xf32>
+    }
   }
   buffer.fence scope(system) ordering(release)
   kernel.barrier<global> scope(workgroup) ordering(acq_rel)
@@ -71,18 +89,38 @@ kernel.def @llm.collective.allreduce() {
   }
   kernel.barrier<global> scope(workgroup) ordering(acq_rel)
   buffer.fence scope(system) ordering(acquire)
-  %zero_f32 = scalar.constant 0.0 : f32
-  scf.for %i = [%tid to %elements step %step] {
-    %sum = scf.for %r = [%c0 to %world step %c1](%acc = %zero_f32 : f32) -> (f32) {
-      %rbase = index.mul %r, %elements : index
-      %position = index.add %slot_base, %rbase : index
-      %read_at = index.add %position, %i : index
-      %bounded_read = index.assume %read_at [ge(%read_at, 0), lt(%read_at, %arena_elements)] : index
-      %value = view.load %data[%bounded_read] : view<[%arena_elements]xf32> -> f32
-      %next = scalar.addf %acc, %value : f32
-      scf.yield %next : f32
+  scf.if %packed {
+    %zero_vec = vector.splatf 0.0 : vector<4xf32>
+    scf.for %q = [%tid to %quads step %step] {
+      %i4_raw = index.mul %q, %c4 : index
+      %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
+      // One unrolled step issues four peer packs together and folds them in
+      // ascending rank order, so the f32 sum matches the scalar loop bitwise.
+      %sum = scf.for %r = [%c0 to %world step %c1](%acc = %zero_vec : vector<4xf32>) -> (vector<4xf32>) unroll(%c4) schedule(interleaved) {
+        %rbase = index.mul %r, %elements : index
+        %position = index.add %slot_base, %rbase : index
+        %read_at = index.add %position, %i4 : index
+        %packed_read = index.assume %read_at [ge(%read_at, 0), le(%read_at, %arena_last_vec), multiple_of(%read_at, 4)] : index
+        %value = vector.load %data[%packed_read] : view<[%arena_elements]xf32> -> vector<4xf32>
+        %next = vector.addf %acc, %value : vector<4xf32>
+        scf.yield %next : vector<4xf32>
+      }
+      vector.store %sum, %target[%i4] : vector<4xf32>, view<[%elements]xf32>
     }
-    view.store %sum, %target[%i] : f32, view<[%elements]xf32>
+  } else {
+    %zero_f32 = scalar.constant 0.0 : f32
+    scf.for %i = [%tid to %elements step %step] {
+      %sum = scf.for %r = [%c0 to %world step %c1](%acc = %zero_f32 : f32) -> (f32) {
+        %rbase = index.mul %r, %elements : index
+        %position = index.add %slot_base, %rbase : index
+        %read_at = index.add %position, %i : index
+        %bounded_read = index.assume %read_at [ge(%read_at, 0), lt(%read_at, %arena_elements)] : index
+        %value = view.load %data[%bounded_read] : view<[%arena_elements]xf32> -> f32
+        %next = scalar.addf %acc, %value : f32
+        scf.yield %next : f32
+      }
+      view.store %sum, %target[%i] : f32, view<[%elements]xf32>
+    }
   }
   kernel.return
 }
