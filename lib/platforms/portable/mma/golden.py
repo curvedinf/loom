@@ -665,12 +665,107 @@ check.scenario @{name} {{
 """
 
 
+def scales_witness(m, k, n, active):
+    """Wave64 Q8 scale-gather kernel witness.
+
+    The independent golden sums every Q8_0 block per column, so a missing or
+    misplaced gathered scale changes the result. Covers odd/even block counts,
+    inactive-row tails, partial N and a full direct-epilogue tile.
+    """
+    tag = 8
+    weights, values = bank(tag, k, n)
+    stride = len(weights) // n
+    assert stride == (k // 32) * 34
+    columns = [[half(v) for v in col[:k]] for col in values]
+    inputs = [[((r * 7 + i * 3) % 17 - 8) / 32 for i in range(k)] for r in range(m)]
+    act = pack("e", [v for row in inputs for v in row])
+    numerical = [
+        math.fsum(x * y for x, y in zip(row, col, strict=True)) if r < active else -99.0
+        for r, row in enumerate(inputs)
+        for col in columns
+    ]
+    expected = pack("f", numerical)
+    scale_bytes = n * (k // 32) * 2
+    owner = m * n + 8
+    name = f"scales_q8_0_{m}_{k}_{n}"
+    tail_setup = tail_check = ""
+    if active < m:
+        tail_type = f"tensor<{(m - active) * n}xf32>"
+        tail_setup = (
+            f"    %inactive = check.tensor.view %out offset({active * n * 4}) :"
+            f" tensor<{m * n}xf32> -> {tail_type}\n"
+        )
+        tail_check = (
+            f"      check.expect.bitwise actual(%inactive) expected(%inactive) :"
+            f" {tail_type}\n"
+        )
+    return f"""
+global.rodata.def @{name}.act = bytes("{act.hex()}")
+global.rodata.def @{name}.weight = bytes("{weights.hex()}")
+global.rodata.def @{name}.gold = bytes("{expected.hex()}")
+
+func.def @{name}.init(%input: buffer, %weight: buffer) {{
+  %zero = index.constant 0 : offset
+  %ab = index.constant {len(act)} : offset
+  %wb = index.constant {len(weights)} : offset
+  %a = global.load @{name}.act : buffer
+  %w = global.load @{name}.weight : buffer
+  buffer.copy %a[%zero], %input[%zero], %ab
+  buffer.copy %w[%zero], %weight[%zero], %wb
+  func.return
+}}
+
+func.def @{name}.reference(%count: buffer, %input: buffer, %weight: buffer, %scales: buffer, %out: buffer) {{
+  %zero = index.constant 0 : offset
+  %bytes = index.constant {len(expected)} : offset
+  %gold = global.load @{name}.gold : buffer
+  buffer.copy %gold[%zero], %out[%zero], %bytes
+  func.return
+}}
+
+command.def public @{name}.dispatch() launch(%count: buffer, %a: buffer, %w: buffer, %scales: buffer, %out: buffer) {{
+  %m = index.constant {m} : index
+  %k = index.constant {k} : index
+  %n = index.constant {n} : index
+  %stride = index.constant {stride} : offset
+  %tag = index.constant {tag} : index
+  %half = scalar.constant true : i1
+  %packed = scalar.constant false : i1
+  kernel.launch @llm.portable.mma.gather_q8_scales[%n, %k](%n, %k, %stride, %w, %scales) : [index, index](index, index, offset, buffer, buffer)
+  kernel.launch @llm.portable.mma.macro64_q8s[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %packed, %count, %a, %w, %out, %count, %count, %scales) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}}
+
+check.scenario @{name} {{
+  check.trial[1](%trial: index, %entropy: check.entropy) {{
+    %count = check.generate.fill value({active}) : tensor<1xi32>
+    %a = check.generate.fill value(127) : tensor<{len(act)}xi8>
+    %w = check.generate.fill value(127) : tensor<{len(weights)}xi8>
+    %scales = check.generate.fill value(127) : tensor<{scale_bytes}xi8>
+    %storage = check.generate.fill value(-99.0) : tensor<{owner}xf32>
+    %out = check.tensor.view %storage offset(16) : tensor<{owner}xf32> -> tensor<{m * n}xf32>
+    %before = check.tensor.view %storage offset(0) : tensor<{owner}xf32> -> tensor<4xf32>
+    %after = check.tensor.view %storage offset({(m * n + 4) * 4}) : tensor<{owner}xf32> -> tensor<4xf32>
+{tail_setup}    check.generate<@{name}.init>(%a, %w) : (tensor<{len(act)}xi8>, tensor<{len(weights)}xi8>) -> ()
+    check.compare<@{name}.dispatch, @{name}.reference>(%count, %a, %w, %scales, %out) : (tensor<1xi32>, tensor<{len(act)}xi8>, tensor<{len(weights)}xi8>, tensor<{scale_bytes}xi8>, tensor<{m * n}xf32>) -> () {{
+      check.expect.approximate actual(%out) expected(%out) atol(0.00002) rtol(0.000002) nan(same) : tensor<{m * n}xf32>, tensor<{m * n}xf32>
+{tail_check}      check.expect.bitwise actual(%before) expected(%before) : tensor<4xf32>
+      check.expect.bitwise actual(%after) expected(%after) : tensor<4xf32>
+    }}
+  }}
+  check.return
+}}
+"""
+
+
 def wave64_witnesses():
     """gfx908 wave64 dense projection regression witnesses."""
     declarations = {
         "config.def @llm.platform.projection.opaque_mma = 1 : index",
         "template.decl @llm.projection.matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)",
         "template.decl @llm.portable.projection.codebooks(%tag: index, %weight: buffer) -> (buffer, buffer)",
+        "kernel.decl @llm.portable.mma.gather_q8_scales(%N: index, %K: index) launch(%n: index, %k: index, %stride: offset, %weight: buffer, %scales: buffer)",
+        "kernel.decl @llm.portable.mma.macro64_q8s(%M: index, %N: index, %tag: index) launch(%m: index, %k: index, %n: index, %stride: offset, %tag_arg: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer, %scales: buffer)",
     }
     sources = []
     macro_cases = (
@@ -738,6 +833,10 @@ def wave64_witnesses():
     ):
         assert macro_plan(m, k, n)[1] == splits, (m, k, n, macro_plan(m, k, n))
         sources.append(staged_witness(m, k, n, active, trials=trials))
+    # Scale-gather fast path: direct kernel witnesses cover odd/even K block
+    # tails, inactive rows, partial N and the direct epilogue.
+    for m, k, n, active in ((65, 4128, 17, 60), (64, 4096, 160, 64)):
+        sources.append(scales_witness(m, k, n, active))
     return "\n".join([*sorted(declarations), *sources, ""])
 
 
