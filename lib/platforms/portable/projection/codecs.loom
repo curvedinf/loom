@@ -381,6 +381,11 @@ func.def public inline @llm.portable.projection.lowbit_half16(%tag: index, %weig
 // for device template selection before target-specific specialization.
 func.def public inline @llm.portable.projection.decode_weights16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>) {
   %decoded = scf.switch %tag -> (vector<16xf32>) {
+    case 0 {
+      %codec = index.constant 0 : index
+      %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)
+      scf.yield %packet : vector<16xf32>
+    }
     case 1 {
       %codec = index.constant 1 : index
       %packet = template.apply<@llm.portable.projection.weights16>(%codec, %weight, %origin, %column) : (index, buffer, offset, index) -> (vector<16xf32>)

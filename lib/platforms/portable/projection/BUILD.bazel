@@ -59,6 +59,7 @@ filegroup(
         "lowbit_decode.loom",
         ":lowbit_tables",
         "rows.loom",
+        "narrow_rows.loom",
         ":codebooks",
     ],
     visibility = ["//lib/platforms/portable:__pkg__"],

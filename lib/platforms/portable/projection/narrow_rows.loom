@@ -1,0 +1,187 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @llm.platform.target.wave32
+
+func.decl pure @ggml.qk.storage_geometry(%tag: index) -> (index, index)
+
+func.decl @llm.portable.projection.decode_weights16(%tag: index, %weight: buffer, %origin: offset, %column: index) -> (vector<16xf32>)
+
+func.decl @llm.active_row(%row: index, %begin: index, %fixed_count: i32, %origin: offset, %count: buffer) -> (i1)
+
+template.decl @llm.projection.matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+func.def pure inline @llm_portable_narrow_groups(%columns: index) -> (index) {
+  %four = index.constant 4 : index
+  %three = index.constant 3 : index
+  %tail = index.add %columns, %three : index
+  %groups = index.div %tail, %four : index
+  func.return %groups : index
+}
+
+func.def inline @llm_portable_narrow_dot(%tag: index, %weight: buffer, %origin: offset, %k: index, %x: vector<16xf32>) -> (f32) {
+  %weights = func.call @llm.portable.projection.decode_weights16(%tag, %weight, %origin, %k) : (index, buffer, offset, index) -> (vector<16xf32>)
+  %zero = scalar.constant 0.0 : f32
+  %sum = vector.dotf<reassoc|contract> %x, %weights, %zero : vector<16xf32>, vector<16xf32>, f32
+  func.return %sum : f32
+}
+
+func.def inline @llm_portable_narrow_partial(%tag: index, %weight: buffer, %row_bytes: offset, %columns: index, %column: index, %k: index, %x: vector<16xf32>, %zero: f32) -> (f32) {
+  %valid = index.cmp ult, %column, %columns : index
+  %value = scf.if %valid -> (f32) {
+    %bounded = index.assume %column [lt(%column, %columns)] : index
+    %origin = index.scale %bounded, %row_bytes : index, offset -> offset
+    %dot = func.call @llm_portable_narrow_dot(%tag, %weight, %origin, %k, %x) : (index, buffer, offset, index, vector<16xf32>) -> (f32)
+    scf.yield %dot : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  func.return %value : f32
+}
+
+// Narrow raw-F32 prefill projections share one activation packet across all
+// output columns. A workgroup owns one active row; its 192 threads cover up to
+// 192 K16 packets (K <= 3072). Each subgroup reduces four output columns per
+// pass, and the workgroup combines the subgroup partials in shared memory.
+template.decl @llm.portable.projection.narrow_body(%rows_arg: index, %K_arg: index, %N_arg: index, %tag: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+template.def<@llm.portable.projection.narrow_body> device @llm_portable_projection_narrow_body(%rows_arg: index, %K_arg: index, %N_arg: index, %tag: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 1, 512)] : index
+  %K = index.assume %K_arg [range(%K_arg, 16, 3072), multiple_of(%K_arg, 16)] : index
+  %N = index.assume %N_arg [range(%N_arg, 1, 64)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %four = index.constant 4 : index
+  %packet = index.constant 16 : index
+  %threads = index.constant 192 : index
+  %six = index.constant 6 : index
+  %base = index.constant 0 : offset
+  %zero_f = scalar.constant 0.0 : f32
+  %wave = target.subgroup.size : index
+  %waves = index.div %threads, %wave : index
+  %groups = func.call pure @llm_portable_narrow_groups(%N) : (index) -> (index)
+  %row0 = kernel.workgroup.id<y> : index
+  %row_ok = index.cmp ult, %row0, %rows : index
+  %live = scf.if %row_ok -> (i1) {
+    %active = func.call @llm.active_row(%row0, %row_origin, %fixed_count, %count_origin, %count) : (index, index, i32, offset, buffer) -> (i1)
+    scf.yield %active : i1
+  } else {
+    %no = scalar.constant false : i1
+    scf.yield %no : i1
+  }
+  scf.if %live {
+    %row = index.assume %row0 [lt(%row0, %rows)] : index
+    %thread0 = kernel.workitem.id<x> : index
+    %thread = index.assume %thread0 [lt(%thread0, %threads)] : index
+    %lane = kernel.subgroup.lane.id : index
+    %subgroup = kernel.subgroup.id : index
+    %k_thread = index.mul %thread, %packet : index
+    %k_live = index.cmp ult, %k_thread, %K : index
+    %k_select = scf.select %k_live, %k_thread, %zero : index
+    %last = index.sub %K, %packet : index
+    %k = index.assume %k_select [le(%k_select, %last), multiple_of(%k_select, 16)] : index
+    %x = scf.if %k_live -> (vector<16xf32>) {
+      %x_view = buffer.view %input[%base] : buffer -> view<[%rows]x[%K]xf32>
+      %values = vector.load %x_view[%row, %k] : view<[%rows]x[%K]xf32> -> vector<16xf32>
+      scf.yield %values : vector<16xf32>
+    } else {
+      %zeros = vector.splatf 0.0 : vector<16xf32>
+      scf.yield %zeros : vector<16xf32>
+    }
+    %block0, %width0 = func.call pure @ggml.qk.storage_geometry(%tag) : (index) -> (index, index)
+    %block = index.assume %block0 [range(%block0, 1, 256)] : index
+    %blocks = index.div %K, %block : index
+    %row_bytes_i = index.mul %blocks, %width0 : index
+    %row_bytes = index.cast %row_bytes_i : index to offset
+    %lds_bytes = index.constant 1536 : offset
+    %lds = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+    %partials = buffer.view %lds[%base] : buffer -> view<6x64xf32>
+    %empty = vector.splatf 0.0 : vector<4xf32>
+    scf.for %group = [%zero to %groups step %one] {
+      %c0 = index.mul %group, %four : index
+      %c1 = index.add %c0, %one : index
+      %c2 = index.add %c0, %two : index
+      %c3 = index.add %c0, %three : index
+      %p0 = func.call @llm_portable_narrow_partial(%tag, %weight, %row_bytes, %N, %c0, %k, %x, %zero_f) : (index, buffer, offset, index, index, index, vector<16xf32>, f32) -> (f32)
+      %p1 = func.call @llm_portable_narrow_partial(%tag, %weight, %row_bytes, %N, %c1, %k, %x, %zero_f) : (index, buffer, offset, index, index, index, vector<16xf32>, f32) -> (f32)
+      %p2 = func.call @llm_portable_narrow_partial(%tag, %weight, %row_bytes, %N, %c2, %k, %x, %zero_f) : (index, buffer, offset, index, index, index, vector<16xf32>, f32) -> (f32)
+      %p3 = func.call @llm_portable_narrow_partial(%tag, %weight, %row_bytes, %N, %c3, %k, %x, %zero_f) : (index, buffer, offset, index, index, index, vector<16xf32>, f32) -> (f32)
+      %v0 = vector.insert %p0 into %empty[0] : f32, vector<4xf32>
+      %v1 = vector.insert %p1 into %v0[1] : f32, vector<4xf32>
+      %v2 = vector.insert %p2 into %v1[2] : f32, vector<4xf32>
+      %v3 = vector.insert %p3 into %v2[3] : f32, vector<4xf32>
+      %reduced = kernel.subgroup.reduce<addf> %v3 : vector<4xf32>
+      %lane_zero = index.cmp eq, %lane, %zero : index
+      scf.if %lane_zero {
+        %c0_bound = index.assume %c0 [lt(%c0, 64), multiple_of(%c0, 4)] : index
+        vector.store %reduced, %partials[%subgroup, %c0_bound] : vector<4xf32>, view<6x64xf32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %writer = index.cmp ult, %thread, %N : index
+    scf.if %writer {
+      %column = index.assume %thread [lt(%thread, %N)] : index
+      %sum = scf.for %w = [%zero to %waves step %one](%acc = %zero_f : f32) -> (f32) {
+        %wave_i = index.assume %w [lt(%w, %six)] : index
+        %partial = view.load %partials[%wave_i, %column] : view<6x64xf32> -> f32
+        %next = scalar.addf %acc, %partial : f32
+        scf.yield %next : f32
+      }
+      %output_view = buffer.view %output[%base] : buffer -> view<[%rows]x[%N]xf32>
+      view.store %sum, %output_view[%row, %column] : f32, view<[%rows]x[%N]xf32>
+    }
+  }
+  template.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.projection.narrow_f32(%launch_rows: index, %columns: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 192 : index
+  kernel.launch.config workgroups(%one, %launch_rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %K: index, %N: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.constant 0 : index
+  template.apply<@llm.portable.projection.narrow_body>(%rows, %K, %N, %tag, %row_origin, %fixed_count, %count_origin, %count, %input, %weight, %output) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@llm.platform.target.wave32) @llm.portable.projection.narrow_q8(%launch_rows: index, %columns: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 192 : index
+  kernel.launch.config workgroups(%one, %launch_rows, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %K: index, %N: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %tag = index.constant 8 : index
+  template.apply<@llm.portable.projection.narrow_body>(%rows, %K, %N, %tag, %row_origin, %fixed_count, %count_origin, %count, %input, %weight, %output) : (index, index, index, index, index, i32, offset, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.def<@llm.projection.matrix> priority(45) @llm_portable_matrix_narrow_f32(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 0), range(%rows, 17, 512), range(%K, 16, 3072), multiple_of(%K, 16), range(%N, 1, 64)] {
+  %four = index.constant 4 : index
+  %zero = index.constant 0 : index
+  %base = index.constant 0 : offset
+  %dynamic = scalar.constant -1 : i32
+  %row_bytes = index.mul %K, %four : index
+  %expected = index.mul %N, %row_bytes : index
+  %exact = index.cmp eq, %B, %expected : index
+  scf.if %exact {
+    kernel.launch @llm.portable.projection.narrow_f32[%rows, %N](%rows, %K, %N, %zero, %dynamic, %base, %count, %input, %weight, %output) : [index, index](index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return
+}
+
+template.def<@llm.projection.matrix> priority(45) @llm_portable_matrix_narrow_q8(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [eq(%tag, 8), range(%rows, 17, 512), range(%K, 32, 3072), multiple_of(%K, 32), range(%N, 1, 63)] {
+  %thirty_two = index.constant 32 : index
+  %thirty_four = index.constant 34 : index
+  %zero = index.constant 0 : index
+  %base = index.constant 0 : offset
+  %dynamic = scalar.constant -1 : i32
+  %blocks = index.div %K, %thirty_two : index
+  %row_bytes = index.mul %blocks, %thirty_four : index
+  %expected = index.mul %N, %row_bytes : index
+  %exact = index.cmp eq, %B, %expected : index
+  scf.if %exact {
+    kernel.launch @llm.portable.projection.narrow_q8[%rows, %N](%rows, %K, %N, %zero, %dynamic, %base, %count, %input, %weight, %output) : [index, index](index, index, index, index, i32, offset, buffer, buffer, view<[%B]xi8>, buffer)
+  }
+  template.return
+}
