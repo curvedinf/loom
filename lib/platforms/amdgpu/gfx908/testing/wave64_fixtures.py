@@ -327,8 +327,187 @@ def routing_file(prep):
             tolerances={"weights": (2e-4, 5e-4)},
         )
     )
+    lines.extend(batch_routing_checks(prep))
     lines.extend(wide_projection_checks(prep))
     return "".join(lines)
+
+
+def batch_routing_checks(prep):
+    """Production wide_topk template checks for the six-token prefill path.
+
+    The first case spans two LDS width segments and a partial second tile, the
+    second truncates the active count so later rows must be cleared, and the
+    third forces exact top-score ties to preserve lower-expert ordering.
+    """
+    lines = []
+
+    def command(tokens, experts, width, topk, scale, count):
+        biased = "scalar.constant true : i1"
+        command = f"""  %tokens = index.constant {tokens} : index
+  %experts = index.constant {experts} : index
+  %width = index.constant {width} : index
+  %top = index.constant {topk} : index
+  %scale = scalar.constant {scale!r} : f32
+  %biased = {biased}
+  %softmax = scalar.constant false : i1
+  %normalization = index.constant 0 : index
+  %groups = index.constant 0 : index
+  %selected = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %input_view = buffer.view %input[%origin] : buffer -> view<{tokens}x{width}xf32>
+  %router_view = buffer.view %router[%origin] : buffer -> view<{experts}x{width}xf32>
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %bias_view = buffer.view %bias[%origin] : buffer -> view<{experts}xf32>
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<{tokens}x{topk}xi32>
+  %weights_view = buffer.view %weights[%origin] : buffer -> view<{tokens}x{topk}xf32>
+  template.apply<@llm.routing.wide_topk>(%tokens, %experts, %width, %top, %scale, %biased, %softmax, %normalization, %groups, %selected, %input_view, %router_view, %count_view, %bias_view, %ids_view, %weights_view) : (index, index, index, index, f32, i1, i1, index, index, index, view<{tokens}x{width}xf32>, view<{experts}x{width}xf32>, view<3xi32>, view<{experts}xf32>, view<{tokens}x{topk}xi32>, view<{tokens}x{topk}xf32>)
+"""
+        return command
+
+    def append_case(
+        name,
+        tokens,
+        experts,
+        width,
+        topk,
+        scale,
+        inputs,
+        router,
+        bias,
+        count,
+        ids,
+        weights,
+    ):
+        lines.append(
+            prep.scenario(
+                name,
+                [
+                    ("input", "f32", tokens * width, -777.0),
+                    ("router", "f32", experts * width, -777.0),
+                    ("bias", "f32", experts, -777.0),
+                    ("count", "i32", 3, -99),
+                    ("ids", "i32", tokens * topk, -99),
+                    ("weights", "f32", tokens * topk, -777.0),
+                ],
+                {
+                    "input": prep.bytes_of([v for row in inputs for v in row], "f"),
+                    "router": prep.bytes_of([v for row in router for v in row], "f"),
+                    "bias": prep.bytes_of(bias, "f"),
+                    "count": prep.bytes_of(count, "i"),
+                },
+                {
+                    "ids": prep.bytes_of(ids, "i"),
+                    "weights": prep.bytes_of(weights, "f"),
+                },
+                command(tokens, experts, width, topk, scale, count),
+                approximate=("weights",),
+                tolerances={"weights": (2e-4, 5e-4)},
+            )
+        )
+
+    # Two width segments, partial second tile, and an uneven eight-wave bank.
+    tokens, experts, width, topk = 7, 288, 2304, 8
+    scale = f32(3.16)
+    inputs = [
+        [f32((((k * 5 + t * 3) % 17) - 8) / 32.0) for k in range(width)]
+        for t in range(tokens)
+    ]
+    router = [
+        [f32((((k * 7 + e * 3) % 23) - 11) / 32.0) for k in range(width)]
+        for e in range(experts)
+    ]
+    bias = [f32((((e * 37) % 512) - 256) / 64.0) for e in range(experts)]
+    ids, weights = [], []
+    for row in inputs:
+        logits = [
+            f32(sum(row[k] * router[e][k] for k in range(width)))
+            for e in range(experts)
+        ]
+        case_ids, case_weights = selection(logits, bias, topk, scale)
+        ids.extend(case_ids)
+        weights.extend(case_weights)
+    append_case(
+        "gfx908.routing_batch6_segments",
+        tokens,
+        experts,
+        width,
+        topk,
+        scale,
+        inputs,
+        router,
+        bias,
+        [tokens, 0, 0],
+        ids,
+        weights,
+    )
+
+    # Active-count truncation clears the remaining token rows.
+    tokens, experts, width, topk, active = 7, 288, 512, 8, 5
+    inputs = [
+        [f32((((k * 5 + t * 3) % 17) - 8) / 32.0) for k in range(width)]
+        for t in range(tokens)
+    ]
+    router = [
+        [f32((((k * 7 + e * 3) % 23) - 11) / 32.0) for k in range(width)]
+        for e in range(experts)
+    ]
+    bias = [f32((((e * 37) % 512) - 256) / 64.0) for e in range(experts)]
+    ids, weights = [], []
+    for token, row in enumerate(inputs):
+        if token < active:
+            logits = [
+                f32(sum(row[k] * router[e][k] for k in range(width)))
+                for e in range(experts)
+            ]
+            case_ids, case_weights = selection(logits, bias, topk, scale)
+            ids.extend(case_ids)
+            weights.extend(case_weights)
+        else:
+            ids.extend([0] * topk)
+            weights.extend([0.0] * topk)
+    append_case(
+        "gfx908.routing_batch6_truncated",
+        tokens,
+        experts,
+        width,
+        topk,
+        scale,
+        inputs,
+        router,
+        bias,
+        [active, 0, 0],
+        ids,
+        weights,
+    )
+
+    # Exact top-score ties keep lower expert ids and deterministic weights.
+    tokens, experts, width, topk = 5, 288, 512, 8
+    scale = f32(3.0)
+    inputs = [[f32(0.0)] * width for _ in range(tokens)]
+    router = [[f32(0.0)] * width for _ in range(experts)]
+    bias = [f32(0.5 if e % 2 == 0 else 0.0) for e in range(experts)]
+    tie_ids = list(range(0, 16, 2))
+    probability = sigmoid(0.0)
+    total = f32(0.0)
+    for _ in range(topk):
+        total = f32(total + probability)
+    denominator = max(total, 6.103515625e-05)
+    tie_weight = f32(f32(probability / denominator) * scale)
+    append_case(
+        "gfx908.routing_batch6_ties",
+        tokens,
+        experts,
+        width,
+        topk,
+        scale,
+        inputs,
+        router,
+        bias,
+        [tokens, 0, 0],
+        tie_ids * tokens,
+        [tie_weight] * (tokens * topk),
+    )
+    return lines
 
 
 def probe_kernel(name, projection):
