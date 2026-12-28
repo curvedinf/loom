@@ -942,6 +942,650 @@ func.def public inline @llm.routing.project_f32_token_batch6(%experts_arg: index
   func.return
 }
 
+// 16-lane cluster projection for 6 tokens: each cluster owns four router rows.
+func.def public inline @llm.routing.project_f32_token_batch6_cluster(%experts_arg: index, %width_arg: index, %seg_start_arg: index, %seg_width_arg: index, %cap_arg: index, %first_seg: i1, %rows: buffer, %router: buffer, %logits: buffer) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %cC = index.constant 16 : index
+  %cMask = index.constant 15 : index
+  %cStep = index.constant 16 : index
+  %chunkw = index.constant 64 : index
+  %unroll_factor = index.constant 4 : index
+  %wave_width = target.subgroup.size : index
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 63)] : index
+  %wave_id = kernel.subgroup.id : index
+  %wave = index.assume %wave_id [range(%wave_id, 0, 7)] : index
+  %threads = kernel.workgroup.size<x> : index
+  %stride = index.div %threads, %wave_width : index
+  %experts = index.assume %experts_arg [range(%experts_arg, 32, 512), multiple_of(%experts_arg, 32)] : index
+  %width = index.assume %width_arg [range(%width_arg, 512, 4096), multiple_of(%width_arg, 256)] : index
+  %seg_start = index.assume %seg_start_arg [lt(%seg_start_arg, %width_arg)] : index
+  %seg_width = index.assume %seg_width_arg [multiple_of(%seg_width_arg, 256), lt(%seg_width_arg, 2049)] : index
+  %cap = index.assume %cap_arg [multiple_of(%cap_arg, 256)] : index
+  %chunks = index.div %seg_width, %chunkw : index
+  %epw = index.div %experts, %stride : index
+  %wave_base = index.mul %wave, %epw : index
+  %row_total = index.mul %c6, %cap : index
+  %w_total = index.mul %experts, %width : index
+  %w_total4 = index.sub %w_total, %c4 : index
+  %row_total4 = index.sub %row_total, %c4 : index
+  %logit_total = index.mul %c6, %experts : index
+  %x = buffer.view %rows[%zero] : buffer -> view<[%row_total]xf32>
+  %w = buffer.view %router[%zero] : buffer -> view<[%w_total]xf32>
+  %lt = buffer.view %logits[%zero] : buffer -> view<[%logit_total]xf32>
+  %cluster_raw = index.shrui %lane, %c4 : index
+  %cluster = index.assume %cluster_raw [range(%cluster_raw, 0, 3)] : index
+  %cl_raw = index.andi %lane, %cMask : index
+  %cl = index.assume %cl_raw [range(%cl_raw, 0, 15)] : index
+  %lane4 = index.mul %cl, %c4 : index
+  %leader = index.cmp eq, %cl, %c0 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %le1 = index.mul %experts, %c1 : index
+  %le2 = index.mul %experts, %c2 : index
+  %le3 = index.mul %experts, %c3 : index
+  %le4 = index.mul %experts, %c4 : index
+  %le5 = index.mul %experts, %c5 : index
+  %tbase0 = index.mul %cap, %c0 : index
+  %tbase1 = index.mul %cap, %c1 : index
+  %tbase2 = index.mul %cap, %c2 : index
+  %tbase3 = index.mul %cap, %c3 : index
+  %tbase4 = index.mul %cap, %c4 : index
+  %tbase5 = index.mul %cap, %c5 : index
+  scf.for %j = [%c0 to %epw step %cStep] {
+    %jb = index.assume %j [lt(%j, %epw)] : index
+    %blk = index.madd %cluster, %c4, %jb : index
+    %blk_ok = index.cmp ult, %blk, %epw : index
+    %blk_safe = scf.select %blk_ok, %blk, %c0 : index
+    %ebase0 = index.add %wave_base, %blk_safe : index
+    %ebase = index.assume %ebase0 [lt(%ebase0, %experts)] : index
+    %e0_raw = index.add %ebase, %c0 : index
+    %e0 = index.assume %e0_raw [lt(%e0_raw, %experts)] : index
+    %row0 = index.mul %e0, %width : index
+    %e1_raw = index.add %ebase, %c1 : index
+    %e1 = index.assume %e1_raw [lt(%e1_raw, %experts)] : index
+    %row1 = index.mul %e1, %width : index
+    %e2_raw = index.add %ebase, %c2 : index
+    %e2 = index.assume %e2_raw [lt(%e2_raw, %experts)] : index
+    %row2 = index.mul %e2, %width : index
+    %e3_raw = index.add %ebase, %c3 : index
+    %e3 = index.assume %e3_raw [lt(%e3_raw, %experts)] : index
+    %row3 = index.mul %e3, %width : index
+    %a0_0, %a0_1, %a0_2, %a0_3, %a0_4, %a0_5, %a1_0, %a1_1, %a1_2, %a1_3, %a1_4, %a1_5, %a2_0, %a2_1, %a2_2, %a2_3, %a2_4, %a2_5, %a3_0, %a3_1, %a3_2, %a3_3, %a3_4, %a3_5 = scf.for %c = [%c0 to %chunks step %c1](%a0_0 = %zero_f : f32, %a0_1 = %zero_f : f32, %a0_2 = %zero_f : f32, %a0_3 = %zero_f : f32, %a0_4 = %zero_f : f32, %a0_5 = %zero_f : f32, %a1_0 = %zero_f : f32, %a1_1 = %zero_f : f32, %a1_2 = %zero_f : f32, %a1_3 = %zero_f : f32, %a1_4 = %zero_f : f32, %a1_5 = %zero_f : f32, %a2_0 = %zero_f : f32, %a2_1 = %zero_f : f32, %a2_2 = %zero_f : f32, %a2_3 = %zero_f : f32, %a2_4 = %zero_f : f32, %a2_5 = %zero_f : f32, %a3_0 = %zero_f : f32, %a3_1 = %zero_f : f32, %a3_2 = %zero_f : f32, %a3_3 = %zero_f : f32, %a3_4 = %zero_f : f32, %a3_5 = %zero_f : f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) unroll(%unroll_factor) {
+      %cb = index.assume %c [lt(%c, %chunks)] : index
+      %c_off = index.mul %cb, %chunkw : index
+      %c_lane = index.add %c_off, %lane4 : index
+      %g_col = index.add %seg_start, %c_lane : index
+      %g_col_b = index.assume %g_col [lt(%g_col, %width)] : index
+      %wi0_raw = index.add %row0, %g_col_b : index
+      %wi0 = index.assume %wi0_raw [le(%wi0_raw, %w_total4)] : index
+      %wv0 = vector.load %w[%wi0] : view<[%w_total]xf32> -> vector<4xf32>
+      %wi1_raw = index.add %row1, %g_col_b : index
+      %wi1 = index.assume %wi1_raw [le(%wi1_raw, %w_total4)] : index
+      %wv1 = vector.load %w[%wi1] : view<[%w_total]xf32> -> vector<4xf32>
+      %wi2_raw = index.add %row2, %g_col_b : index
+      %wi2 = index.assume %wi2_raw [le(%wi2_raw, %w_total4)] : index
+      %wv2 = vector.load %w[%wi2] : view<[%w_total]xf32> -> vector<4xf32>
+      %wi3_raw = index.add %row3, %g_col_b : index
+      %wi3 = index.assume %wi3_raw [le(%wi3_raw, %w_total4)] : index
+      %wv3 = vector.load %w[%wi3] : view<[%w_total]xf32> -> vector<4xf32>
+      %xo0_raw = index.add %tbase0, %c_lane : index
+      %xo0 = index.assume %xo0_raw [le(%xo0_raw, %row_total4)] : index
+      %xv0 = vector.load %x[%xo0] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_0 = func.call @llm.routing.dot4(%xv0, %wv0, %a0_0) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_0 = func.call @llm.routing.dot4(%xv0, %wv1, %a1_0) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_0 = func.call @llm.routing.dot4(%xv0, %wv2, %a2_0) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_0 = func.call @llm.routing.dot4(%xv0, %wv3, %a3_0) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo1_raw = index.add %tbase1, %c_lane : index
+      %xo1 = index.assume %xo1_raw [le(%xo1_raw, %row_total4)] : index
+      %xv1 = vector.load %x[%xo1] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_1 = func.call @llm.routing.dot4(%xv1, %wv0, %a0_1) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_1 = func.call @llm.routing.dot4(%xv1, %wv1, %a1_1) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_1 = func.call @llm.routing.dot4(%xv1, %wv2, %a2_1) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_1 = func.call @llm.routing.dot4(%xv1, %wv3, %a3_1) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo2_raw = index.add %tbase2, %c_lane : index
+      %xo2 = index.assume %xo2_raw [le(%xo2_raw, %row_total4)] : index
+      %xv2 = vector.load %x[%xo2] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_2 = func.call @llm.routing.dot4(%xv2, %wv0, %a0_2) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_2 = func.call @llm.routing.dot4(%xv2, %wv1, %a1_2) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_2 = func.call @llm.routing.dot4(%xv2, %wv2, %a2_2) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_2 = func.call @llm.routing.dot4(%xv2, %wv3, %a3_2) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo3_raw = index.add %tbase3, %c_lane : index
+      %xo3 = index.assume %xo3_raw [le(%xo3_raw, %row_total4)] : index
+      %xv3 = vector.load %x[%xo3] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_3 = func.call @llm.routing.dot4(%xv3, %wv0, %a0_3) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_3 = func.call @llm.routing.dot4(%xv3, %wv1, %a1_3) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_3 = func.call @llm.routing.dot4(%xv3, %wv2, %a2_3) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_3 = func.call @llm.routing.dot4(%xv3, %wv3, %a3_3) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo4_raw = index.add %tbase4, %c_lane : index
+      %xo4 = index.assume %xo4_raw [le(%xo4_raw, %row_total4)] : index
+      %xv4 = vector.load %x[%xo4] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_4 = func.call @llm.routing.dot4(%xv4, %wv0, %a0_4) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_4 = func.call @llm.routing.dot4(%xv4, %wv1, %a1_4) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_4 = func.call @llm.routing.dot4(%xv4, %wv2, %a2_4) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_4 = func.call @llm.routing.dot4(%xv4, %wv3, %a3_4) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo5_raw = index.add %tbase5, %c_lane : index
+      %xo5 = index.assume %xo5_raw [le(%xo5_raw, %row_total4)] : index
+      %xv5 = vector.load %x[%xo5] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_5 = func.call @llm.routing.dot4(%xv5, %wv0, %a0_5) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_5 = func.call @llm.routing.dot4(%xv5, %wv1, %a1_5) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_5 = func.call @llm.routing.dot4(%xv5, %wv2, %a2_5) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_5 = func.call @llm.routing.dot4(%xv5, %wv3, %a3_5) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      scf.yield %na0_0, %na0_1, %na0_2, %na0_3, %na0_4, %na0_5, %na1_0, %na1_1, %na1_2, %na1_3, %na1_4, %na1_5, %na2_0, %na2_1, %na2_2, %na2_3, %na2_4, %na2_5, %na3_0, %na3_1, %na3_2, %na3_3, %na3_4, %na3_5 : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
+    }
+    %r0_0 = kernel.subgroup.reduce<addf> %a0_0 {cluster_size = 16} : f32
+    %r0_1 = kernel.subgroup.reduce<addf> %a0_1 {cluster_size = 16} : f32
+    %r0_2 = kernel.subgroup.reduce<addf> %a0_2 {cluster_size = 16} : f32
+    %r0_3 = kernel.subgroup.reduce<addf> %a0_3 {cluster_size = 16} : f32
+    %r0_4 = kernel.subgroup.reduce<addf> %a0_4 {cluster_size = 16} : f32
+    %r0_5 = kernel.subgroup.reduce<addf> %a0_5 {cluster_size = 16} : f32
+    %r1_0 = kernel.subgroup.reduce<addf> %a1_0 {cluster_size = 16} : f32
+    %r1_1 = kernel.subgroup.reduce<addf> %a1_1 {cluster_size = 16} : f32
+    %r1_2 = kernel.subgroup.reduce<addf> %a1_2 {cluster_size = 16} : f32
+    %r1_3 = kernel.subgroup.reduce<addf> %a1_3 {cluster_size = 16} : f32
+    %r1_4 = kernel.subgroup.reduce<addf> %a1_4 {cluster_size = 16} : f32
+    %r1_5 = kernel.subgroup.reduce<addf> %a1_5 {cluster_size = 16} : f32
+    %r2_0 = kernel.subgroup.reduce<addf> %a2_0 {cluster_size = 16} : f32
+    %r2_1 = kernel.subgroup.reduce<addf> %a2_1 {cluster_size = 16} : f32
+    %r2_2 = kernel.subgroup.reduce<addf> %a2_2 {cluster_size = 16} : f32
+    %r2_3 = kernel.subgroup.reduce<addf> %a2_3 {cluster_size = 16} : f32
+    %r2_4 = kernel.subgroup.reduce<addf> %a2_4 {cluster_size = 16} : f32
+    %r2_5 = kernel.subgroup.reduce<addf> %a2_5 {cluster_size = 16} : f32
+    %r3_0 = kernel.subgroup.reduce<addf> %a3_0 {cluster_size = 16} : f32
+    %r3_1 = kernel.subgroup.reduce<addf> %a3_1 {cluster_size = 16} : f32
+    %r3_2 = kernel.subgroup.reduce<addf> %a3_2 {cluster_size = 16} : f32
+    %r3_3 = kernel.subgroup.reduce<addf> %a3_3 {cluster_size = 16} : f32
+    %r3_4 = kernel.subgroup.reduce<addf> %a3_4 {cluster_size = 16} : f32
+    %r3_5 = kernel.subgroup.reduce<addf> %a3_5 {cluster_size = 16} : f32
+    %writer = scalar.andi %leader, %blk_ok : i1
+    scf.if %writer {
+      %lo0_1 = index.add %e0, %le1 : index
+      %lo0_2 = index.add %e0, %le2 : index
+      %lo0_3 = index.add %e0, %le3 : index
+      %lo0_4 = index.add %e0, %le4 : index
+      %lo0_5 = index.add %e0, %le5 : index
+      %lo1_1 = index.add %e1, %le1 : index
+      %lo1_2 = index.add %e1, %le2 : index
+      %lo1_3 = index.add %e1, %le3 : index
+      %lo1_4 = index.add %e1, %le4 : index
+      %lo1_5 = index.add %e1, %le5 : index
+      %lo2_1 = index.add %e2, %le1 : index
+      %lo2_2 = index.add %e2, %le2 : index
+      %lo2_3 = index.add %e2, %le3 : index
+      %lo2_4 = index.add %e2, %le4 : index
+      %lo2_5 = index.add %e2, %le5 : index
+      %lo3_1 = index.add %e3, %le1 : index
+      %lo3_2 = index.add %e3, %le2 : index
+      %lo3_3 = index.add %e3, %le3 : index
+      %lo3_4 = index.add %e3, %le4 : index
+      %lo3_5 = index.add %e3, %le5 : index
+      scf.if %first_seg {
+        view.store %r0_0, %lt[%e0] : f32, view<[%logit_total]xf32>
+        view.store %r0_1, %lt[%lo0_1] : f32, view<[%logit_total]xf32>
+        view.store %r0_2, %lt[%lo0_2] : f32, view<[%logit_total]xf32>
+        view.store %r0_3, %lt[%lo0_3] : f32, view<[%logit_total]xf32>
+        view.store %r0_4, %lt[%lo0_4] : f32, view<[%logit_total]xf32>
+        view.store %r0_5, %lt[%lo0_5] : f32, view<[%logit_total]xf32>
+        view.store %r1_0, %lt[%e1] : f32, view<[%logit_total]xf32>
+        view.store %r1_1, %lt[%lo1_1] : f32, view<[%logit_total]xf32>
+        view.store %r1_2, %lt[%lo1_2] : f32, view<[%logit_total]xf32>
+        view.store %r1_3, %lt[%lo1_3] : f32, view<[%logit_total]xf32>
+        view.store %r1_4, %lt[%lo1_4] : f32, view<[%logit_total]xf32>
+        view.store %r1_5, %lt[%lo1_5] : f32, view<[%logit_total]xf32>
+        view.store %r2_0, %lt[%e2] : f32, view<[%logit_total]xf32>
+        view.store %r2_1, %lt[%lo2_1] : f32, view<[%logit_total]xf32>
+        view.store %r2_2, %lt[%lo2_2] : f32, view<[%logit_total]xf32>
+        view.store %r2_3, %lt[%lo2_3] : f32, view<[%logit_total]xf32>
+        view.store %r2_4, %lt[%lo2_4] : f32, view<[%logit_total]xf32>
+        view.store %r2_5, %lt[%lo2_5] : f32, view<[%logit_total]xf32>
+        view.store %r3_0, %lt[%e3] : f32, view<[%logit_total]xf32>
+        view.store %r3_1, %lt[%lo3_1] : f32, view<[%logit_total]xf32>
+        view.store %r3_2, %lt[%lo3_2] : f32, view<[%logit_total]xf32>
+        view.store %r3_3, %lt[%lo3_3] : f32, view<[%logit_total]xf32>
+        view.store %r3_4, %lt[%lo3_4] : f32, view<[%logit_total]xf32>
+        view.store %r3_5, %lt[%lo3_5] : f32, view<[%logit_total]xf32>
+      } else {
+        %old0_0 = view.load %lt[%e0] : view<[%logit_total]xf32> -> f32
+        %sum0_0 = scalar.addf %old0_0, %r0_0 : f32
+        view.store %sum0_0, %lt[%e0] : f32, view<[%logit_total]xf32>
+        %old0_1 = view.load %lt[%lo0_1] : view<[%logit_total]xf32> -> f32
+        %sum0_1 = scalar.addf %old0_1, %r0_1 : f32
+        view.store %sum0_1, %lt[%lo0_1] : f32, view<[%logit_total]xf32>
+        %old0_2 = view.load %lt[%lo0_2] : view<[%logit_total]xf32> -> f32
+        %sum0_2 = scalar.addf %old0_2, %r0_2 : f32
+        view.store %sum0_2, %lt[%lo0_2] : f32, view<[%logit_total]xf32>
+        %old0_3 = view.load %lt[%lo0_3] : view<[%logit_total]xf32> -> f32
+        %sum0_3 = scalar.addf %old0_3, %r0_3 : f32
+        view.store %sum0_3, %lt[%lo0_3] : f32, view<[%logit_total]xf32>
+        %old0_4 = view.load %lt[%lo0_4] : view<[%logit_total]xf32> -> f32
+        %sum0_4 = scalar.addf %old0_4, %r0_4 : f32
+        view.store %sum0_4, %lt[%lo0_4] : f32, view<[%logit_total]xf32>
+        %old0_5 = view.load %lt[%lo0_5] : view<[%logit_total]xf32> -> f32
+        %sum0_5 = scalar.addf %old0_5, %r0_5 : f32
+        view.store %sum0_5, %lt[%lo0_5] : f32, view<[%logit_total]xf32>
+        %old1_0 = view.load %lt[%e1] : view<[%logit_total]xf32> -> f32
+        %sum1_0 = scalar.addf %old1_0, %r1_0 : f32
+        view.store %sum1_0, %lt[%e1] : f32, view<[%logit_total]xf32>
+        %old1_1 = view.load %lt[%lo1_1] : view<[%logit_total]xf32> -> f32
+        %sum1_1 = scalar.addf %old1_1, %r1_1 : f32
+        view.store %sum1_1, %lt[%lo1_1] : f32, view<[%logit_total]xf32>
+        %old1_2 = view.load %lt[%lo1_2] : view<[%logit_total]xf32> -> f32
+        %sum1_2 = scalar.addf %old1_2, %r1_2 : f32
+        view.store %sum1_2, %lt[%lo1_2] : f32, view<[%logit_total]xf32>
+        %old1_3 = view.load %lt[%lo1_3] : view<[%logit_total]xf32> -> f32
+        %sum1_3 = scalar.addf %old1_3, %r1_3 : f32
+        view.store %sum1_3, %lt[%lo1_3] : f32, view<[%logit_total]xf32>
+        %old1_4 = view.load %lt[%lo1_4] : view<[%logit_total]xf32> -> f32
+        %sum1_4 = scalar.addf %old1_4, %r1_4 : f32
+        view.store %sum1_4, %lt[%lo1_4] : f32, view<[%logit_total]xf32>
+        %old1_5 = view.load %lt[%lo1_5] : view<[%logit_total]xf32> -> f32
+        %sum1_5 = scalar.addf %old1_5, %r1_5 : f32
+        view.store %sum1_5, %lt[%lo1_5] : f32, view<[%logit_total]xf32>
+        %old2_0 = view.load %lt[%e2] : view<[%logit_total]xf32> -> f32
+        %sum2_0 = scalar.addf %old2_0, %r2_0 : f32
+        view.store %sum2_0, %lt[%e2] : f32, view<[%logit_total]xf32>
+        %old2_1 = view.load %lt[%lo2_1] : view<[%logit_total]xf32> -> f32
+        %sum2_1 = scalar.addf %old2_1, %r2_1 : f32
+        view.store %sum2_1, %lt[%lo2_1] : f32, view<[%logit_total]xf32>
+        %old2_2 = view.load %lt[%lo2_2] : view<[%logit_total]xf32> -> f32
+        %sum2_2 = scalar.addf %old2_2, %r2_2 : f32
+        view.store %sum2_2, %lt[%lo2_2] : f32, view<[%logit_total]xf32>
+        %old2_3 = view.load %lt[%lo2_3] : view<[%logit_total]xf32> -> f32
+        %sum2_3 = scalar.addf %old2_3, %r2_3 : f32
+        view.store %sum2_3, %lt[%lo2_3] : f32, view<[%logit_total]xf32>
+        %old2_4 = view.load %lt[%lo2_4] : view<[%logit_total]xf32> -> f32
+        %sum2_4 = scalar.addf %old2_4, %r2_4 : f32
+        view.store %sum2_4, %lt[%lo2_4] : f32, view<[%logit_total]xf32>
+        %old2_5 = view.load %lt[%lo2_5] : view<[%logit_total]xf32> -> f32
+        %sum2_5 = scalar.addf %old2_5, %r2_5 : f32
+        view.store %sum2_5, %lt[%lo2_5] : f32, view<[%logit_total]xf32>
+        %old3_0 = view.load %lt[%e3] : view<[%logit_total]xf32> -> f32
+        %sum3_0 = scalar.addf %old3_0, %r3_0 : f32
+        view.store %sum3_0, %lt[%e3] : f32, view<[%logit_total]xf32>
+        %old3_1 = view.load %lt[%lo3_1] : view<[%logit_total]xf32> -> f32
+        %sum3_1 = scalar.addf %old3_1, %r3_1 : f32
+        view.store %sum3_1, %lt[%lo3_1] : f32, view<[%logit_total]xf32>
+        %old3_2 = view.load %lt[%lo3_2] : view<[%logit_total]xf32> -> f32
+        %sum3_2 = scalar.addf %old3_2, %r3_2 : f32
+        view.store %sum3_2, %lt[%lo3_2] : f32, view<[%logit_total]xf32>
+        %old3_3 = view.load %lt[%lo3_3] : view<[%logit_total]xf32> -> f32
+        %sum3_3 = scalar.addf %old3_3, %r3_3 : f32
+        view.store %sum3_3, %lt[%lo3_3] : f32, view<[%logit_total]xf32>
+        %old3_4 = view.load %lt[%lo3_4] : view<[%logit_total]xf32> -> f32
+        %sum3_4 = scalar.addf %old3_4, %r3_4 : f32
+        view.store %sum3_4, %lt[%lo3_4] : f32, view<[%logit_total]xf32>
+        %old3_5 = view.load %lt[%lo3_5] : view<[%logit_total]xf32> -> f32
+        %sum3_5 = scalar.addf %old3_5, %r3_5 : f32
+        view.store %sum3_5, %lt[%lo3_5] : f32, view<[%logit_total]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+// 4-lane cluster projection for 8 tokens: each cluster owns four router rows.
+func.def public inline @llm.routing.project_f32_token_batch8_cluster(%experts_arg: index, %width_arg: index, %seg_start_arg: index, %seg_width_arg: index, %cap_arg: index, %first_seg: i1, %rows: buffer, %router: buffer, %logits: buffer) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %cC = index.constant 4 : index
+  %cMask = index.constant 3 : index
+  %cStep = index.constant 64 : index
+  %chunkw = index.constant 16 : index
+  %unroll_factor = index.constant 8 : index
+  %wave_width = target.subgroup.size : index
+  %lane_id = kernel.subgroup.lane.id : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 63)] : index
+  %wave_id = kernel.subgroup.id : index
+  %wave = index.assume %wave_id [range(%wave_id, 0, 7)] : index
+  %threads = kernel.workgroup.size<x> : index
+  %stride = index.div %threads, %wave_width : index
+  %experts = index.assume %experts_arg [range(%experts_arg, 32, 512), multiple_of(%experts_arg, 32)] : index
+  %width = index.assume %width_arg [range(%width_arg, 512, 4096), multiple_of(%width_arg, 256)] : index
+  %seg_start = index.assume %seg_start_arg [lt(%seg_start_arg, %width_arg)] : index
+  %seg_width = index.assume %seg_width_arg [multiple_of(%seg_width_arg, 256), lt(%seg_width_arg, 2049)] : index
+  %cap = index.assume %cap_arg [multiple_of(%cap_arg, 256)] : index
+  %chunks = index.div %seg_width, %chunkw : index
+  %epw = index.div %experts, %stride : index
+  %wave_base = index.mul %wave, %epw : index
+  %row_total = index.mul %c8, %cap : index
+  %w_total = index.mul %experts, %width : index
+  %w_total4 = index.sub %w_total, %c4 : index
+  %row_total4 = index.sub %row_total, %c4 : index
+  %logit_total = index.mul %c8, %experts : index
+  %x = buffer.view %rows[%zero] : buffer -> view<[%row_total]xf32>
+  %w = buffer.view %router[%zero] : buffer -> view<[%w_total]xf32>
+  %lt = buffer.view %logits[%zero] : buffer -> view<[%logit_total]xf32>
+  %cluster_raw = index.shrui %lane, %c2 : index
+  %cluster = index.assume %cluster_raw [range(%cluster_raw, 0, 15)] : index
+  %cl_raw = index.andi %lane, %cMask : index
+  %cl = index.assume %cl_raw [range(%cl_raw, 0, 3)] : index
+  %lane4 = index.mul %cl, %c4 : index
+  %leader = index.cmp eq, %cl, %c0 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %le1 = index.mul %experts, %c1 : index
+  %le2 = index.mul %experts, %c2 : index
+  %le3 = index.mul %experts, %c3 : index
+  %le4 = index.mul %experts, %c4 : index
+  %le5 = index.mul %experts, %c5 : index
+  %le6 = index.mul %experts, %c6 : index
+  %le7 = index.mul %experts, %c7 : index
+  %tbase0 = index.mul %cap, %c0 : index
+  %tbase1 = index.mul %cap, %c1 : index
+  %tbase2 = index.mul %cap, %c2 : index
+  %tbase3 = index.mul %cap, %c3 : index
+  %tbase4 = index.mul %cap, %c4 : index
+  %tbase5 = index.mul %cap, %c5 : index
+  %tbase6 = index.mul %cap, %c6 : index
+  %tbase7 = index.mul %cap, %c7 : index
+  scf.for %j = [%c0 to %epw step %cStep] {
+    %jb = index.assume %j [lt(%j, %epw)] : index
+    %blk = index.madd %cluster, %c4, %jb : index
+    %blk_ok = index.cmp ult, %blk, %epw : index
+    %blk_safe = scf.select %blk_ok, %blk, %c0 : index
+    %ebase0 = index.add %wave_base, %blk_safe : index
+    %ebase = index.assume %ebase0 [lt(%ebase0, %experts)] : index
+    %e0_raw = index.add %ebase, %c0 : index
+    %e0 = index.assume %e0_raw [lt(%e0_raw, %experts)] : index
+    %row0 = index.mul %e0, %width : index
+    %e1_raw = index.add %ebase, %c1 : index
+    %e1 = index.assume %e1_raw [lt(%e1_raw, %experts)] : index
+    %row1 = index.mul %e1, %width : index
+    %e2_raw = index.add %ebase, %c2 : index
+    %e2 = index.assume %e2_raw [lt(%e2_raw, %experts)] : index
+    %row2 = index.mul %e2, %width : index
+    %e3_raw = index.add %ebase, %c3 : index
+    %e3 = index.assume %e3_raw [lt(%e3_raw, %experts)] : index
+    %row3 = index.mul %e3, %width : index
+    %a0_0, %a0_1, %a0_2, %a0_3, %a0_4, %a0_5, %a0_6, %a0_7, %a1_0, %a1_1, %a1_2, %a1_3, %a1_4, %a1_5, %a1_6, %a1_7, %a2_0, %a2_1, %a2_2, %a2_3, %a2_4, %a2_5, %a2_6, %a2_7, %a3_0, %a3_1, %a3_2, %a3_3, %a3_4, %a3_5, %a3_6, %a3_7 = scf.for %c = [%c0 to %chunks step %c1](%a0_0 = %zero_f : f32, %a0_1 = %zero_f : f32, %a0_2 = %zero_f : f32, %a0_3 = %zero_f : f32, %a0_4 = %zero_f : f32, %a0_5 = %zero_f : f32, %a0_6 = %zero_f : f32, %a0_7 = %zero_f : f32, %a1_0 = %zero_f : f32, %a1_1 = %zero_f : f32, %a1_2 = %zero_f : f32, %a1_3 = %zero_f : f32, %a1_4 = %zero_f : f32, %a1_5 = %zero_f : f32, %a1_6 = %zero_f : f32, %a1_7 = %zero_f : f32, %a2_0 = %zero_f : f32, %a2_1 = %zero_f : f32, %a2_2 = %zero_f : f32, %a2_3 = %zero_f : f32, %a2_4 = %zero_f : f32, %a2_5 = %zero_f : f32, %a2_6 = %zero_f : f32, %a2_7 = %zero_f : f32, %a3_0 = %zero_f : f32, %a3_1 = %zero_f : f32, %a3_2 = %zero_f : f32, %a3_3 = %zero_f : f32, %a3_4 = %zero_f : f32, %a3_5 = %zero_f : f32, %a3_6 = %zero_f : f32, %a3_7 = %zero_f : f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) unroll(%unroll_factor) {
+      %cb = index.assume %c [lt(%c, %chunks)] : index
+      %c_off = index.mul %cb, %chunkw : index
+      %c_lane = index.add %c_off, %lane4 : index
+      %g_col = index.add %seg_start, %c_lane : index
+      %g_col_b = index.assume %g_col [lt(%g_col, %width)] : index
+      %wi0_raw = index.add %row0, %g_col_b : index
+      %wi0 = index.assume %wi0_raw [le(%wi0_raw, %w_total4)] : index
+      %wv0 = vector.load %w[%wi0] : view<[%w_total]xf32> -> vector<4xf32>
+      %wi1_raw = index.add %row1, %g_col_b : index
+      %wi1 = index.assume %wi1_raw [le(%wi1_raw, %w_total4)] : index
+      %wv1 = vector.load %w[%wi1] : view<[%w_total]xf32> -> vector<4xf32>
+      %wi2_raw = index.add %row2, %g_col_b : index
+      %wi2 = index.assume %wi2_raw [le(%wi2_raw, %w_total4)] : index
+      %wv2 = vector.load %w[%wi2] : view<[%w_total]xf32> -> vector<4xf32>
+      %wi3_raw = index.add %row3, %g_col_b : index
+      %wi3 = index.assume %wi3_raw [le(%wi3_raw, %w_total4)] : index
+      %wv3 = vector.load %w[%wi3] : view<[%w_total]xf32> -> vector<4xf32>
+      %xo0_raw = index.add %tbase0, %c_lane : index
+      %xo0 = index.assume %xo0_raw [le(%xo0_raw, %row_total4)] : index
+      %xv0 = vector.load %x[%xo0] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_0 = func.call @llm.routing.dot4(%xv0, %wv0, %a0_0) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_0 = func.call @llm.routing.dot4(%xv0, %wv1, %a1_0) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_0 = func.call @llm.routing.dot4(%xv0, %wv2, %a2_0) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_0 = func.call @llm.routing.dot4(%xv0, %wv3, %a3_0) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo1_raw = index.add %tbase1, %c_lane : index
+      %xo1 = index.assume %xo1_raw [le(%xo1_raw, %row_total4)] : index
+      %xv1 = vector.load %x[%xo1] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_1 = func.call @llm.routing.dot4(%xv1, %wv0, %a0_1) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_1 = func.call @llm.routing.dot4(%xv1, %wv1, %a1_1) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_1 = func.call @llm.routing.dot4(%xv1, %wv2, %a2_1) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_1 = func.call @llm.routing.dot4(%xv1, %wv3, %a3_1) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo2_raw = index.add %tbase2, %c_lane : index
+      %xo2 = index.assume %xo2_raw [le(%xo2_raw, %row_total4)] : index
+      %xv2 = vector.load %x[%xo2] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_2 = func.call @llm.routing.dot4(%xv2, %wv0, %a0_2) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_2 = func.call @llm.routing.dot4(%xv2, %wv1, %a1_2) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_2 = func.call @llm.routing.dot4(%xv2, %wv2, %a2_2) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_2 = func.call @llm.routing.dot4(%xv2, %wv3, %a3_2) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo3_raw = index.add %tbase3, %c_lane : index
+      %xo3 = index.assume %xo3_raw [le(%xo3_raw, %row_total4)] : index
+      %xv3 = vector.load %x[%xo3] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_3 = func.call @llm.routing.dot4(%xv3, %wv0, %a0_3) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_3 = func.call @llm.routing.dot4(%xv3, %wv1, %a1_3) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_3 = func.call @llm.routing.dot4(%xv3, %wv2, %a2_3) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_3 = func.call @llm.routing.dot4(%xv3, %wv3, %a3_3) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo4_raw = index.add %tbase4, %c_lane : index
+      %xo4 = index.assume %xo4_raw [le(%xo4_raw, %row_total4)] : index
+      %xv4 = vector.load %x[%xo4] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_4 = func.call @llm.routing.dot4(%xv4, %wv0, %a0_4) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_4 = func.call @llm.routing.dot4(%xv4, %wv1, %a1_4) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_4 = func.call @llm.routing.dot4(%xv4, %wv2, %a2_4) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_4 = func.call @llm.routing.dot4(%xv4, %wv3, %a3_4) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo5_raw = index.add %tbase5, %c_lane : index
+      %xo5 = index.assume %xo5_raw [le(%xo5_raw, %row_total4)] : index
+      %xv5 = vector.load %x[%xo5] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_5 = func.call @llm.routing.dot4(%xv5, %wv0, %a0_5) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_5 = func.call @llm.routing.dot4(%xv5, %wv1, %a1_5) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_5 = func.call @llm.routing.dot4(%xv5, %wv2, %a2_5) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_5 = func.call @llm.routing.dot4(%xv5, %wv3, %a3_5) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo6_raw = index.add %tbase6, %c_lane : index
+      %xo6 = index.assume %xo6_raw [le(%xo6_raw, %row_total4)] : index
+      %xv6 = vector.load %x[%xo6] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_6 = func.call @llm.routing.dot4(%xv6, %wv0, %a0_6) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_6 = func.call @llm.routing.dot4(%xv6, %wv1, %a1_6) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_6 = func.call @llm.routing.dot4(%xv6, %wv2, %a2_6) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_6 = func.call @llm.routing.dot4(%xv6, %wv3, %a3_6) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %xo7_raw = index.add %tbase7, %c_lane : index
+      %xo7 = index.assume %xo7_raw [le(%xo7_raw, %row_total4)] : index
+      %xv7 = vector.load %x[%xo7] : view<[%row_total]xf32> -> vector<4xf32>
+      %na0_7 = func.call @llm.routing.dot4(%xv7, %wv0, %a0_7) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na1_7 = func.call @llm.routing.dot4(%xv7, %wv1, %a1_7) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na2_7 = func.call @llm.routing.dot4(%xv7, %wv2, %a2_7) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      %na3_7 = func.call @llm.routing.dot4(%xv7, %wv3, %a3_7) : (vector<4xf32>, vector<4xf32>, f32) -> (f32)
+      scf.yield %na0_0, %na0_1, %na0_2, %na0_3, %na0_4, %na0_5, %na0_6, %na0_7, %na1_0, %na1_1, %na1_2, %na1_3, %na1_4, %na1_5, %na1_6, %na1_7, %na2_0, %na2_1, %na2_2, %na2_3, %na2_4, %na2_5, %na2_6, %na2_7, %na3_0, %na3_1, %na3_2, %na3_3, %na3_4, %na3_5, %na3_6, %na3_7 : f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32
+    }
+    %r0_0 = kernel.subgroup.reduce<addf> %a0_0 {cluster_size = 4} : f32
+    %r0_1 = kernel.subgroup.reduce<addf> %a0_1 {cluster_size = 4} : f32
+    %r0_2 = kernel.subgroup.reduce<addf> %a0_2 {cluster_size = 4} : f32
+    %r0_3 = kernel.subgroup.reduce<addf> %a0_3 {cluster_size = 4} : f32
+    %r0_4 = kernel.subgroup.reduce<addf> %a0_4 {cluster_size = 4} : f32
+    %r0_5 = kernel.subgroup.reduce<addf> %a0_5 {cluster_size = 4} : f32
+    %r0_6 = kernel.subgroup.reduce<addf> %a0_6 {cluster_size = 4} : f32
+    %r0_7 = kernel.subgroup.reduce<addf> %a0_7 {cluster_size = 4} : f32
+    %r1_0 = kernel.subgroup.reduce<addf> %a1_0 {cluster_size = 4} : f32
+    %r1_1 = kernel.subgroup.reduce<addf> %a1_1 {cluster_size = 4} : f32
+    %r1_2 = kernel.subgroup.reduce<addf> %a1_2 {cluster_size = 4} : f32
+    %r1_3 = kernel.subgroup.reduce<addf> %a1_3 {cluster_size = 4} : f32
+    %r1_4 = kernel.subgroup.reduce<addf> %a1_4 {cluster_size = 4} : f32
+    %r1_5 = kernel.subgroup.reduce<addf> %a1_5 {cluster_size = 4} : f32
+    %r1_6 = kernel.subgroup.reduce<addf> %a1_6 {cluster_size = 4} : f32
+    %r1_7 = kernel.subgroup.reduce<addf> %a1_7 {cluster_size = 4} : f32
+    %r2_0 = kernel.subgroup.reduce<addf> %a2_0 {cluster_size = 4} : f32
+    %r2_1 = kernel.subgroup.reduce<addf> %a2_1 {cluster_size = 4} : f32
+    %r2_2 = kernel.subgroup.reduce<addf> %a2_2 {cluster_size = 4} : f32
+    %r2_3 = kernel.subgroup.reduce<addf> %a2_3 {cluster_size = 4} : f32
+    %r2_4 = kernel.subgroup.reduce<addf> %a2_4 {cluster_size = 4} : f32
+    %r2_5 = kernel.subgroup.reduce<addf> %a2_5 {cluster_size = 4} : f32
+    %r2_6 = kernel.subgroup.reduce<addf> %a2_6 {cluster_size = 4} : f32
+    %r2_7 = kernel.subgroup.reduce<addf> %a2_7 {cluster_size = 4} : f32
+    %r3_0 = kernel.subgroup.reduce<addf> %a3_0 {cluster_size = 4} : f32
+    %r3_1 = kernel.subgroup.reduce<addf> %a3_1 {cluster_size = 4} : f32
+    %r3_2 = kernel.subgroup.reduce<addf> %a3_2 {cluster_size = 4} : f32
+    %r3_3 = kernel.subgroup.reduce<addf> %a3_3 {cluster_size = 4} : f32
+    %r3_4 = kernel.subgroup.reduce<addf> %a3_4 {cluster_size = 4} : f32
+    %r3_5 = kernel.subgroup.reduce<addf> %a3_5 {cluster_size = 4} : f32
+    %r3_6 = kernel.subgroup.reduce<addf> %a3_6 {cluster_size = 4} : f32
+    %r3_7 = kernel.subgroup.reduce<addf> %a3_7 {cluster_size = 4} : f32
+    %writer = scalar.andi %leader, %blk_ok : i1
+    scf.if %writer {
+      %lo0_1 = index.add %e0, %le1 : index
+      %lo0_2 = index.add %e0, %le2 : index
+      %lo0_3 = index.add %e0, %le3 : index
+      %lo0_4 = index.add %e0, %le4 : index
+      %lo0_5 = index.add %e0, %le5 : index
+      %lo0_6 = index.add %e0, %le6 : index
+      %lo0_7 = index.add %e0, %le7 : index
+      %lo1_1 = index.add %e1, %le1 : index
+      %lo1_2 = index.add %e1, %le2 : index
+      %lo1_3 = index.add %e1, %le3 : index
+      %lo1_4 = index.add %e1, %le4 : index
+      %lo1_5 = index.add %e1, %le5 : index
+      %lo1_6 = index.add %e1, %le6 : index
+      %lo1_7 = index.add %e1, %le7 : index
+      %lo2_1 = index.add %e2, %le1 : index
+      %lo2_2 = index.add %e2, %le2 : index
+      %lo2_3 = index.add %e2, %le3 : index
+      %lo2_4 = index.add %e2, %le4 : index
+      %lo2_5 = index.add %e2, %le5 : index
+      %lo2_6 = index.add %e2, %le6 : index
+      %lo2_7 = index.add %e2, %le7 : index
+      %lo3_1 = index.add %e3, %le1 : index
+      %lo3_2 = index.add %e3, %le2 : index
+      %lo3_3 = index.add %e3, %le3 : index
+      %lo3_4 = index.add %e3, %le4 : index
+      %lo3_5 = index.add %e3, %le5 : index
+      %lo3_6 = index.add %e3, %le6 : index
+      %lo3_7 = index.add %e3, %le7 : index
+      scf.if %first_seg {
+        view.store %r0_0, %lt[%e0] : f32, view<[%logit_total]xf32>
+        view.store %r0_1, %lt[%lo0_1] : f32, view<[%logit_total]xf32>
+        view.store %r0_2, %lt[%lo0_2] : f32, view<[%logit_total]xf32>
+        view.store %r0_3, %lt[%lo0_3] : f32, view<[%logit_total]xf32>
+        view.store %r0_4, %lt[%lo0_4] : f32, view<[%logit_total]xf32>
+        view.store %r0_5, %lt[%lo0_5] : f32, view<[%logit_total]xf32>
+        view.store %r0_6, %lt[%lo0_6] : f32, view<[%logit_total]xf32>
+        view.store %r0_7, %lt[%lo0_7] : f32, view<[%logit_total]xf32>
+        view.store %r1_0, %lt[%e1] : f32, view<[%logit_total]xf32>
+        view.store %r1_1, %lt[%lo1_1] : f32, view<[%logit_total]xf32>
+        view.store %r1_2, %lt[%lo1_2] : f32, view<[%logit_total]xf32>
+        view.store %r1_3, %lt[%lo1_3] : f32, view<[%logit_total]xf32>
+        view.store %r1_4, %lt[%lo1_4] : f32, view<[%logit_total]xf32>
+        view.store %r1_5, %lt[%lo1_5] : f32, view<[%logit_total]xf32>
+        view.store %r1_6, %lt[%lo1_6] : f32, view<[%logit_total]xf32>
+        view.store %r1_7, %lt[%lo1_7] : f32, view<[%logit_total]xf32>
+        view.store %r2_0, %lt[%e2] : f32, view<[%logit_total]xf32>
+        view.store %r2_1, %lt[%lo2_1] : f32, view<[%logit_total]xf32>
+        view.store %r2_2, %lt[%lo2_2] : f32, view<[%logit_total]xf32>
+        view.store %r2_3, %lt[%lo2_3] : f32, view<[%logit_total]xf32>
+        view.store %r2_4, %lt[%lo2_4] : f32, view<[%logit_total]xf32>
+        view.store %r2_5, %lt[%lo2_5] : f32, view<[%logit_total]xf32>
+        view.store %r2_6, %lt[%lo2_6] : f32, view<[%logit_total]xf32>
+        view.store %r2_7, %lt[%lo2_7] : f32, view<[%logit_total]xf32>
+        view.store %r3_0, %lt[%e3] : f32, view<[%logit_total]xf32>
+        view.store %r3_1, %lt[%lo3_1] : f32, view<[%logit_total]xf32>
+        view.store %r3_2, %lt[%lo3_2] : f32, view<[%logit_total]xf32>
+        view.store %r3_3, %lt[%lo3_3] : f32, view<[%logit_total]xf32>
+        view.store %r3_4, %lt[%lo3_4] : f32, view<[%logit_total]xf32>
+        view.store %r3_5, %lt[%lo3_5] : f32, view<[%logit_total]xf32>
+        view.store %r3_6, %lt[%lo3_6] : f32, view<[%logit_total]xf32>
+        view.store %r3_7, %lt[%lo3_7] : f32, view<[%logit_total]xf32>
+      } else {
+        %old0_0 = view.load %lt[%e0] : view<[%logit_total]xf32> -> f32
+        %sum0_0 = scalar.addf %old0_0, %r0_0 : f32
+        view.store %sum0_0, %lt[%e0] : f32, view<[%logit_total]xf32>
+        %old0_1 = view.load %lt[%lo0_1] : view<[%logit_total]xf32> -> f32
+        %sum0_1 = scalar.addf %old0_1, %r0_1 : f32
+        view.store %sum0_1, %lt[%lo0_1] : f32, view<[%logit_total]xf32>
+        %old0_2 = view.load %lt[%lo0_2] : view<[%logit_total]xf32> -> f32
+        %sum0_2 = scalar.addf %old0_2, %r0_2 : f32
+        view.store %sum0_2, %lt[%lo0_2] : f32, view<[%logit_total]xf32>
+        %old0_3 = view.load %lt[%lo0_3] : view<[%logit_total]xf32> -> f32
+        %sum0_3 = scalar.addf %old0_3, %r0_3 : f32
+        view.store %sum0_3, %lt[%lo0_3] : f32, view<[%logit_total]xf32>
+        %old0_4 = view.load %lt[%lo0_4] : view<[%logit_total]xf32> -> f32
+        %sum0_4 = scalar.addf %old0_4, %r0_4 : f32
+        view.store %sum0_4, %lt[%lo0_4] : f32, view<[%logit_total]xf32>
+        %old0_5 = view.load %lt[%lo0_5] : view<[%logit_total]xf32> -> f32
+        %sum0_5 = scalar.addf %old0_5, %r0_5 : f32
+        view.store %sum0_5, %lt[%lo0_5] : f32, view<[%logit_total]xf32>
+        %old0_6 = view.load %lt[%lo0_6] : view<[%logit_total]xf32> -> f32
+        %sum0_6 = scalar.addf %old0_6, %r0_6 : f32
+        view.store %sum0_6, %lt[%lo0_6] : f32, view<[%logit_total]xf32>
+        %old0_7 = view.load %lt[%lo0_7] : view<[%logit_total]xf32> -> f32
+        %sum0_7 = scalar.addf %old0_7, %r0_7 : f32
+        view.store %sum0_7, %lt[%lo0_7] : f32, view<[%logit_total]xf32>
+        %old1_0 = view.load %lt[%e1] : view<[%logit_total]xf32> -> f32
+        %sum1_0 = scalar.addf %old1_0, %r1_0 : f32
+        view.store %sum1_0, %lt[%e1] : f32, view<[%logit_total]xf32>
+        %old1_1 = view.load %lt[%lo1_1] : view<[%logit_total]xf32> -> f32
+        %sum1_1 = scalar.addf %old1_1, %r1_1 : f32
+        view.store %sum1_1, %lt[%lo1_1] : f32, view<[%logit_total]xf32>
+        %old1_2 = view.load %lt[%lo1_2] : view<[%logit_total]xf32> -> f32
+        %sum1_2 = scalar.addf %old1_2, %r1_2 : f32
+        view.store %sum1_2, %lt[%lo1_2] : f32, view<[%logit_total]xf32>
+        %old1_3 = view.load %lt[%lo1_3] : view<[%logit_total]xf32> -> f32
+        %sum1_3 = scalar.addf %old1_3, %r1_3 : f32
+        view.store %sum1_3, %lt[%lo1_3] : f32, view<[%logit_total]xf32>
+        %old1_4 = view.load %lt[%lo1_4] : view<[%logit_total]xf32> -> f32
+        %sum1_4 = scalar.addf %old1_4, %r1_4 : f32
+        view.store %sum1_4, %lt[%lo1_4] : f32, view<[%logit_total]xf32>
+        %old1_5 = view.load %lt[%lo1_5] : view<[%logit_total]xf32> -> f32
+        %sum1_5 = scalar.addf %old1_5, %r1_5 : f32
+        view.store %sum1_5, %lt[%lo1_5] : f32, view<[%logit_total]xf32>
+        %old1_6 = view.load %lt[%lo1_6] : view<[%logit_total]xf32> -> f32
+        %sum1_6 = scalar.addf %old1_6, %r1_6 : f32
+        view.store %sum1_6, %lt[%lo1_6] : f32, view<[%logit_total]xf32>
+        %old1_7 = view.load %lt[%lo1_7] : view<[%logit_total]xf32> -> f32
+        %sum1_7 = scalar.addf %old1_7, %r1_7 : f32
+        view.store %sum1_7, %lt[%lo1_7] : f32, view<[%logit_total]xf32>
+        %old2_0 = view.load %lt[%e2] : view<[%logit_total]xf32> -> f32
+        %sum2_0 = scalar.addf %old2_0, %r2_0 : f32
+        view.store %sum2_0, %lt[%e2] : f32, view<[%logit_total]xf32>
+        %old2_1 = view.load %lt[%lo2_1] : view<[%logit_total]xf32> -> f32
+        %sum2_1 = scalar.addf %old2_1, %r2_1 : f32
+        view.store %sum2_1, %lt[%lo2_1] : f32, view<[%logit_total]xf32>
+        %old2_2 = view.load %lt[%lo2_2] : view<[%logit_total]xf32> -> f32
+        %sum2_2 = scalar.addf %old2_2, %r2_2 : f32
+        view.store %sum2_2, %lt[%lo2_2] : f32, view<[%logit_total]xf32>
+        %old2_3 = view.load %lt[%lo2_3] : view<[%logit_total]xf32> -> f32
+        %sum2_3 = scalar.addf %old2_3, %r2_3 : f32
+        view.store %sum2_3, %lt[%lo2_3] : f32, view<[%logit_total]xf32>
+        %old2_4 = view.load %lt[%lo2_4] : view<[%logit_total]xf32> -> f32
+        %sum2_4 = scalar.addf %old2_4, %r2_4 : f32
+        view.store %sum2_4, %lt[%lo2_4] : f32, view<[%logit_total]xf32>
+        %old2_5 = view.load %lt[%lo2_5] : view<[%logit_total]xf32> -> f32
+        %sum2_5 = scalar.addf %old2_5, %r2_5 : f32
+        view.store %sum2_5, %lt[%lo2_5] : f32, view<[%logit_total]xf32>
+        %old2_6 = view.load %lt[%lo2_6] : view<[%logit_total]xf32> -> f32
+        %sum2_6 = scalar.addf %old2_6, %r2_6 : f32
+        view.store %sum2_6, %lt[%lo2_6] : f32, view<[%logit_total]xf32>
+        %old2_7 = view.load %lt[%lo2_7] : view<[%logit_total]xf32> -> f32
+        %sum2_7 = scalar.addf %old2_7, %r2_7 : f32
+        view.store %sum2_7, %lt[%lo2_7] : f32, view<[%logit_total]xf32>
+        %old3_0 = view.load %lt[%e3] : view<[%logit_total]xf32> -> f32
+        %sum3_0 = scalar.addf %old3_0, %r3_0 : f32
+        view.store %sum3_0, %lt[%e3] : f32, view<[%logit_total]xf32>
+        %old3_1 = view.load %lt[%lo3_1] : view<[%logit_total]xf32> -> f32
+        %sum3_1 = scalar.addf %old3_1, %r3_1 : f32
+        view.store %sum3_1, %lt[%lo3_1] : f32, view<[%logit_total]xf32>
+        %old3_2 = view.load %lt[%lo3_2] : view<[%logit_total]xf32> -> f32
+        %sum3_2 = scalar.addf %old3_2, %r3_2 : f32
+        view.store %sum3_2, %lt[%lo3_2] : f32, view<[%logit_total]xf32>
+        %old3_3 = view.load %lt[%lo3_3] : view<[%logit_total]xf32> -> f32
+        %sum3_3 = scalar.addf %old3_3, %r3_3 : f32
+        view.store %sum3_3, %lt[%lo3_3] : f32, view<[%logit_total]xf32>
+        %old3_4 = view.load %lt[%lo3_4] : view<[%logit_total]xf32> -> f32
+        %sum3_4 = scalar.addf %old3_4, %r3_4 : f32
+        view.store %sum3_4, %lt[%lo3_4] : f32, view<[%logit_total]xf32>
+        %old3_5 = view.load %lt[%lo3_5] : view<[%logit_total]xf32> -> f32
+        %sum3_5 = scalar.addf %old3_5, %r3_5 : f32
+        view.store %sum3_5, %lt[%lo3_5] : f32, view<[%logit_total]xf32>
+        %old3_6 = view.load %lt[%lo3_6] : view<[%logit_total]xf32> -> f32
+        %sum3_6 = scalar.addf %old3_6, %r3_6 : f32
+        view.store %sum3_6, %lt[%lo3_6] : f32, view<[%logit_total]xf32>
+        %old3_7 = view.load %lt[%lo3_7] : view<[%logit_total]xf32> -> f32
+        %sum3_7 = scalar.addf %old3_7, %r3_7 : f32
+        view.store %sum3_7, %lt[%lo3_7] : f32, view<[%logit_total]xf32>
+      }
+    }
+  }
+  func.return
+}
+
 func.def public inline @llm.routing.project_f32_pair(%width_arg: index, %experts_arg: index, %token0: index, %token1: index, %input: buffer, %weight: buffer, %logits0: buffer, %logits1: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index

@@ -328,6 +328,7 @@ def routing_file(prep):
         )
     )
     lines.extend(batch_routing_checks(prep))
+    lines.extend(cluster_routing_checks(prep))
     lines.extend(wide_projection_checks(prep))
     return "".join(lines)
 
@@ -506,6 +507,191 @@ def batch_routing_checks(prep):
         [tokens, 0, 0],
         tie_ids * tokens,
         [tie_weight] * (tokens * topk),
+    )
+    return lines
+
+
+def cluster_routing_checks(prep):
+    """Production wide_topk checks for the cluster-routed prefill paths.
+
+    The first case dispatches the eight-token cluster kernel across a partial
+    active-count tail; the second and third exercise the general six-token
+    cluster kernel across width segments, truncated rows, and a small bank.
+    """
+    lines = []
+
+    def command(tokens, experts, width, topk, scale, active):
+        command = f"""  %tokens = index.constant {tokens} : index
+  %experts = index.constant {experts} : index
+  %width = index.constant {width} : index
+  %top = index.constant {topk} : index
+  %scale = scalar.constant {scale!r} : f32
+  %biased = scalar.constant true : i1
+  %softmax = scalar.constant false : i1
+  %normalization = index.constant 0 : index
+  %groups = index.constant 0 : index
+  %selected = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %input_view = buffer.view %input[%origin] : buffer -> view<{tokens}x{width}xf32>
+  %router_view = buffer.view %router[%origin] : buffer -> view<{experts}x{width}xf32>
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %bias_view = buffer.view %bias[%origin] : buffer -> view<{experts}xf32>
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<{tokens}x{topk}xi32>
+  %weights_view = buffer.view %weights[%origin] : buffer -> view<{tokens}x{topk}xf32>
+  template.apply<@llm.routing.wide_topk>(%tokens, %experts, %width, %top, %scale, %biased, %softmax, %normalization, %groups, %selected, %input_view, %router_view, %count_view, %bias_view, %ids_view, %weights_view) : (index, index, index, index, f32, i1, i1, index, index, index, view<{tokens}x{width}xf32>, view<{experts}x{width}xf32>, view<3xi32>, view<{experts}xf32>, view<{tokens}x{topk}xi32>, view<{tokens}x{topk}xf32>)
+"""
+        return command
+
+    def append_case(
+        name,
+        tokens,
+        experts,
+        width,
+        topk,
+        scale,
+        inputs,
+        router,
+        bias,
+        count,
+        ids,
+        weights,
+    ):
+        lines.append(
+            prep.scenario(
+                name,
+                [
+                    ("input", "f32", tokens * width, -777.0),
+                    ("router", "f32", experts * width, -777.0),
+                    ("bias", "f32", experts, -777.0),
+                    ("count", "i32", 3, -99),
+                    ("ids", "i32", tokens * topk, -99),
+                    ("weights", "f32", tokens * topk, -777.0),
+                ],
+                {
+                    "input": prep.bytes_of([v for row in inputs for v in row], "f"),
+                    "router": prep.bytes_of([v for row in router for v in row], "f"),
+                    "bias": prep.bytes_of(bias, "f"),
+                    "count": prep.bytes_of(count, "i"),
+                },
+                {
+                    "ids": prep.bytes_of(ids, "i"),
+                    "weights": prep.bytes_of(weights, "f"),
+                },
+                command(tokens, experts, width, topk, scale, count[0]),
+                approximate=("weights",),
+                tolerances={"weights": (2e-4, 5e-4)},
+            )
+        )
+
+    # Eight-token cluster path: minimum qualifying shape with a truncated tail.
+    tokens, experts, width, topk, active = 384, 512, 1536, 8, 381
+    scale = f32(3.16)
+    base = [f32((((k * 5) % 17) - 8) / 32.0) for k in range(width)]
+    inputs = [base for _ in range(tokens)]
+    router = [
+        [f32((((k * 7 + e * 3) % 23) - 11) / 32.0) for k in range(width)]
+        for e in range(experts)
+    ]
+    bias = [f32((((e * 37) % 512) - 256) / 64.0) for e in range(experts)]
+    row_logits = [
+        f32(sum(base[k] * router[e][k] for k in range(width))) for e in range(experts)
+    ]
+    row_ids, row_weights = selection(row_logits, bias, topk, scale)
+    ids, weights = [], []
+    for token in range(tokens):
+        if token < active:
+            ids.extend(row_ids)
+            weights.extend(row_weights)
+        else:
+            ids.extend([0] * topk)
+            weights.extend([0.0] * topk)
+    append_case(
+        "gfx908.routing_batch8_cluster",
+        tokens,
+        experts,
+        width,
+        topk,
+        scale,
+        inputs,
+        router,
+        bias,
+        [active, 0, 0],
+        ids,
+        weights,
+    )
+
+    # General six-token cluster path: two width segments and truncated rows.
+    tokens, experts, width, topk, active = 7, 128, 2304, 8, 5
+    inputs = [
+        [f32((((k * 5 + t * 3) % 17) - 8) / 32.0) for k in range(width)]
+        for t in range(tokens)
+    ]
+    router = [
+        [f32((((k * 7 + e * 3) % 23) - 11) / 32.0) for k in range(width)]
+        for e in range(experts)
+    ]
+    bias = [f32((((e * 37) % 512) - 256) / 64.0) for e in range(experts)]
+    ids, weights = [], []
+    for token, row in enumerate(inputs):
+        if token < active:
+            logits = [
+                f32(sum(row[k] * router[e][k] for k in range(width)))
+                for e in range(experts)
+            ]
+            case_ids, case_weights = selection(logits, bias, topk, scale)
+            ids.extend(case_ids)
+            weights.extend(case_weights)
+        else:
+            ids.extend([0] * topk)
+            weights.extend([0.0] * topk)
+    append_case(
+        "gfx908.routing_batch6_cluster_segments",
+        tokens,
+        experts,
+        width,
+        topk,
+        scale,
+        inputs,
+        router,
+        bias,
+        [active, 0, 0],
+        ids,
+        weights,
+    )
+
+    # Single-segment six-token cluster path with an inactive tail slot.
+    tokens, experts, width, topk = 5, 512, 512, 10
+    inputs = [
+        [f32((((k * 5 + t * 3) % 17) - 8) / 32.0) for k in range(width)]
+        for t in range(tokens)
+    ]
+    router = [
+        [f32((((k * 7 + e * 3) % 23) - 11) / 32.0) for k in range(width)]
+        for e in range(experts)
+    ]
+    bias = [f32((((e * 37) % 512) - 256) / 64.0) for e in range(experts)]
+    ids, weights = [], []
+    for row in inputs:
+        logits = [
+            f32(sum(row[k] * router[e][k] for k in range(width)))
+            for e in range(experts)
+        ]
+        case_ids, case_weights = selection(logits, bias, topk, scale)
+        ids.extend(case_ids)
+        weights.extend(case_weights)
+    append_case(
+        "gfx908.routing_batch6_cluster_single",
+        tokens,
+        experts,
+        width,
+        topk,
+        scale,
+        inputs,
+        router,
+        bias,
+        [tokens, 0, 0],
+        ids,
+        weights,
     )
     return lines
 
