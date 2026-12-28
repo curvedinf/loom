@@ -70,6 +70,7 @@ func.def inline @llm_portable_mma_packed_values4(%input: buffer, %width: index, 
 // and with 64-byte rows rows 0, 2, 4 and 6 of a half-wave share banks. The
 // four idle elements per row cost 1 KB per macro64 workgroup and leave its
 // residency tier unchanged.
+
 template.decl @llm.portable.mma.stage_input(%tm: index, %m: index, %k: index, %codec: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %depth: index, %bank: index, %left: buffer, %input: buffer)
 
 template.def<@llm.portable.mma.stage_input> device @llm_portable_mma_stage_input(%tm: index, %m: index, %k: index, %codec: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %depth: index, %bank: index, %left: buffer, %input: buffer) {
@@ -555,1230 +556,6 @@ template.def<@llm.portable.mma.macro.body_split> device @llm_portable_mma_macro_
   template.return
 }
 
-// Wide 64x128 macro tile: eight waves each own a 32x32 output block
-// (four 16x16 F32 accumulators). Each K32 panel reads four LHS and four RHS
-// fragments for eight MFMAs, one third fewer LDS fragment reads per output
-// than the 16x32 wave tile, while one workgroup stages each activation row
-// across twice as many output columns. The RHS tile is authored transposed
-// with a 68-element column stride: an RHS ds_read_b64 lane pair hits all 32
-// banks without conflict, and the 72-byte LHS row pitch keeps the LHS loads
-// conflict-free. Next-panel loads are issued before the MFMAs and stored into
-// the opposite bank after them, so global weight/activation latency overlaps
-// the matrix work instead of serializing before it.
-func.def inline @llm_portable_mma_wide_a_one(%input: buffer, %m: index, %k: index, %input_half: i1, %input_packed: i1, %row: index, %x: index) -> (f16) {
-  %orig = index.constant 0 : offset
-  %row_in = index.assume %row [lt(%row, %m)] : index
-  %x_in = index.assume %x [lt(%x, %k)] : index
-  %value = scf.if %input_packed -> (f16) {
-    %packed = func.call @llm_portable_mma_packed_value(%input, %k, %row_in, %x_in) : (buffer, index, index, index) -> (f16)
-    scf.yield %packed : f16
-  } else {
-    %raw = scf.if %input_half -> (f16) {
-      %source = buffer.view %input[%orig] : buffer -> view<[%m]x[%k]xf16>
-      %half = view.load %source[%row_in, %x_in] : view<[%m]x[%k]xf16> -> f16
-      scf.yield %half : f16
-    } else {
-      %source = buffer.view %input[%orig] : buffer -> view<[%m]x[%k]xf32>
-      %full = view.load %source[%row_in, %x_in] : view<[%m]x[%k]xf32> -> f32
-      %half = scalar.fptrunc %full : f32 to f16
-      scf.yield %half : f16
-    }
-    scf.yield %raw : f16
-  }
-  func.return %value : f16
-}
-
-template.decl @llm.portable.mma.wide.load_a(%tm: index, %m: index, %k: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %depth: index, %input: buffer) -> (vector<4xf16>)
-
-template.def<@llm.portable.mma.wide.load_a> device @llm_portable_mma_wide_load_a(%tm: index, %m: index, %k: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %depth: index, %input: buffer) -> (vector<4xf16>) {
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %three = index.constant 3 : index
-  %four = index.constant 4 : index
-  %eight = index.constant 8 : index
-  %panel = index.constant 32 : index
-  %orig = index.constant 0 : offset
-  %zero_half = scalar.constant 0.0 : f16
-  %thread = kernel.workitem.id<x> : index
-  %r = index.div %thread, %eight : index
-  %d = index.mul %thread, %four : index
-  %d0 = index.rem %d, %panel : index
-  %d4 = index.assume %d0 [range(%d0, 0, 28), multiple_of(%d0, 4)] : index
-  %row = index.add %row_start, %r : index
-  %x = index.add %depth, %d4 : index
-  %k_tail = index.rem %k, %panel : index
-  %aligned = index.cmp eq, %k_tail, %zero : index
-  %nonempty = index.cmp uge, %k, %panel : index
-  %full_panels = scalar.andi %aligned, %nonempty : i1
-  %rows_tasks = index.mul %tm, %eight : index
-  %in_tasks = index.cmp ult, %thread, %rows_tasks : index
-  %rl0 = index.cmp ult, %row, %active : index
-  %row_live = scalar.andi %rl0, %in_tasks : i1
-  %result = scf.if %full_panels -> (vector<4xf16>) {
-    %k_last = index.sub %k, %four : index
-    %depth_live = index.cmp ule, %x, %k_last : index
-    %row_safe = scf.select %row_live, %row, %zero : index
-    %x_safe = scf.select %depth_live, %x, %zero : index
-    %row_in = index.assume %row_safe [lt(%row_safe, %m)] : index
-    %x_in = index.assume %x_safe [range(%x_safe, 0, %k_last), multiple_of(%x_safe, 4)] : index
-    %loaded = scf.if %input_half -> (vector<4xf16>) {
-      %source = buffer.view %input[%orig] : buffer -> view<[%m]x[%k]xf16>
-      %half = vector.load %source[%row_in, %x_in] : view<[%m]x[%k]xf16> -> vector<4xf16>
-      scf.yield %half : vector<4xf16>
-    } else {
-      %other = scf.if %input_packed -> (vector<4xf16>) {
-        %packed = func.call @llm_portable_mma_packed_values4(%input, %k, %row_in, %x_in) : (buffer, index, index, index) -> (vector<4xf16>)
-        scf.yield %packed : vector<4xf16>
-      } else {
-        %source = buffer.view %input[%orig] : buffer -> view<[%m]x[%k]xf32>
-        %full = vector.load %source[%row_in, %x_in] : view<[%m]x[%k]xf32> -> vector<4xf32>
-        %half = vector.fptrunc %full : vector<4xf32> to vector<4xf16>
-        scf.yield %half : vector<4xf16>
-      }
-      scf.yield %other : vector<4xf16>
-    }
-    scf.yield %loaded : vector<4xf16>
-  } else {
-    %x1 = index.add %x, %one : index
-    %x2 = index.add %x, %two : index
-    %x3 = index.add %x, %three : index
-    %l0 = index.cmp ult, %x, %k : index
-    %l1 = index.cmp ult, %x1, %k : index
-    %l2 = index.cmp ult, %x2, %k : index
-    %l3 = index.cmp ult, %x3, %k : index
-    %v0i = scalar.andi %row_live, %l0 : i1
-    %v1i = scalar.andi %row_live, %l1 : i1
-    %v2i = scalar.andi %row_live, %l2 : i1
-    %v3i = scalar.andi %row_live, %l3 : i1
-    %v0 = scf.if %v0i -> (f16) {
-      %s = func.call @llm_portable_mma_wide_a_one(%input, %m, %k, %input_half, %input_packed, %row, %x) : (buffer, index, index, i1, i1, index, index) -> (f16)
-      scf.yield %s : f16
-    } else {
-      scf.yield %zero_half : f16
-    }
-    %v1 = scf.if %v1i -> (f16) {
-      %s = func.call @llm_portable_mma_wide_a_one(%input, %m, %k, %input_half, %input_packed, %row, %x1) : (buffer, index, index, i1, i1, index, index) -> (f16)
-      scf.yield %s : f16
-    } else {
-      scf.yield %zero_half : f16
-    }
-    %v2 = scf.if %v2i -> (f16) {
-      %s = func.call @llm_portable_mma_wide_a_one(%input, %m, %k, %input_half, %input_packed, %row, %x2) : (buffer, index, index, i1, i1, index, index) -> (f16)
-      scf.yield %s : f16
-    } else {
-      scf.yield %zero_half : f16
-    }
-    %v3 = scf.if %v3i -> (f16) {
-      %s = func.call @llm_portable_mma_wide_a_one(%input, %m, %k, %input_half, %input_packed, %row, %x3) : (buffer, index, index, i1, i1, index, index) -> (f16)
-      scf.yield %s : f16
-    } else {
-      scf.yield %zero_half : f16
-    }
-    %vec = vector.from_elements %v0, %v1, %v2, %v3 : vector<4xf16>
-    scf.yield %vec : vector<4xf16>
-  }
-  template.return %result : vector<4xf16>
-}
-
-template.decl @llm.portable.mma.wide.store_a(%tm: index, %active: index, %row_start: index, %bank: index, %left: buffer, %values: vector<4xf16>)
-
-template.def<@llm.portable.mma.wide.store_a> device @llm_portable_mma_wide_store_a(%tm: index, %active: index, %row_start: index, %bank: index, %left: buffer, %values: vector<4xf16>) {
-  %two = index.constant 2 : index
-  %four = index.constant 4 : index
-  %eight = index.constant 8 : index
-  %panel = index.constant 32 : index
-  %orig = index.constant 0 : offset
-  %thread = kernel.workitem.id<x> : index
-  %r = index.div %thread, %eight : index
-  %d = index.mul %thread, %four : index
-  %d0 = index.rem %d, %panel : index
-  %d4 = index.assume %d0 [range(%d0, 0, 28), multiple_of(%d0, 4)] : index
-  %rows_tasks = index.mul %tm, %eight : index
-  %in_tasks = index.cmp ult, %thread, %rows_tasks : index
-  %row = index.add %row_start, %r : index
-  %row_live0 = index.cmp ult, %row, %active : index
-  %row_live = scalar.andi %row_live0, %in_tasks : i1
-  %masked = scf.if %row_live -> (vector<4xf16>) {
-    scf.yield %values : vector<4xf16>
-  } else {
-    %zero = vector.splatf 0.0 : vector<4xf16>
-    scf.yield %zero : vector<4xf16>
-  }
-  scf.if %in_tasks {
-    %left_rows = index.mul %tm, %two : index
-    %a_tile = buffer.view %left[%orig] : buffer -> view<[%left_rows]x36xf16>
-    %a_row0 = index.madd %bank, %tm, %r : index
-    %a_row = index.assume %a_row0 [lt(%a_row0, %left_rows)] : index
-    vector.store %masked, %a_tile[%a_row, %d4] : vector<4xf16>, view<[%left_rows]x36xf16>
-  }
-  template.return
-}
-
-func.decl @ggml.q8_0.codes16(%weight: buffer, %row_origin: offset, %column: index) -> (vector<16xi8>, f16)
-
-template.decl @llm.portable.mma.wide.load_b(%tn: index, %k: index, %n: index, %codec: index, %stride: offset, %col_start: index, %depth: index, %weight: buffer, %grid: buffer, %signs: buffer) -> (vector<16xf16>, vector<8xi8>, f16)
-
-template.def<@llm.portable.mma.wide.load_b> device @llm_portable_mma_wide_load_b(%tn: index, %k: index, %n: index, %codec: index, %stride: offset, %col_start: index, %depth: index, %weight: buffer, %grid: buffer, %signs: buffer) -> (vector<16xf16>, vector<8xi8>, f16) {
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %four = index.constant 4 : index
-  %eight = index.constant 8 : index
-  %sixteen = index.constant 16 : index
-  %thirtytwo = index.constant 32 : index
-  %q8_tag = index.constant 8 : index
-  %two_bytes = index.constant 2 : offset
-  %block_bytes = index.constant 34 : offset
-  %zero_half = scalar.constant 0.0 : f16
-  %q8 = index.cmp eq, %codec, %q8_tag : index
-  %thread = kernel.workitem.id<x> : index
-  %decoded, %codes, %scale = scf.if %q8 -> (vector<16xf16>, vector<8xi8>, f16) {
-    %q8_tasks = index.mul %tn, %four : index
-    %in_tasks = index.cmp ult, %thread, %q8_tasks : index
-    %column0 = index.div %thread, %four : index
-    %sub = index.rem %thread, %four : index
-    %section = index.div %sub, %two : index
-    %half = index.rem %sub, %two : index
-    %section_k0 = index.mul %section, %sixteen : index
-    %half_k = index.mul %half, %eight : index
-    %section_k = index.add %section_k0, %half_k : index
-    %start0 = index.add %depth, %section_k : index
-    %col0 = index.add %col_start, %column0 : index
-    %col_live0 = index.cmp ult, %col0, %n : index
-    %depth_live0 = index.cmp ult, %start0, %k : index
-    %v0 = scalar.andi %col_live0, %depth_live0 : i1
-    %valid = scalar.andi %v0, %in_tasks : i1
-    %column = scf.select %valid, %column0, %zero : index
-    %start = scf.select %valid, %start0, %zero : index
-    %col = index.add %col_start, %column : index
-    %row = index.scale %col, %stride : index, offset -> offset
-    %block = index.div %start, %thirtytwo : index
-    %relative = index.scale %block, %block_bytes : index, offset -> offset
-    %origin = index.add %row, %relative : offset
-    %header = buffer.view %weight[%origin] : buffer -> view<1xf16>
-    %raw_scale = view.load %header[%zero] : view<1xf16> -> f16
-    %within0 = index.rem %start, %thirtytwo : index
-    %within = index.assume %within0 [range(%within0, 0, 24), multiple_of(%within0, 8)] : index
-    %payload_origin = index.add %origin, %two_bytes : offset
-    %payload = buffer.view %weight[%payload_origin] : buffer -> view<32xi8>
-    %raw_codes = vector.load %payload[%within] : view<32xi8> -> vector<8xi8>
-    %dummy = vector.splatf 0.0 : vector<16xf16>
-    scf.yield %dummy, %raw_codes, %raw_scale : vector<16xf16>, vector<8xi8>, f16
-  } else {
-    %tasks = index.mul %tn, %two : index
-    %in_tasks = index.cmp ult, %thread, %tasks : index
-    %column0 = index.rem %thread, %tn : index
-    %section = index.div %thread, %tn : index
-    %section_k = index.mul %section, %sixteen : index
-    %start0 = index.add %depth, %section_k : index
-    %col0 = index.add %col_start, %column0 : index
-    %col_live0 = index.cmp ult, %col0, %n : index
-    %depth_live0 = index.cmp ult, %start0, %k : index
-    %v0 = scalar.andi %col_live0, %depth_live0 : i1
-    %valid = scalar.andi %v0, %in_tasks : i1
-    %column = scf.select %valid, %column0, %zero : index
-    %start = scf.select %valid, %start0, %zero : index
-    %col = index.add %col_start, %column : index
-    %row = index.scale %col, %stride : index, offset -> offset
-    %decoded0 = func.call @llm.portable.projection.decode_half16(%codec, %weight, %row, %start, %grid, %signs) : (index, buffer, offset, index, buffer, buffer) -> (vector<16xf16>)
-    %zero_codes = vector.splati 0 : vector<8xi8>
-    scf.yield %decoded0, %zero_codes, %zero_half : vector<16xf16>, vector<8xi8>, f16
-  }
-  template.return %decoded, %codes, %scale : vector<16xf16>, vector<8xi8>, f16
-}
-
-template.decl @llm.portable.mma.wide.store_b(%tn: index, %k: index, %n: index, %codec: index, %col_start: index, %depth: index, %bank: index, %right: buffer, %decoded: vector<16xf16>, %codes: vector<8xi8>, %scale: f16)
-
-template.def<@llm.portable.mma.wide.store_b> device @llm_portable_mma_wide_store_b(%tn: index, %k: index, %n: index, %codec: index, %col_start: index, %depth: index, %bank: index, %right: buffer, %decoded: vector<16xf16>, %codes: vector<8xi8>, %scale: f16) {
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %four = index.constant 4 : index
-  %eight = index.constant 8 : index
-  %sixteen = index.constant 16 : index
-  %panel = index.constant 32 : index
-  %stride_elements = index.constant 68 : index
-  %q8_tag = index.constant 8 : index
-  %q8 = index.cmp eq, %codec, %q8_tag : index
-  %orig = index.constant 0 : offset
-  %zero_half = scalar.constant 0.0 : f16
-  %thread = kernel.workitem.id<x> : index
-  %k_tail = index.rem %k, %sixteen : index
-  %full_slices = index.cmp eq, %k_tail, %zero : index
-  scf.if %q8 {
-    %q8_tasks = index.mul %tn, %four : index
-    %in_tasks = index.cmp ult, %thread, %q8_tasks : index
-    scf.if %in_tasks {
-      %column = index.div %thread, %four : index
-      %column_in = index.assume %column [lt(%column, %tn)] : index
-      %sub = index.rem %thread, %four : index
-      %section = index.div %sub, %two : index
-      %half = index.rem %sub, %two : index
-      %section_k0 = index.mul %section, %sixteen : index
-      %half_k = index.mul %half, %eight : index
-      %section_k = index.add %section_k0, %half_k : index
-      %start = index.add %depth, %section_k : index
-      %col = index.add %col_start, %column : index
-      %col_live = index.cmp ult, %col, %n : index
-      %depth_live = index.cmp ult, %start, %k : index
-      %valid = scalar.andi %col_live, %depth_live : i1
-      %values = scf.if %valid -> (vector<8xf16>) {
-        %float_codes = vector.sitofp %codes : vector<8xi8> to vector<8xf16>
-        %scales = vector.splat %scale : vector<8xf16>
-        %half8 = vector.mulf %float_codes, %scales : vector<8xf16>
-        scf.yield %half8 : vector<8xf16>
-      } else {
-        %z = vector.splatf 0.0 : vector<8xf16>
-        scf.yield %z : vector<8xf16>
-      }
-      scf.if %full_slices {
-        %right_elems = index.mul %tn, %stride_elements : index
-        %last_start = index.sub %right_elems, %eight : index
-        %b_flat = buffer.view %right[%orig] : buffer -> view<[%right_elems]xf16>
-        %base0 = index.mul %column_in, %stride_elements : index
-        %base1 = index.madd %bank, %panel, %base0 : index
-        %base = index.add %base1, %section_k : index
-        %at = index.assume %base [range(%base, 0, %last_start), multiple_of(%base, 4)] : index
-        vector.store %values, %b_flat[%at] : vector<8xf16>, view<[%right_elems]xf16>
-      } else {
-        %rhs_layout = encoding.layout.strided [1, 68] : encoding<layout>
-        %b_tile = buffer.view %right[%orig] : buffer -> view<64x[%tn]xf16, %rhs_layout>
-        %b_base = index.mul %bank, %panel : index
-        scf.for %i8 = [%zero to %eight step %one] unroll {
-          %x = index.add %start, %i8 : index
-          %live = index.cmp ult, %x, %k : index
-          %value = scf.if %live -> (f16) {
-            %element = vector.extract %values[%i8] : vector<8xf16> -> f16
-            scf.yield %element : f16
-          } else {
-            scf.yield %zero_half : f16
-          }
-          %row0 = index.add %b_base, %section_k : index
-          %row1 = index.add %row0, %i8 : index
-          %row = index.assume %row1 [range(%row1, 0, 63)] : index
-          view.store %value, %b_tile[%row, %column_in] : f16, view<64x[%tn]xf16, %rhs_layout>
-        }
-      }
-    }
-  } else {
-    %tasks = index.mul %tn, %two : index
-    %in_tasks = index.cmp ult, %thread, %tasks : index
-    scf.if %in_tasks {
-      %column = index.rem %thread, %tn : index
-      %column_in = index.assume %column [lt(%column, %tn)] : index
-      %section = index.div %thread, %tn : index
-      %section_k = index.mul %section, %sixteen : index
-      %start = index.add %depth, %section_k : index
-      %col = index.add %col_start, %column : index
-      %col_live = index.cmp ult, %col, %n : index
-      %depth_live = index.cmp ult, %start, %k : index
-      %valid = scalar.andi %col_live, %depth_live : i1
-      %values = scf.if %valid -> (vector<16xf16>) {
-        scf.yield %decoded : vector<16xf16>
-      } else {
-        %z = vector.splatf 0.0 : vector<16xf16>
-        scf.yield %z : vector<16xf16>
-      }
-      scf.if %full_slices {
-        %right_elems = index.mul %tn, %stride_elements : index
-        %last_start = index.sub %right_elems, %sixteen : index
-        %b_flat = buffer.view %right[%orig] : buffer -> view<[%right_elems]xf16>
-        %base0 = index.mul %column_in, %stride_elements : index
-        %base1 = index.madd %bank, %panel, %base0 : index
-        %base = index.add %base1, %section_k : index
-        %at = index.assume %base [range(%base, 0, %last_start), multiple_of(%base, 4)] : index
-        vector.store %values, %b_flat[%at] : vector<16xf16>, view<[%right_elems]xf16>
-      } else {
-        %rhs_layout = encoding.layout.strided [1, 68] : encoding<layout>
-        %b_tile = buffer.view %right[%orig] : buffer -> view<64x[%tn]xf16, %rhs_layout>
-        %b_base = index.mul %bank, %panel : index
-        scf.for %i16 = [%zero to %sixteen step %one] unroll {
-          %x = index.add %start, %i16 : index
-          %live = index.cmp ult, %x, %k : index
-          %value = scf.if %live -> (f16) {
-            %element = vector.extract %values[%i16] : vector<16xf16> -> f16
-            scf.yield %element : f16
-          } else {
-            scf.yield %zero_half : f16
-          }
-          %row0 = index.add %b_base, %section_k : index
-          %row1 = index.add %row0, %i16 : index
-          %row = index.assume %row1 [range(%row1, 0, 63)] : index
-          view.store %value, %b_tile[%row, %column_in] : f16, view<64x[%tn]xf16, %rhs_layout>
-        }
-      }
-    }
-  }
-  template.return
-}
-
-template.decl @llm.portable.mma.wide.consume(%tm: index, %tn: index, %m: index, %k: index, %n: index, %stride: offset, %codec: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %col_start: index, %depth_begin: index, %depth_end: index, %left: buffer, %right: buffer, %input: buffer, %weight: buffer, %grid: buffer, %signs: buffer, %acc_in0: vector<4xf32>, %acc_in1: vector<4xf32>, %acc_in2: vector<4xf32>, %acc_in3: vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
-
-template.def<@llm.portable.mma.wide.consume> device @llm_portable_mma_wide_consume(%tm: index, %tn: index, %m: index, %k: index, %n: index, %stride: offset, %codec: index, %input_half: i1, %input_packed: i1, %active: index, %row_start: index, %col_start: index, %depth_begin: index, %depth_end: index, %left: buffer, %right: buffer, %input: buffer, %weight: buffer, %grid: buffer, %signs: buffer, %acc_in0: vector<4xf32>, %acc_in1: vector<4xf32>, %acc_in2: vector<4xf32>, %acc_in3: vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %four = index.constant 4 : index
-  %eight = index.constant 8 : index
-  %sixteen = index.constant 16 : index
-  %thirtytwo = index.constant 32 : index
-  %sixtyfour = index.constant 64 : index
-  %onesixty = index.constant 160 : index
-  %c36 = index.constant 36 : index
-  %c68 = index.constant 68 : index
-  %one_byte = index.constant 1 : offset
-  %tile = index.constant 16 : index
-  %panel = index.constant 32 : index
-  %orig = index.constant 0 : offset
-  %two_bytes = index.constant 2 : offset
-  %block_bytes = index.constant 34 : offset
-  %q8_tag = index.constant 8 : index
-  %wave = kernel.subgroup.id : index
-  %col_waves = index.div %tn, %thirtytwo : index
-  %row_wave = index.div %wave, %col_waves : index
-  %col_wave = index.rem %wave, %col_waves : index
-  %r0 = index.mul %row_wave, %thirtytwo : index
-  %r = index.assume %r0 [lt(%r0, %tm), multiple_of(%r0, 32)] : index
-  %r1 = index.add %r, %tile : index
-  %c0 = index.mul %col_wave, %thirtytwo : index
-  %last_c = index.sub %tn, %thirtytwo : index
-  %c = index.assume %c0 [range(%c0, 0, %last_c), multiple_of(%c0, 32)] : index
-  %c1 = index.add %c, %tile : index
-  %left_rows = index.mul %tm, %two : index
-  %last_a_row = index.sub %left_rows, %tile : index
-  // Manual fragment address map: lane h = workitem id % 64 reads rows
-  // h & 15 and four consecutive K values at 4 * (h >> 4). Precompute the
-  // bank-0 flat LDS element offsets; the loop only adds the bank stride.
-  %thread0 = kernel.workitem.id<x> : index
-  %lane = index.rem %thread0, %sixtyfour : index
-  %lane_row = index.rem %lane, %tile : index
-  %lane_q = index.div %lane, %tile : index
-  %lane_k = index.mul %lane_q, %four : index
-  %c68i = index.constant 68 : index
-  %a_lds_rows = index.mul %left_rows, %c36 : index
-  %a_lds_last = index.sub %a_lds_rows, %four : index
-  %lf = buffer.view %left[%orig] : buffer -> view<[%a_lds_rows]xf16>
-  %r_elems = index.mul %tn, %c68i : index
-  %r_lds_last = index.sub %r_elems, %four : index
-  %rf = buffer.view %right[%orig] : buffer -> view<[%r_elems]xf16>
-  %a_row_lane = index.mul %lane_row, %c36 : index
-  %a_frag0 = index.madd %r, %c36, %a_row_lane : index
-  %a_frag = index.add %a_frag0, %lane_k : index
-  %a_frag_16 = index.add %a_frag, %sixteen : index
-  %c576 = index.constant 576 : index
-  %a_frag_576 = index.add %a_frag, %c576 : index
-  %a_frag_592 = index.add %a_frag_16, %c576 : index
-  %b_row_lane = index.mul %lane_row, %c68i : index
-  %b_col_frag = index.mul %c, %c68i : index
-  %b_frag0 = index.add %b_col_frag, %b_row_lane : index
-  %b_frag = index.add %b_frag0, %lane_k : index
-  %c1088 = index.constant 1088 : index
-  %c1104 = index.constant 1104 : index
-  %b_frag_1088 = index.add %b_frag, %c1088 : index
-  %b_frag_16 = index.add %b_frag, %sixteen : index
-  %b_frag_1104 = index.add %b_frag_16, %c1088 : index
-  %a_bank_step = index.mul %tm, %c36 : index
-  // Fast path invariants: staged f16 activations, Q8_0 weights, full K32
-  // panels, 64x128 workgroup. All per-thread bases are loop invariant; the
-  // loop only adds the panel offset. Inactive rows and columns load row/column
-  // zero and are never published by the epilogue.
-  %thread = kernel.workitem.id<x> : index
-  %q8 = index.cmp eq, %codec, %q8_tag : index
-  %k_tail = index.rem %k, %panel : index
-  %k_aligned = index.cmp eq, %k_tail, %zero : index
-  %k_nonempty = index.cmp uge, %k, %panel : index
-  %tm_ok = index.cmp eq, %tm, %sixtyfour : index
-  %tn_ok = index.cmp eq, %tn, %onesixty : index
-  %true_i1 = scalar.constant true : i1
-  %not_packed = scalar.xori %input_packed, %true_i1 : i1
-  %f0 = scalar.andi %q8, %input_half : i1
-  %f1 = scalar.andi %f0, %not_packed : i1
-  %f2 = scalar.andi %f1, %k_aligned : i1
-  %f3 = scalar.andi %f2, %k_nonempty : i1
-  %f4 = scalar.andi %f3, %tm_ok : i1
-  %fast = scalar.andi %f4, %tn_ok : i1
-  // A staging bases (4-f16 chunks, 8 chunks per row, 512 threads).
-  %ta_r = index.div %thread, %eight : index
-  %ta_d = index.mul %thread, %four : index
-  %ta_d0 = index.rem %ta_d, %panel : index
-  %ta_d4 = index.assume %ta_d0 [range(%ta_d0, 0, 28), multiple_of(%ta_d0, 4)] : index
-  %ta_tasks = index.mul %tm, %eight : index
-  %ta_in = index.cmp ult, %thread, %ta_tasks : index
-  %ta_row = index.add %row_start, %ta_r : index
-  %ta_row_live0 = index.cmp ult, %ta_row, %active : index
-  %ta_row_live = scalar.andi %ta_row_live0, %ta_in : i1
-  %ta_row_safe = scf.select %ta_row_live, %ta_row, %zero : index
-  %ta_rows_in = index.assume %ta_row_safe [lt(%ta_row_safe, %m)] : index
-  %mk = index.mul %m, %k : index
-  %mk_last = index.sub %mk, %four : index
-  %a_flat = buffer.view %input[%orig] : buffer -> view<[%mk]xf16>
-  %a_base = index.madd %ta_rows_in, %k, %ta_d4 : index
-  %a_lds_base = index.madd %ta_r, %c36, %ta_d4 : index
-  %left_elems = index.mul %left_rows, %c36 : index
-  %last_left_start = index.sub %left_elems, %four : index
-  %left_flat = buffer.view %left[%orig] : buffer -> view<[%left_elems]xf16>
-  %a_bank_stride = index.mul %tm, %c36 : index
-  // B q8 staging bases (four threads per column: section and 8-value half).
-  %b_col0 = index.div %thread, %four : index
-  %b_sub = index.rem %thread, %four : index
-  %b_section = index.div %b_sub, %two : index
-  %b_half = index.rem %b_sub, %two : index
-  %b_sec0 = index.mul %b_section, %sixteen : index
-  %b_half8 = index.mul %b_half, %eight : index
-  %b_sec_k = index.add %b_sec0, %b_half8 : index
-  %b_within = index.assume %b_sec_k [range(%b_sec_k, 0, 24), multiple_of(%b_sec_k, 8)] : index
-  %b_col = index.add %col_start, %b_col0 : index
-  %b_col_live = index.cmp ult, %b_col, %n : index
-  %b_col_safe = scf.select %b_col_live, %b_col, %zero : index
-  %b_row = index.scale %b_col_safe, %stride : index, offset -> offset
-  %b_codes_base = index.add %b_row, %two_bytes : offset
-  %b_lds_col = index.madd %b_col0, %c68, %b_sec_k : index
-  %right_elems = index.mul %tn, %c68 : index
-  %last_right_start = index.sub %right_elems, %eight : index
-  %right_flat = buffer.view %right[%orig] : buffer -> view<[%right_elems]xf16>
-  %k_panel_last = index.sub %k, %panel : index
-  %zero_f_4 = vector.splatf 0.0 : vector<4xf16>
-  %zero_f_16 = vector.splatf 0.0 : vector<16xf16>
-  %zero_f_8 = vector.splatf 0.0 : vector<8xf16>
-  %res0, %res1, %res2, %res3 = scf.if %fast -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-    // Byte-addressed views and loop-carried raw prefetch registers. The main
-    // loop unrolls two K panels per iteration and loads the panel after next
-    // one full half-step early so global latency overlaps the MFMA chain.
-    %c32i = index.constant 32 : index
-    %c34i = index.constant 34 : index
-    %c64i = index.constant 64 : index
-    %c72i = index.constant 72 : index
-    %c128i = index.constant 128 : index
-    %c136i = index.constant 136 : index
-    %c96i = index.constant 96 : index
-    %c1152i = index.constant 1152 : index
-    %c1184i = index.constant 1184 : index
-    %c2176i = index.constant 2176 : index
-    %c2208i = index.constant 2208 : index
-    %c2240i = index.constant 2240 : index
-    %c2272i = index.constant 2272 : index
-    %c4608i = index.constant 4608 : index
-    %c4640i = index.constant 4640 : index
-    %c5760i = index.constant 5760 : index
-    %c5792i = index.constant 5792 : index
-    %c5800i = index.constant 5800 : index
-    %c2280i = index.constant 2280 : index
-    %c80i = index.constant 80 : index
-    %five_i = index.constant 5 : index
-    %six_i = index.constant 6 : index
-    %left_bytes_i = index.constant 9216 : index
-    %right_bytes_i = index.constant 21760 : index
-    %left_last8 = index.sub %left_bytes_i, %eight : index
-    %right_last16 = index.sub %right_bytes_i, %sixteen : index
-    %mk_bytes = index.mul %mk, %two : index
-    %mk_bytes_last = index.sub %mk_bytes, %eight : index
-    %wbytes_o = index.scale %n, %stride : index, offset -> offset
-    %wbytes = index.cast %wbytes_o : offset to index
-    %w_last2 = index.sub %wbytes, %two : index
-    %w_last8 = index.sub %wbytes, %eight : index
-    %lview = buffer.view %left[%orig] : buffer -> view<[%left_bytes_i]xi8>
-    %rview = buffer.view %right[%orig] : buffer -> view<[%right_bytes_i]xi8>
-    %iview = buffer.view %input[%orig] : buffer -> view<[%mk_bytes]xi8>
-    %wview = buffer.view %weight[%orig] : buffer -> view<[%wbytes]xi8>
-    %lane_k_bytes = index.mul %lane_q, %eight : index
-    %a_row = index.add %r, %lane_row : index
-    %a_rd0_a = index.madd %a_row, %c72i, %lane_k_bytes : index
-    %a_rd_bound = index.sub %left_bytes_i, %c5800i : index
-    %a_rd0 = index.assume %a_rd0_a [range(%a_rd0_a, 0, %a_rd_bound)] : index
-    %b_col_rd = index.add %c, %lane_row : index
-    %b_rd0_a = index.madd %b_col_rd, %c136i, %lane_k_bytes : index
-    %b_rd_bound = index.sub %right_bytes_i, %c2280i : index
-    %b_rd0 = index.assume %b_rd0_a [range(%b_rd0_a, 0, %b_rd_bound)] : index
-    %ta_d_bytes = index.mul %ta_d4, %two : index
-    %a_wr0_a = index.madd %ta_r, %c72i, %ta_d_bytes : index
-    %a_wr0 = index.assume %a_wr0_a [range(%a_wr0_a, 0, %left_last8)] : index
-    %a_wr1_a = index.add %a_wr0_a, %c4608i : index
-    %a_wr1 = index.assume %a_wr1_a [range(%a_wr1_a, 0, %left_last8)] : index
-    %b_sec_bytes = index.mul %b_sec_k, %two : index
-    %b_wr0_a = index.madd %b_col0, %c136i, %b_sec_bytes : index
-    %b_wr0 = index.assume %b_wr0_a [range(%b_wr0_a, 0, %right_last16)] : index
-    %b_wr1_a = index.add %b_wr0_a, %c64i : index
-    %b_wr1 = index.assume %b_wr1_a [range(%b_wr1_a, 0, %right_last16)] : index
-    %k_bytes_row = index.mul %k, %two : index
-    %a_row_thread = index.madd %ta_rows_in, %k_bytes_row, %ta_d_bytes : index
-    %stride_i = index.cast %stride : offset to index
-    %b_col_bytes = index.mul %b_col_safe, %stride_i : index
-    %b_code_delta = index.madd %b_sub, %eight, %two : index
-    %block0 = index.shrui %depth_begin, %five_i : index
-    %raw_span = index.sub %depth_end, %depth_begin : index
-    %has_span = index.cmp uge, %depth_end, %depth_begin : index
-    %span = scf.select %has_span, %raw_span, %zero : index
-    %pairs = index.shrui %span, %six_i : index
-    %pair_bytes = index.mul %pairs, %sixtyfour : index
-    %pair_end = index.add %depth_begin, %pair_bytes : index
-    %has_pair = index.cmp ugt, %pairs, %zero : index
-    %has_tail = index.cmp ult, %pair_end, %depth_end : index
-    %mk_base_raw = index.sub %mk_bytes_last, %c64i : index
-    %mk_base_last = index.max %mk_base_raw, %zero : index
-    %bsp_base_raw = index.sub %wbytes, %c68i : index
-    %bsp_base_bound = index.max %bsp_base_raw, %zero : index
-    %bcp_base_raw = index.sub %w_last8, %c34i : index
-    %bcp_base_bound = index.max %bcp_base_raw, %zero : index
-    // Preload raw data for the first pair's second panel (or panel 0 when
-    // there is no pair).
-    %pre_depth = index.add %depth_begin, %thirtytwo : index
-    %pre_depth_safe = scf.select %has_pair, %pre_depth, %zero : index
-    %pre_depth_bytes = index.mul %pre_depth_safe, %two : index
-    %ap_pre_a = index.add %a_row_thread, %pre_depth_bytes : index
-    %ap_pre = index.assume %ap_pre_a [range(%ap_pre_a, 0, %mk_bytes_last), multiple_of(%ap_pre_a, 8)] : index
-    %pre_block = index.shrui %pre_depth_safe, %five_i : index
-    %pre_block_bytes = index.mul %pre_block, %c34i : index
-    %bsp_pre_a = index.add %b_col_bytes, %pre_block_bytes : index
-    %bsp_pre = index.assume %bsp_pre_a [range(%bsp_pre_a, 0, %w_last2)] : index
-    %bcp_pre_a = index.add %bsp_pre_a, %b_code_delta : index
-    %bcp_pre = index.assume %bcp_pre_a [range(%bcp_pre_a, 0, %w_last8)] : index
-    %pre_a0 = vector.load %iview[%ap_pre] : view<[%mk_bytes]xi8> -> vector<8xi8>
-    %s_pre2 = vector.load %wview[%bsp_pre] : view<[%wbytes]xi8> -> vector<2xi8>
-    %s_preh = vector.bitcast %s_pre2 : vector<2xi8> to vector<1xf16>
-    %pre_s0 = vector.extract %s_preh[%zero] : vector<1xf16> -> f16
-    %pre_c0 = vector.load %wview[%bcp_pre] : view<[%wbytes]xi8> -> vector<8xi8>
-    // Pointers for the first main-loop prefetch: panel depth_begin + 64.
-    %depth_ptr0 = index.add %depth_begin, %sixtyfour : index
-    %depth_ptr0_bytes = index.mul %depth_ptr0, %two : index
-    %ap0 = index.add %a_row_thread, %depth_ptr0_bytes : index
-    %block_ptr0 = index.add %block0, %two : index
-    %block_ptr0_bytes = index.mul %block_ptr0, %c34i : index
-    %bsp0 = index.add %b_col_bytes, %block_ptr0_bytes : index
-    %bcp0 = index.add %bsp0, %b_code_delta : index
-    // Main loop: all pairs that still have a following pair.
-    %pair_m1 = index.sub %pairs, %one : index
-    %main_pairs = scf.select %has_pair, %pair_m1, %zero : index
-    %main_len = index.mul %main_pairs, %sixtyfour : index
-    %main_end = index.add %depth_begin, %main_len : index
-    %main0, %main1, %main2, %main3, %ap_end, %bsp_end, %bcp_end, %pre_end_a, %pre_end_c, %pre_end_s = scf.for %depth = [%depth_begin to %main_end step %sixtyfour](%acc0 = %acc_in0 : vector<4xf32>, %acc1 = %acc_in1 : vector<4xf32>, %acc2 = %acc_in2 : vector<4xf32>, %acc3 = %acc_in3 : vector<4xf32>, %ap = %ap0 : index, %bsp = %bsp0 : index, %bcp = %bcp0 : index, %pre_a = %pre_a0 : vector<8xi8>, %pre_c = %pre_c0 : vector<8xi8>, %pre_s = %pre_s0 : f16) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index, vector<8xi8>, vector<8xi8>, f16) {
-      // Half A: read bank 0, stage carried preload to bank 1, prefetch D+64.
-      %pA_a00_b = vector.load %lview[%a_rd0] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %pA_a00_f = vector.bitcast %pA_a00_b : vector<8xi8> to vector<4xf16>
-      %pA_a00 = vector.fragment<lhs> %pA_a00_f shape [%tile, %tile] : vector<4xf16>
-      %pA_a10_i = index.add %a_rd0, %c1152i : index
-      %pA_a10_b = vector.load %lview[%pA_a10_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %pA_a10_f = vector.bitcast %pA_a10_b : vector<8xi8> to vector<4xf16>
-      %pA_a10 = vector.fragment<lhs> %pA_a10_f shape [%tile, %tile] : vector<4xf16>
-      %pA_b00_b = vector.load %rview[%b_rd0] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %pA_b00_f = vector.bitcast %pA_b00_b : vector<8xi8> to vector<4xf16>
-      %pA_b00 = vector.fragment<rhs> %pA_b00_f shape [%tile, %tile] : vector<4xf16>
-      %pA_b01_i = index.add %b_rd0, %c2176i : index
-      %pA_b01_b = vector.load %rview[%pA_b01_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %pA_b01_f = vector.bitcast %pA_b01_b : vector<8xi8> to vector<4xf16>
-      %pA_b01 = vector.fragment<rhs> %pA_b01_f shape [%tile, %tile] : vector<4xf16>
-      %ap_a_ok = index.assume %ap [range(%ap, 0, %mk_base_last), multiple_of(%ap, 8)] : index
-      %nAa = vector.load %iview[%ap_a_ok] : view<[%mk_bytes]xi8> -> vector<8xi8>
-      %bsp_a_guard = index.assume %bsp [range(%bsp, 0, %bsp_base_bound)] : index
-      %nAs2 = vector.load %wview[%bsp_a_guard] : view<[%wbytes]xi8> -> vector<2xi8>
-      %nAsh = vector.bitcast %nAs2 : vector<2xi8> to vector<1xf16>
-      %nAs = vector.extract %nAsh[%zero] : vector<1xf16> -> f16
-      %bcp_a_guard = index.assume %bcp [range(%bcp, 0, %bcp_base_bound)] : index
-      %nAc = vector.load %wview[%bcp_a_guard] : view<[%wbytes]xi8> -> vector<8xi8>
-      %pA_m00 = vector.mma %pA_a00, %pA_b00, %acc0 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pA_m01 = vector.mma %pA_a00, %pA_b01, %acc1 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pA_m10 = vector.mma %pA_a10, %pA_b00, %acc2 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pA_m11 = vector.mma %pA_a10, %pA_b01, %acc3 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pA_a01_i = index.add %a_rd0, %c32i : index
-      %pA_a01_b = vector.load %lview[%pA_a01_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %pA_a01_f = vector.bitcast %pA_a01_b : vector<8xi8> to vector<4xf16>
-      %pA_a01 = vector.fragment<lhs> %pA_a01_f shape [%tile, %tile] : vector<4xf16>
-      %pA_a11_i = index.add %a_rd0, %c1184i : index
-      %pA_a11_b = vector.load %lview[%pA_a11_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %pA_a11_f = vector.bitcast %pA_a11_b : vector<8xi8> to vector<4xf16>
-      %pA_a11 = vector.fragment<lhs> %pA_a11_f shape [%tile, %tile] : vector<4xf16>
-      %pA_b10_i = index.add %b_rd0, %c32i : index
-      %pA_b10_b = vector.load %rview[%pA_b10_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %pA_b10_f = vector.bitcast %pA_b10_b : vector<8xi8> to vector<4xf16>
-      %pA_b10 = vector.fragment<rhs> %pA_b10_f shape [%tile, %tile] : vector<4xf16>
-      %pA_b11_i = index.add %b_rd0, %c2208i : index
-      %pA_b11_b = vector.load %rview[%pA_b11_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %pA_b11_f = vector.bitcast %pA_b11_b : vector<8xi8> to vector<4xf16>
-      %pA_b11 = vector.fragment<rhs> %pA_b11_f shape [%tile, %tile] : vector<4xf16>
-      %pA_n00 = vector.mma %pA_a01, %pA_b10, %pA_m00 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pA_n01 = vector.mma %pA_a01, %pA_b11, %pA_m01 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pA_n10 = vector.mma %pA_a11, %pA_b10, %pA_m10 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pA_n11 = vector.mma %pA_a11, %pA_b11, %pA_m11 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      scf.if %ta_in {
-        vector.store %pre_a, %lview[%a_wr1] : vector<8xi8>, view<[%left_bytes_i]xi8>
-      }
-      %fcp = vector.sitofp %pre_c : vector<8xi8> to vector<8xf16>
-      %scp = vector.splat %pre_s : vector<8xf16>
-      %h8p = vector.mulf %fcp, %scp : vector<8xf16>
-      %h8pb = vector.bitcast %h8p : vector<8xf16> to vector<16xi8>
-      vector.store %h8pb, %rview[%b_wr1] : vector<16xi8>, view<[%right_bytes_i]xi8>
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      // Half B: read bank 1, stage D+64 to bank 0, prefetch D+96.
-      %pB_a00_i = index.add %a_rd0, %c4608i : index
-      %pB_a00_b = vector.load %lview[%pB_a00_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %pB_a00_f = vector.bitcast %pB_a00_b : vector<8xi8> to vector<4xf16>
-      %pB_a00 = vector.fragment<lhs> %pB_a00_f shape [%tile, %tile] : vector<4xf16>
-      %pB_a10_i = index.add %a_rd0, %c5760i : index
-      %pB_a10_b = vector.load %lview[%pB_a10_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %pB_a10_f = vector.bitcast %pB_a10_b : vector<8xi8> to vector<4xf16>
-      %pB_a10 = vector.fragment<lhs> %pB_a10_f shape [%tile, %tile] : vector<4xf16>
-      %pB_b00_i = index.add %b_rd0, %c64i : index
-      %pB_b00_b = vector.load %rview[%pB_b00_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %pB_b00_f = vector.bitcast %pB_b00_b : vector<8xi8> to vector<4xf16>
-      %pB_b00 = vector.fragment<rhs> %pB_b00_f shape [%tile, %tile] : vector<4xf16>
-      %pB_b01_i = index.add %b_rd0, %c2240i : index
-      %pB_b01_b = vector.load %rview[%pB_b01_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %pB_b01_f = vector.bitcast %pB_b01_b : vector<8xi8> to vector<4xf16>
-      %pB_b01 = vector.fragment<rhs> %pB_b01_f shape [%tile, %tile] : vector<4xf16>
-      %ap_b_a = index.add %ap_a_ok, %c64i : index
-      %nBa = vector.load %iview[%ap_b_a] : view<[%mk_bytes]xi8> -> vector<8xi8>
-      %bsp_b_a = index.add %bsp_a_guard, %c34i : index
-      %nBs2 = vector.load %wview[%bsp_b_a] : view<[%wbytes]xi8> -> vector<2xi8>
-      %nBsh = vector.bitcast %nBs2 : vector<2xi8> to vector<1xf16>
-      %nBs = vector.extract %nBsh[%zero] : vector<1xf16> -> f16
-      %bcp_b_a = index.add %bcp_a_guard, %c34i : index
-      %nBc = vector.load %wview[%bcp_b_a] : view<[%wbytes]xi8> -> vector<8xi8>
-      %pB_m00 = vector.mma %pB_a00, %pB_b00, %pA_n00 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pB_m01 = vector.mma %pB_a00, %pB_b01, %pA_n01 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pB_m10 = vector.mma %pB_a10, %pB_b00, %pA_n10 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pB_m11 = vector.mma %pB_a10, %pB_b01, %pA_n11 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pB_a01_i = index.add %a_rd0, %c4640i : index
-      %pB_a01_b = vector.load %lview[%pB_a01_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %pB_a01_f = vector.bitcast %pB_a01_b : vector<8xi8> to vector<4xf16>
-      %pB_a01 = vector.fragment<lhs> %pB_a01_f shape [%tile, %tile] : vector<4xf16>
-      %pB_a11_i = index.add %a_rd0, %c5792i : index
-      %pB_a11_b = vector.load %lview[%pB_a11_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %pB_a11_f = vector.bitcast %pB_a11_b : vector<8xi8> to vector<4xf16>
-      %pB_a11 = vector.fragment<lhs> %pB_a11_f shape [%tile, %tile] : vector<4xf16>
-      %pB_b10_i = index.add %b_rd0, %c96i : index
-      %pB_b10_b = vector.load %rview[%pB_b10_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %pB_b10_f = vector.bitcast %pB_b10_b : vector<8xi8> to vector<4xf16>
-      %pB_b10 = vector.fragment<rhs> %pB_b10_f shape [%tile, %tile] : vector<4xf16>
-      %pB_b11_i = index.add %b_rd0, %c2272i : index
-      %pB_b11_b = vector.load %rview[%pB_b11_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %pB_b11_f = vector.bitcast %pB_b11_b : vector<8xi8> to vector<4xf16>
-      %pB_b11 = vector.fragment<rhs> %pB_b11_f shape [%tile, %tile] : vector<4xf16>
-      %pB_n00 = vector.mma %pB_a01, %pB_b10, %pB_m00 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pB_n01 = vector.mma %pB_a01, %pB_b11, %pB_m01 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pB_n10 = vector.mma %pB_a11, %pB_b10, %pB_m10 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %pB_n11 = vector.mma %pB_a11, %pB_b11, %pB_m11 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      scf.if %ta_in {
-        vector.store %nAa, %lview[%a_wr0] : vector<8xi8>, view<[%left_bytes_i]xi8>
-      }
-      %fcn = vector.sitofp %nAc : vector<8xi8> to vector<8xf16>
-      %scn = vector.splat %nAs : vector<8xf16>
-      %h8n = vector.mulf %fcn, %scn : vector<8xf16>
-      %h8nb = vector.bitcast %h8n : vector<8xf16> to vector<16xi8>
-      vector.store %h8nb, %rview[%b_wr0] : vector<16xi8>, view<[%right_bytes_i]xi8>
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      %ap_next = index.add %ap, %c128i : index
-      %bsp_next = index.add %bsp, %c68i : index
-      %bcp_next = index.add %bcp, %c68i : index
-      scf.yield %pB_n00, %pB_n01, %pB_n10, %pB_n11, %ap_next, %bsp_next, %bcp_next, %nBa, %nBc, %nBs : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index, vector<8xi8>, vector<8xi8>, f16
-    }
-    // Final pair (if any): Half A stores the last carried preload to bank 1;
-    // Half B stages the odd tail panel into bank 0 when present.
-    %fin0, %fin1, %fin2, %fin3 = scf.if %has_pair -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-      %fA_a00_b = vector.load %lview[%a_rd0] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %fA_a00_f = vector.bitcast %fA_a00_b : vector<8xi8> to vector<4xf16>
-      %fA_a00 = vector.fragment<lhs> %fA_a00_f shape [%tile, %tile] : vector<4xf16>
-      %fA_a10_i = index.add %a_rd0, %c1152i : index
-      %fA_a10_b = vector.load %lview[%fA_a10_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %fA_a10_f = vector.bitcast %fA_a10_b : vector<8xi8> to vector<4xf16>
-      %fA_a10 = vector.fragment<lhs> %fA_a10_f shape [%tile, %tile] : vector<4xf16>
-      %fA_b00_b = vector.load %rview[%b_rd0] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %fA_b00_f = vector.bitcast %fA_b00_b : vector<8xi8> to vector<4xf16>
-      %fA_b00 = vector.fragment<rhs> %fA_b00_f shape [%tile, %tile] : vector<4xf16>
-      %fA_b01_i = index.add %b_rd0, %c2176i : index
-      %fA_b01_b = vector.load %rview[%fA_b01_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %fA_b01_f = vector.bitcast %fA_b01_b : vector<8xi8> to vector<4xf16>
-      %fA_b01 = vector.fragment<rhs> %fA_b01_f shape [%tile, %tile] : vector<4xf16>
-      %fA_m00 = vector.mma %fA_a00, %fA_b00, %main0 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fA_m01 = vector.mma %fA_a00, %fA_b01, %main1 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fA_m10 = vector.mma %fA_a10, %fA_b00, %main2 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fA_m11 = vector.mma %fA_a10, %fA_b01, %main3 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fA_a01_i = index.add %a_rd0, %c32i : index
-      %fA_a01_b = vector.load %lview[%fA_a01_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %fA_a01_f = vector.bitcast %fA_a01_b : vector<8xi8> to vector<4xf16>
-      %fA_a01 = vector.fragment<lhs> %fA_a01_f shape [%tile, %tile] : vector<4xf16>
-      %fA_a11_i = index.add %a_rd0, %c1184i : index
-      %fA_a11_b = vector.load %lview[%fA_a11_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %fA_a11_f = vector.bitcast %fA_a11_b : vector<8xi8> to vector<4xf16>
-      %fA_a11 = vector.fragment<lhs> %fA_a11_f shape [%tile, %tile] : vector<4xf16>
-      %fA_b10_i = index.add %b_rd0, %c32i : index
-      %fA_b10_b = vector.load %rview[%fA_b10_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %fA_b10_f = vector.bitcast %fA_b10_b : vector<8xi8> to vector<4xf16>
-      %fA_b10 = vector.fragment<rhs> %fA_b10_f shape [%tile, %tile] : vector<4xf16>
-      %fA_b11_i = index.add %b_rd0, %c2208i : index
-      %fA_b11_b = vector.load %rview[%fA_b11_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %fA_b11_f = vector.bitcast %fA_b11_b : vector<8xi8> to vector<4xf16>
-      %fA_b11 = vector.fragment<rhs> %fA_b11_f shape [%tile, %tile] : vector<4xf16>
-      %fA_n00 = vector.mma %fA_a01, %fA_b10, %fA_m00 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fA_n01 = vector.mma %fA_a01, %fA_b11, %fA_m01 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fA_n10 = vector.mma %fA_a11, %fA_b10, %fA_m10 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fA_n11 = vector.mma %fA_a11, %fA_b11, %fA_m11 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      scf.if %ta_in {
-        vector.store %pre_end_a, %lview[%a_wr1] : vector<8xi8>, view<[%left_bytes_i]xi8>
-      }
-      %fcfa = vector.sitofp %pre_end_c : vector<8xi8> to vector<8xf16>
-      %scfa = vector.splat %pre_end_s : vector<8xf16>
-      %h8fa = vector.mulf %fcfa, %scfa : vector<8xf16>
-      %h8fab = vector.bitcast %h8fa : vector<8xf16> to vector<16xi8>
-      vector.store %h8fab, %rview[%b_wr1] : vector<16xi8>, view<[%right_bytes_i]xi8>
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      %fB_a00_i = index.add %a_rd0, %c4608i : index
-      %fB_a00_b = vector.load %lview[%fB_a00_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %fB_a00_f = vector.bitcast %fB_a00_b : vector<8xi8> to vector<4xf16>
-      %fB_a00 = vector.fragment<lhs> %fB_a00_f shape [%tile, %tile] : vector<4xf16>
-      %fB_a10_i = index.add %a_rd0, %c5760i : index
-      %fB_a10_b = vector.load %lview[%fB_a10_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %fB_a10_f = vector.bitcast %fB_a10_b : vector<8xi8> to vector<4xf16>
-      %fB_a10 = vector.fragment<lhs> %fB_a10_f shape [%tile, %tile] : vector<4xf16>
-      %fB_b00_i = index.add %b_rd0, %c64i : index
-      %fB_b00_b = vector.load %rview[%fB_b00_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %fB_b00_f = vector.bitcast %fB_b00_b : vector<8xi8> to vector<4xf16>
-      %fB_b00 = vector.fragment<rhs> %fB_b00_f shape [%tile, %tile] : vector<4xf16>
-      %fB_b01_i = index.add %b_rd0, %c2240i : index
-      %fB_b01_b = vector.load %rview[%fB_b01_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %fB_b01_f = vector.bitcast %fB_b01_b : vector<8xi8> to vector<4xf16>
-      %fB_b01 = vector.fragment<rhs> %fB_b01_f shape [%tile, %tile] : vector<4xf16>
-      %fB_m00 = vector.mma %fB_a00, %fB_b00, %fA_n00 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fB_m01 = vector.mma %fB_a00, %fB_b01, %fA_n01 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fB_m10 = vector.mma %fB_a10, %fB_b00, %fA_n10 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fB_m11 = vector.mma %fB_a10, %fB_b01, %fA_n11 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fB_a01_i = index.add %a_rd0, %c4640i : index
-      %fB_a01_b = vector.load %lview[%fB_a01_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %fB_a01_f = vector.bitcast %fB_a01_b : vector<8xi8> to vector<4xf16>
-      %fB_a01 = vector.fragment<lhs> %fB_a01_f shape [%tile, %tile] : vector<4xf16>
-      %fB_a11_i = index.add %a_rd0, %c5792i : index
-      %fB_a11_b = vector.load %lview[%fB_a11_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %fB_a11_f = vector.bitcast %fB_a11_b : vector<8xi8> to vector<4xf16>
-      %fB_a11 = vector.fragment<lhs> %fB_a11_f shape [%tile, %tile] : vector<4xf16>
-      %fB_b10_i = index.add %b_rd0, %c96i : index
-      %fB_b10_b = vector.load %rview[%fB_b10_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %fB_b10_f = vector.bitcast %fB_b10_b : vector<8xi8> to vector<4xf16>
-      %fB_b10 = vector.fragment<rhs> %fB_b10_f shape [%tile, %tile] : vector<4xf16>
-      %fB_b11_i = index.add %b_rd0, %c2272i : index
-      %fB_b11_b = vector.load %rview[%fB_b11_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %fB_b11_f = vector.bitcast %fB_b11_b : vector<8xi8> to vector<4xf16>
-      %fB_b11 = vector.fragment<rhs> %fB_b11_f shape [%tile, %tile] : vector<4xf16>
-      %fB_n00 = vector.mma %fB_a01, %fB_b10, %fB_m00 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fB_n01 = vector.mma %fB_a01, %fB_b11, %fB_m01 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fB_n10 = vector.mma %fB_a11, %fB_b10, %fB_m10 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %fB_n11 = vector.mma %fB_a11, %fB_b11, %fB_m11 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      scf.if %has_tail {
-        %tap = index.assume %ap_end [range(%ap_end, 0, %mk_bytes_last), multiple_of(%ap_end, 8)] : index
-        %tpa = vector.load %iview[%tap] : view<[%mk_bytes]xi8> -> vector<8xi8>
-        %tbsp = index.assume %bsp_end [range(%bsp_end, 0, %w_last2)] : index
-        %tps2 = vector.load %wview[%tbsp] : view<[%wbytes]xi8> -> vector<2xi8>
-        %tpsh = vector.bitcast %tps2 : vector<2xi8> to vector<1xf16>
-        %tps = vector.extract %tpsh[%zero] : vector<1xf16> -> f16
-        %tbcp = index.assume %bcp_end [range(%bcp_end, 0, %w_last8)] : index
-        %tpc = vector.load %wview[%tbcp] : view<[%wbytes]xi8> -> vector<8xi8>
-        scf.if %ta_in {
-          vector.store %tpa, %lview[%a_wr0] : vector<8xi8>, view<[%left_bytes_i]xi8>
-        }
-        %fct = vector.sitofp %tpc : vector<8xi8> to vector<8xf16>
-        %sct = vector.splat %tps : vector<8xf16>
-        %h8t = vector.mulf %fct, %sct : vector<8xf16>
-        %h8tb = vector.bitcast %h8t : vector<8xf16> to vector<16xi8>
-        vector.store %h8tb, %rview[%b_wr0] : vector<16xi8>, view<[%right_bytes_i]xi8>
-      }
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      scf.yield %fB_n00, %fB_n01, %fB_n10, %fB_n11 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
-    } else {
-      scf.yield %acc_in0, %acc_in1, %acc_in2, %acc_in3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
-    }
-    // Tail panel (odd panel count, or a lone panel when there are no pairs).
-    %res0, %res1, %res2, %res3 = scf.if %has_tail -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
-      %tA_a00_b = vector.load %lview[%a_rd0] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %tA_a00_f = vector.bitcast %tA_a00_b : vector<8xi8> to vector<4xf16>
-      %tA_a00 = vector.fragment<lhs> %tA_a00_f shape [%tile, %tile] : vector<4xf16>
-      %tA_a10_i = index.add %a_rd0, %c1152i : index
-      %tA_a10_b = vector.load %lview[%tA_a10_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %tA_a10_f = vector.bitcast %tA_a10_b : vector<8xi8> to vector<4xf16>
-      %tA_a10 = vector.fragment<lhs> %tA_a10_f shape [%tile, %tile] : vector<4xf16>
-      %tA_b00_b = vector.load %rview[%b_rd0] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %tA_b00_f = vector.bitcast %tA_b00_b : vector<8xi8> to vector<4xf16>
-      %tA_b00 = vector.fragment<rhs> %tA_b00_f shape [%tile, %tile] : vector<4xf16>
-      %tA_b01_i = index.add %b_rd0, %c2176i : index
-      %tA_b01_b = vector.load %rview[%tA_b01_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %tA_b01_f = vector.bitcast %tA_b01_b : vector<8xi8> to vector<4xf16>
-      %tA_b01 = vector.fragment<rhs> %tA_b01_f shape [%tile, %tile] : vector<4xf16>
-      %tA_m00 = vector.mma %tA_a00, %tA_b00, %fin0 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %tA_m01 = vector.mma %tA_a00, %tA_b01, %fin1 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %tA_m10 = vector.mma %tA_a10, %tA_b00, %fin2 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %tA_m11 = vector.mma %tA_a10, %tA_b01, %fin3 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %tA_a01_i = index.add %a_rd0, %c32i : index
-      %tA_a01_b = vector.load %lview[%tA_a01_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %tA_a01_f = vector.bitcast %tA_a01_b : vector<8xi8> to vector<4xf16>
-      %tA_a01 = vector.fragment<lhs> %tA_a01_f shape [%tile, %tile] : vector<4xf16>
-      %tA_a11_i = index.add %a_rd0, %c1184i : index
-      %tA_a11_b = vector.load %lview[%tA_a11_i] : view<[%left_bytes_i]xi8> -> vector<8xi8>
-      %tA_a11_f = vector.bitcast %tA_a11_b : vector<8xi8> to vector<4xf16>
-      %tA_a11 = vector.fragment<lhs> %tA_a11_f shape [%tile, %tile] : vector<4xf16>
-      %tA_b10_i = index.add %b_rd0, %c32i : index
-      %tA_b10_b = vector.load %rview[%tA_b10_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %tA_b10_f = vector.bitcast %tA_b10_b : vector<8xi8> to vector<4xf16>
-      %tA_b10 = vector.fragment<rhs> %tA_b10_f shape [%tile, %tile] : vector<4xf16>
-      %tA_b11_i = index.add %b_rd0, %c2208i : index
-      %tA_b11_b = vector.load %rview[%tA_b11_i] : view<[%right_bytes_i]xi8> -> vector<8xi8>
-      %tA_b11_f = vector.bitcast %tA_b11_b : vector<8xi8> to vector<4xf16>
-      %tA_b11 = vector.fragment<rhs> %tA_b11_f shape [%tile, %tile] : vector<4xf16>
-      %tA_n00 = vector.mma %tA_a01, %tA_b10, %tA_m00 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %tA_n01 = vector.mma %tA_a01, %tA_b11, %tA_m01 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %tA_n10 = vector.mma %tA_a11, %tA_b10, %tA_m10 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %tA_n11 = vector.mma %tA_a11, %tA_b11, %tA_m11 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      scf.yield %tA_n00, %tA_n01, %tA_n10, %tA_n11 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
-    } else {
-      scf.yield %fin0, %fin1, %fin2, %fin3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
-    }
-    // Retire the final LDS reads before the epilogue can reuse the storage.
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.yield %res0, %res1, %res2, %res3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
-  } else {
-    // Generic path: staged f16/f32/packed activations and q4/q5/q6 codecs.
-    %result0, %result1, %result2, %result3, %last_bank, %af_carry, %bf_carry = scf.for %depth = [%depth_begin to %depth_end step %panel](%acc0 = %acc_in0 : vector<4xf32>, %acc1 = %acc_in1 : vector<4xf32>, %acc2 = %acc_in2 : vector<4xf32>, %acc3 = %acc_in3 : vector<4xf32>, %bank = %zero : index, %af_in = %a_frag : index, %bf_in = %b_frag : index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index) {
-      %next_bank0 = index.sub %one, %bank : index
-      %next_bank = index.assume %next_bank0 [range(%next_bank0, 0, 1)] : index
-      %a_boff = index.mul %bank, %a_bank_step : index
-      %af_16 = index.add %af_in, %sixteen : index
-      %af_576 = index.add %af_in, %c576 : index
-      %af_592 = index.add %af_16, %c576 : index
-      %ai00_0 = index.add %af_in, %a_boff : index
-      %ai01_0 = index.add %af_16, %a_boff : index
-      %ai10_0 = index.add %af_576, %a_boff : index
-      %ai11_0 = index.add %af_592, %a_boff : index
-      %ai00 = index.assume %ai00_0 [range(%ai00_0, 0, %a_lds_last), multiple_of(%ai00_0, 4)] : index
-      %ai01 = index.assume %ai01_0 [range(%ai01_0, 0, %a_lds_last), multiple_of(%ai01_0, 4)] : index
-      %ai10 = index.assume %ai10_0 [range(%ai10_0, 0, %a_lds_last), multiple_of(%ai10_0, 4)] : index
-      %ai11 = index.assume %ai11_0 [range(%ai11_0, 0, %a_lds_last), multiple_of(%ai11_0, 4)] : index
-      %av00 = vector.load %lf[%ai00] : view<[%a_lds_rows]xf16> -> vector<4xf16>
-      %av10 = vector.load %lf[%ai10] : view<[%a_lds_rows]xf16> -> vector<4xf16>
-      %a00 = vector.fragment<lhs> %av00 shape [%tile, %tile] : vector<4xf16>
-      %a10 = vector.fragment<lhs> %av10 shape [%tile, %tile] : vector<4xf16>
-      %b_boff = index.mul %bank, %panel : index
-      %bf_16 = index.add %bf_in, %sixteen : index
-      %bf_1088 = index.add %bf_in, %c1088 : index
-      %bf_1104 = index.add %bf_16, %c1088 : index
-      %bi00_0 = index.add %bf_in, %b_boff : index
-      %bi01_0 = index.add %bf_1088, %b_boff : index
-      %bi10_0 = index.add %bf_16, %b_boff : index
-      %bi11_0 = index.add %bf_1104, %b_boff : index
-      %bi00 = index.assume %bi00_0 [range(%bi00_0, 0, %r_lds_last), multiple_of(%bi00_0, 4)] : index
-      %bi01 = index.assume %bi01_0 [range(%bi01_0, 0, %r_lds_last), multiple_of(%bi01_0, 4)] : index
-      %bi10 = index.assume %bi10_0 [range(%bi10_0, 0, %r_lds_last), multiple_of(%bi10_0, 4)] : index
-      %bi11 = index.assume %bi11_0 [range(%bi11_0, 0, %r_lds_last), multiple_of(%bi11_0, 4)] : index
-      %bv00 = vector.load %rf[%bi00] : view<[%r_elems]xf16> -> vector<4xf16>
-      %bv01 = vector.load %rf[%bi01] : view<[%r_elems]xf16> -> vector<4xf16>
-      %b00 = vector.fragment<rhs> %bv00 shape [%tile, %tile] : vector<4xf16>
-      %b01 = vector.fragment<rhs> %bv01 shape [%tile, %tile] : vector<4xf16>
-      %next_depth = index.add %depth, %panel : index
-      %more = index.cmp ult, %next_depth, %depth_end : index
-      %m00 = vector.mma %a00, %b00, %acc0 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %m01 = vector.mma %a00, %b01, %acc1 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %m10 = vector.mma %a10, %b00, %acc2 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %m11 = vector.mma %a10, %b01, %acc3 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %av01 = vector.load %lf[%ai01] : view<[%a_lds_rows]xf16> -> vector<4xf16>
-      %a01 = vector.fragment<lhs> %av01 shape [%tile, %tile] : vector<4xf16>
-      %av11 = vector.load %lf[%ai11] : view<[%a_lds_rows]xf16> -> vector<4xf16>
-      %a11 = vector.fragment<lhs> %av11 shape [%tile, %tile] : vector<4xf16>
-      %bv10 = vector.load %rf[%bi10] : view<[%r_elems]xf16> -> vector<4xf16>
-      %b10 = vector.fragment<rhs> %bv10 shape [%tile, %tile] : vector<4xf16>
-      %bv11 = vector.load %rf[%bi11] : view<[%r_elems]xf16> -> vector<4xf16>
-      %b11 = vector.fragment<rhs> %bv11 shape [%tile, %tile] : vector<4xf16>
-      %n00 = vector.mma %a01, %b10, %m00 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %n01 = vector.mma %a01, %b11, %m01 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %n10 = vector.mma %a11, %b10, %m10 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      %n11 = vector.mma %a11, %b11, %m11 : vector<4xf16>, vector<4xf16>, vector<4xf32>
-      scf.if %more {
-        %next_a = template.apply<@llm.portable.mma.wide.load_a>(%tm, %m, %k, %input_half, %input_packed, %active, %row_start, %next_depth, %input) : (index, index, index, i1, i1, index, index, index, buffer) -> (vector<4xf16>)
-        %next_dec, %next_codes, %next_scale = template.apply<@llm.portable.mma.wide.load_b>(%tn, %k, %n, %codec, %stride, %col_start, %next_depth, %weight, %grid, %signs) : (index, index, index, index, offset, index, index, buffer, buffer, buffer) -> (vector<16xf16>, vector<8xi8>, f16)
-        template.apply<@llm.portable.mma.wide.store_a>(%tm, %active, %row_start, %next_bank, %left, %next_a) : (index, index, index, index, buffer, vector<4xf16>)
-        template.apply<@llm.portable.mma.wide.store_b>(%tn, %k, %n, %codec, %col_start, %next_depth, %next_bank, %right, %next_dec, %next_codes, %next_scale) : (index, index, index, index, index, index, index, buffer, vector<16xf16>, vector<8xi8>, f16)
-      }
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      scf.yield %n00, %n01, %n10, %n11, %next_bank, %af_in, %bf_in : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index
-    }
-    scf.yield %result0, %result1, %result2, %result3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
-  }
-  template.return %res0, %res1, %res2, %res3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
-}
-
-template.decl @llm.portable.mma.wide.body(%tm: index, %tn: index, %m: index, %k: index, %n: index, %stride: offset, %codec: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer)
-
-template.def<@llm.portable.mma.wide.body> device @llm_portable_mma_wide_body(%tm: index, %tn: index, %m: index, %k: index, %n: index, %stride: offset, %codec: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer) {
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %four = index.constant 4 : index
-  %sixteen = index.constant 16 : index
-  %thirtytwo = index.constant 32 : index
-  %tile = index.constant 16 : index
-  %panel = index.constant 32 : index
-  %orig = index.constant 0 : offset
-  %row_bytes = index.constant 72 : offset
-  %two_bytes = index.constant 2 : offset
-  %four_bytes = index.constant 4 : offset
-  %zero_f = scalar.constant 0.0 : f32
-  %zero_i32 = scalar.constant 0 : i32
-  %thread = kernel.workitem.id<x> : index
-  %width = target.subgroup.size : index
-  %col_waves = index.div %tn, %thirtytwo : index
-  %row_waves = index.div %tm, %thirtytwo : index
-  %waves = index.mul %row_waves, %col_waves : index
-  %threads = index.mul %waves, %width : index
-  %wave = kernel.subgroup.id : index
-  %group_x = kernel.workgroup.id<x> : index
-  %group_y = kernel.workgroup.id<y> : index
-  %row_start = index.mul %group_y, %tm : index
-  %col_start = index.mul %group_x, %tn : index
-  %row_wave = index.div %wave, %col_waves : index
-  %col_wave = index.rem %wave, %col_waves : index
-  %r0 = index.mul %row_wave, %thirtytwo : index
-  %r = index.assume %r0 [lt(%r0, %tm), multiple_of(%r0, 32)] : index
-  %last_c = index.sub %tn, %thirtytwo : index
-  %c0 = index.mul %col_wave, %thirtytwo : index
-  %c = index.assume %c0 [range(%c0, 0, %last_c), multiple_of(%c0, 32)] : index
-  %c1 = index.add %c, %tile : index
-  %count_view = buffer.view %count[%orig] : buffer -> view<1xi32>
-  %active_word = view.load %count_view[0] : view<1xi32> -> i32
-  %m32 = index.cast %m : index to i32
-  %bounded = scalar.cmpi sle, %active_word, %m32 : i32
-  %nonempty = scalar.cmpi sgt, %active_word, %zero_i32 : i32
-  %valid = scalar.andi %bounded, %nonempty : i1
-  %active = index.cast %active_word : i32 to index
-  %occupied = index.cmp ult, %row_start, %active : index
-  %run = scalar.andi %valid, %occupied : i1
-  scf.if %run {
-    %left_rows = index.mul %tm, %two : index
-    %left_bytes = index.scale %left_rows, %row_bytes : index, offset -> offset
-    %stride_elements = index.constant 68 : index
-    %right_elems = index.mul %tn, %stride_elements : index
-    %right_bytes = index.scale %right_elems, %two_bytes : index, offset -> offset
-    %left = buffer.alloca<workgroup> align(16) %left_bytes : buffer
-    %right = buffer.alloca<workgroup> align(16) %right_bytes : buffer
-    %first_a = template.apply<@llm.portable.mma.wide.load_a>(%tm, %m, %k, %input_half, %input_packed, %active, %row_start, %zero, %input) : (index, index, index, i1, i1, index, index, index, buffer) -> (vector<4xf16>)
-    %first_dec, %first_codes, %first_scale = template.apply<@llm.portable.mma.wide.load_b>(%tn, %k, %n, %codec, %stride, %col_start, %zero, %weight, %grid, %signs) : (index, index, index, index, offset, index, index, buffer, buffer, buffer) -> (vector<16xf16>, vector<8xi8>, f16)
-    template.apply<@llm.portable.mma.wide.store_a>(%tm, %active, %row_start, %zero, %left, %first_a) : (index, index, index, index, buffer, vector<4xf16>)
-    template.apply<@llm.portable.mma.wide.store_b>(%tn, %k, %n, %codec, %col_start, %zero, %zero, %right, %first_dec, %first_codes, %first_scale) : (index, index, index, index, index, index, index, buffer, vector<16xf16>, vector<8xi8>, f16)
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %zz1i = index.add %group_x, %one : index
-    %zz1i32 = index.cast %zz1i : index to i32
-    %zz1f = scalar.sitofp %zz1i32 : i32 to f32
-    %zz1 = scalar.subf %zz1f, %zz1f : f32
-    %zv1 = vector.splat %zz1 : vector<4xf32>
-    %init0 = vector.fragment<init> %zv1 shape [%tile, %tile] : vector<4xf32>
-    %zz2i = index.add %group_x, %two : index
-    %zz2i32 = index.cast %zz2i : index to i32
-    %zz2f = scalar.sitofp %zz2i32 : i32 to f32
-    %zz2 = scalar.subf %zz2f, %zz2f : f32
-    %zv2 = vector.splat %zz2 : vector<4xf32>
-    %init1 = vector.fragment<init> %zv2 shape [%tile, %tile] : vector<4xf32>
-    %zz3i = index.add %group_x, %four : index
-    %zz3i32 = index.cast %zz3i : index to i32
-    %zz3f = scalar.sitofp %zz3i32 : i32 to f32
-    %zz3 = scalar.subf %zz3f, %zz3f : f32
-    %zv3 = vector.splat %zz3 : vector<4xf32>
-    %init2 = vector.fragment<init> %zv3 shape [%tile, %tile] : vector<4xf32>
-    %zz4i = index.add %group_x, %sixteen : index
-    %zz4i32 = index.cast %zz4i : index to i32
-    %zz4f = scalar.sitofp %zz4i32 : i32 to f32
-    %zz4 = scalar.subf %zz4f, %zz4f : f32
-    %zv4 = vector.splat %zz4 : vector<4xf32>
-    %init3 = vector.fragment<init> %zv4 shape [%tile, %tile] : vector<4xf32>
-    %acc0, %acc1, %acc2, %acc3 = template.apply<@llm.portable.mma.wide.consume>(%tm, %tn, %m, %k, %n, %stride, %codec, %input_half, %input_packed, %active, %row_start, %col_start, %zero, %k, %left, %right, %input, %weight, %grid, %signs, %init0, %init1, %init2, %init3) : (index, index, index, index, index, offset, index, i1, i1, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
-    %out = buffer.view %output[%orig] : buffer -> view<[%m]x[%n]xf32>
-    %row_end = index.add %row_start, %tm : index
-    %col_end = index.add %col_start, %tn : index
-    %row_full = index.cmp ule, %row_end, %active : index
-    %col_full = index.cmp ule, %col_end, %n : index
-    %tile_full = scalar.andi %row_full, %col_full : i1
-    scf.if %tile_full {
-      %row_base = index.add %row_start, %r : index
-      %col_base = index.add %col_start, %c : index
-      %row_base1 = index.add %row_base, %tile : index
-      %col_base1 = index.add %col_base, %tile : index
-      vector.fragment.store<result> %acc0, %out[%row_base, %col_base] shape [%tile, %tile] : vector<4xf32>, view<[%m]x[%n]xf32>
-      vector.fragment.store<result> %acc1, %out[%row_base, %col_base1] shape [%tile, %tile] : vector<4xf32>, view<[%m]x[%n]xf32>
-      vector.fragment.store<result> %acc2, %out[%row_base1, %col_base] shape [%tile, %tile] : vector<4xf32>, view<[%m]x[%n]xf32>
-      vector.fragment.store<result> %acc3, %out[%row_base1, %col_base1] shape [%tile, %tile] : vector<4xf32>, view<[%m]x[%n]xf32>
-    } else {
-      %stripe_cells = index.mul %thirtytwo, %tn : index
-      %result_bytes = index.scale %stripe_cells, %four_bytes : index, offset -> offset
-      %result = buffer.alloca<workgroup> align(16) %result_bytes : buffer
-      %c_tile = buffer.view %result[%orig] : buffer -> view<32x[%tn]xf32>
-      %stripe_chunks = index.div %stripe_cells, %four : index
-      scf.for %stripe = [%zero to %tm step %thirtytwo] {
-        %owns_stripe = index.cmp eq, %r, %stripe : index
-        scf.if %owns_stripe {
-          vector.fragment.store<result> %acc0, %c_tile[%zero, %c] shape [%tile, %tile] : vector<4xf32>, view<32x[%tn]xf32>
-          vector.fragment.store<result> %acc1, %c_tile[%zero, %c1] shape [%tile, %tile] : vector<4xf32>, view<32x[%tn]xf32>
-          vector.fragment.store<result> %acc2, %c_tile[%sixteen, %c] shape [%tile, %tile] : vector<4xf32>, view<32x[%tn]xf32>
-          vector.fragment.store<result> %acc3, %c_tile[%sixteen, %c1] shape [%tile, %tile] : vector<4xf32>, view<32x[%tn]xf32>
-        }
-        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-        scf.for %i = [%thread to %stripe_chunks step %threads] {
-          %elem = index.mul %i, %four : index
-          %rr0 = index.div %elem, %tn : index
-          %rr = index.assume %rr0 [lt(%rr0, %thirtytwo)] : index
-          %cc0 = index.rem %elem, %tn : index
-          %last_cc = index.sub %tn, %four : index
-          %cc = index.assume %cc0 [range(%cc0, 0, %last_cc), multiple_of(%cc0, 4)] : index
-          %stripe_start = index.add %row_start, %stripe : index
-          %row = index.add %stripe_start, %rr : index
-          %col = index.add %col_start, %cc : index
-          %row_live = index.cmp ult, %row, %active : index
-          %col_end_w = index.add %col, %four : index
-          %full_columns = index.cmp ule, %col_end_w, %n : index
-          %full_write = scalar.andi %row_live, %full_columns : i1
-          scf.if %full_write {
-            %n_last = index.sub %n, %four : index
-            %row_in = index.assume %row [lt(%row, %m)] : index
-            %col_in = index.assume %col [range(%col, 0, %n_last), multiple_of(%col, 4)] : index
-            %values = vector.load %c_tile[%rr, %cc] : view<32x[%tn]xf32> -> vector<4xf32>
-            vector.store %values, %out[%row_in, %col_in] : vector<4xf32>, view<[%m]x[%n]xf32>
-          } else {
-            scf.for %lane = [%zero to %four step %one] unroll {
-              %tail_col = index.add %col, %lane : index
-              %col_live = index.cmp ult, %tail_col, %n : index
-              %write = scalar.andi %row_live, %col_live : i1
-              scf.if %write {
-                %row_in = index.assume %row [lt(%row, %m)] : index
-                %col_in = index.assume %tail_col [lt(%tail_col, %n)] : index
-                %local_col = index.add %cc, %lane : index
-                %value = view.load %c_tile[%rr, %local_col] : view<32x[%tn]xf32> -> f32
-                view.store %value, %out[%row_in, %col_in] : f32, view<[%m]x[%n]xf32>
-              }
-            }
-          }
-        }
-        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      }
-    }
-  }
-  template.return
-}
-
-template.decl @llm.portable.mma.wide.body_split(%tm: index, %tn: index, %m: index, %k: index, %n: index, %stride: offset, %codec: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer, %partial: buffer, %splits: index)
-
-template.def<@llm.portable.mma.wide.body_split> device @llm_portable_mma_wide_body_split(%tm: index, %tn: index, %m: index, %k: index, %n: index, %stride: offset, %codec: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer, %partial: buffer, %splits: index) {
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %four = index.constant 4 : index
-  %sixteen = index.constant 16 : index
-  %thirtytwo = index.constant 32 : index
-  %tile = index.constant 16 : index
-  %panel = index.constant 32 : index
-  %panel_tail = index.constant 31 : index
-  %n_tail = index.constant 127 : index
-  %orig = index.constant 0 : offset
-  %row_bytes = index.constant 72 : offset
-  %two_bytes = index.constant 2 : offset
-  %four_bytes = index.constant 4 : offset
-  %zero_f = scalar.constant 0.0 : f32
-  %zero_i32 = scalar.constant 0 : i32
-  %thread = kernel.workitem.id<x> : index
-  %width = target.subgroup.size : index
-  %col_waves = index.div %tn, %thirtytwo : index
-  %row_waves = index.div %tm, %thirtytwo : index
-  %waves = index.mul %row_waves, %col_waves : index
-  %threads = index.mul %waves, %width : index
-  %wave = kernel.subgroup.id : index
-  %group_x = kernel.workgroup.id<x> : index
-  %group_y = kernel.workgroup.id<y> : index
-  %split = kernel.workgroup.id<z> : index
-  %row_start = index.mul %group_y, %tm : index
-  %col_start = index.mul %group_x, %tn : index
-  %row_wave = index.div %wave, %col_waves : index
-  %col_wave = index.rem %wave, %col_waves : index
-  %r0 = index.mul %row_wave, %thirtytwo : index
-  %r = index.assume %r0 [lt(%r0, %tm), multiple_of(%r0, 32)] : index
-  %last_c = index.sub %tn, %thirtytwo : index
-  %c0 = index.mul %col_wave, %thirtytwo : index
-  %c = index.assume %c0 [range(%c0, 0, %last_c), multiple_of(%c0, 32)] : index
-  %c1 = index.add %c, %tile : index
-  %count_view = buffer.view %count[%orig] : buffer -> view<1xi32>
-  %active_word = view.load %count_view[0] : view<1xi32> -> i32
-  %m32 = index.cast %m : index to i32
-  %bounded = scalar.cmpi sle, %active_word, %m32 : i32
-  %nonempty = scalar.cmpi sgt, %active_word, %zero_i32 : i32
-  %valid = scalar.andi %bounded, %nonempty : i1
-  %active = index.cast %active_word : i32 to index
-  %occupied = index.cmp ult, %row_start, %active : index
-  %run = scalar.andi %valid, %occupied : i1
-  scf.if %run {
-    %left_rows = index.mul %tm, %two : index
-    %left_bytes = index.scale %left_rows, %row_bytes : index, offset -> offset
-    %stride_elements = index.constant 68 : index
-    %right_elems = index.mul %tn, %stride_elements : index
-    %right_bytes = index.scale %right_elems, %two_bytes : index, offset -> offset
-    %left = buffer.alloca<workgroup> align(16) %left_bytes : buffer
-    %right = buffer.alloca<workgroup> align(16) %right_bytes : buffer
-    %padded_k = index.add %k, %panel_tail : index
-    %panels = index.div %padded_k, %panel : index
-    %panels_per_split = index.div %panels, %splits : index
-    %panel_remainder = index.rem %panels, %splits : index
-    %uneven = index.cmp ne, %panel_remainder, %zero : index
-    %bump = scf.select %uneven, %one, %zero : index
-    %chunk_panels = index.add %panels_per_split, %bump : index
-    %chunk = index.mul %chunk_panels, %panel : index
-    %depth_begin = index.mul %split, %chunk : index
-    %depth_limit = index.madd %split, %chunk, %chunk : index
-    %depth_end = index.min %depth_limit, %k : index
-    %first_a = template.apply<@llm.portable.mma.wide.load_a>(%tm, %m, %k, %input_half, %input_packed, %active, %row_start, %depth_begin, %input) : (index, index, index, i1, i1, index, index, index, buffer) -> (vector<4xf16>)
-    %first_dec, %first_codes, %first_scale = template.apply<@llm.portable.mma.wide.load_b>(%tn, %k, %n, %codec, %stride, %col_start, %depth_begin, %weight, %grid, %signs) : (index, index, index, index, offset, index, index, buffer, buffer, buffer) -> (vector<16xf16>, vector<8xi8>, f16)
-    template.apply<@llm.portable.mma.wide.store_a>(%tm, %active, %row_start, %zero, %left, %first_a) : (index, index, index, index, buffer, vector<4xf16>)
-    template.apply<@llm.portable.mma.wide.store_b>(%tn, %k, %n, %codec, %col_start, %depth_begin, %zero, %right, %first_dec, %first_codes, %first_scale) : (index, index, index, index, index, index, index, buffer, vector<16xf16>, vector<8xi8>, f16)
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %zz1i = index.add %group_x, %one : index
-    %zz1i32 = index.cast %zz1i : index to i32
-    %zz1f = scalar.sitofp %zz1i32 : i32 to f32
-    %zz1 = scalar.subf %zz1f, %zz1f : f32
-    %zv1 = vector.splat %zz1 : vector<4xf32>
-    %init0 = vector.fragment<init> %zv1 shape [%tile, %tile] : vector<4xf32>
-    %zz2i = index.add %group_x, %two : index
-    %zz2i32 = index.cast %zz2i : index to i32
-    %zz2f = scalar.sitofp %zz2i32 : i32 to f32
-    %zz2 = scalar.subf %zz2f, %zz2f : f32
-    %zv2 = vector.splat %zz2 : vector<4xf32>
-    %init1 = vector.fragment<init> %zv2 shape [%tile, %tile] : vector<4xf32>
-    %zz3i = index.add %group_x, %four : index
-    %zz3i32 = index.cast %zz3i : index to i32
-    %zz3f = scalar.sitofp %zz3i32 : i32 to f32
-    %zz3 = scalar.subf %zz3f, %zz3f : f32
-    %zv3 = vector.splat %zz3 : vector<4xf32>
-    %init2 = vector.fragment<init> %zv3 shape [%tile, %tile] : vector<4xf32>
-    %zz4i = index.add %group_x, %sixteen : index
-    %zz4i32 = index.cast %zz4i : index to i32
-    %zz4f = scalar.sitofp %zz4i32 : i32 to f32
-    %zz4 = scalar.subf %zz4f, %zz4f : f32
-    %zv4 = vector.splat %zz4 : vector<4xf32>
-    %init3 = vector.fragment<init> %zv4 shape [%tile, %tile] : vector<4xf32>
-    %acc0, %acc1, %acc2, %acc3 = template.apply<@llm.portable.mma.wide.consume>(%tm, %tn, %m, %k, %n, %stride, %codec, %input_half, %input_packed, %active, %row_start, %col_start, %depth_begin, %depth_end, %left, %right, %input, %weight, %grid, %signs, %init0, %init1, %init2, %init3) : (index, index, index, index, index, offset, index, i1, i1, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>)
-    %tm_tail = index.sub %tm, %one : index
-    %padded_m = index.add %m, %tm_tail : index
-    %padded_n = index.add %n, %n_tail : index
-    %tiles_m = index.div %padded_m, %tm : index
-    %tiles_n = index.div %padded_n, %tn : index
-    %tile_cells = index.mul %tm, %tn : index
-    %tiles = index.mul %tiles_m, %tiles_n : index
-    %tile_row = index.madd %split, %tiles_m, %group_y : index
-    %tile_index = index.madd %tile_row, %tiles_n, %group_x : index
-    %tile_base = index.mul %tile_index, %tile_cells : index
-    %partial_cells = index.mul %tiles, %tile_cells : index
-    %partial_last = index.sub %partial_cells, %four : index
-    %four_bytes_off = index.constant 4 : offset
-    %tile_byte = index.scale %tile_base, %four_bytes_off : index, offset -> offset
-    %p_tile = buffer.view %partial[%tile_byte] : buffer -> view<[%tm]x[%tn]xf32>
-    %row_base = index.add %r, %zero : index
-    %row_base1 = index.add %r, %tile : index
-    %col_base = index.add %c, %zero : index
-    %col_base1 = index.add %c, %tile : index
-    vector.fragment.store<result> %acc0, %p_tile[%row_base, %col_base] shape [%tile, %tile] : vector<4xf32>, view<[%tm]x[%tn]xf32>
-    vector.fragment.store<result> %acc1, %p_tile[%row_base, %col_base1] shape [%tile, %tile] : vector<4xf32>, view<[%tm]x[%tn]xf32>
-    vector.fragment.store<result> %acc2, %p_tile[%row_base1, %col_base] shape [%tile, %tile] : vector<4xf32>, view<[%tm]x[%tn]xf32>
-    vector.fragment.store<result> %acc3, %p_tile[%row_base1, %col_base1] shape [%tile, %tile] : vector<4xf32>, view<[%tm]x[%tn]xf32>
-  }
-  template.return
-}
-
 template.decl @llm.portable.projection.codebooks(%tag: index, %weight: buffer) -> (buffer, buffer)
 
 kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro32(%M: index, %N: index, %tag: index) {
@@ -1805,25 +582,23 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro32(%M: ind
 
 kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro64(%M: index, %N: index, %tag: index) {
   %one = index.constant 1 : index
-  %thirtytwo = index.constant 32 : index
+  %four = index.constant 4 : index
+  %eight = index.constant 8 : index
   %tm = index.constant 64 : index
-  %tn = index.constant 160 : index
+  %tn = index.constant 64 : index
   %m_tail = index.constant 63 : index
-  %n_tail = index.constant 159 : index
+  %n_tail = index.constant 63 : index
   %mr = index.add %M, %m_tail : index
   %nr = index.add %N, %n_tail : index
   %groups_m = index.div %mr, %tm : index
   %groups_n = index.div %nr, %tn : index
-  %row_waves = index.div %tm, %thirtytwo : index
-  %col_waves = index.div %tn, %thirtytwo : index
-  %waves = index.mul %row_waves, %col_waves : index
+  %waves = index.div %tm, %eight : index
   %width = target.subgroup.size : index
   %threads = index.mul %waves, %width : index
   kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%m: index, %k: index, %n: index, %stride: offset, %tag: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer) {
   %tm = index.constant 64 : index
-  %tn = index.constant 160 : index
-  template.apply<@llm.portable.mma.wide.body>(%tm, %tn, %m, %k, %n, %stride, %tag, %input_half, %input_packed, %count, %input, %weight, %output, %grid, %signs) : (index, index, index, index, index, offset, index, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.apply<@llm.portable.mma.macro.body>(%tm, %m, %k, %n, %stride, %tag, %input_half, %input_packed, %count, %input, %weight, %output, %grid, %signs) : (index, index, index, index, offset, index, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -1853,54 +628,6 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro32_split(%
 
 kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro64_split(%M: index, %N: index, %tag: index, %S: index) {
   %one = index.constant 1 : index
-  %thirtytwo = index.constant 32 : index
-  %tm = index.constant 64 : index
-  %tn = index.constant 160 : index
-  %m_tail = index.constant 63 : index
-  %n_tail = index.constant 159 : index
-  %mr = index.add %M, %m_tail : index
-  %nr = index.add %N, %n_tail : index
-  %groups_m = index.div %mr, %tm : index
-  %groups_n = index.div %nr, %tn : index
-  %splits = index.max %S, %one : index
-  %row_waves = index.div %tm, %thirtytwo : index
-  %col_waves = index.div %tn, %thirtytwo : index
-  %waves = index.mul %row_waves, %col_waves : index
-  %width = target.subgroup.size : index
-  %threads = index.mul %waves, %width : index
-  kernel.launch.config workgroups(%groups_n, %groups_m, %splits) workgroup_size(%threads, %one, %one) : index
-} launch(%m: index, %k: index, %n: index, %stride: offset, %tag: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer, %partial: buffer, %splits: index) {
-  %tm = index.constant 64 : index
-  %tn = index.constant 160 : index
-  template.apply<@llm.portable.mma.wide.body_split>(%tm, %tn, %m, %k, %n, %stride, %tag, %input_half, %input_packed, %count, %input, %weight, %output, %grid, %signs, %partial, %splits) : (index, index, index, index, index, offset, index, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, index)
-  kernel.return
-}
-
-// Narrow 64-column macro kernels keep the pre-wide path for dequantizing
-// codecs, where the smaller tile's grid and occupancy beat the wide tile.
-kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro64_narrow(%M: index, %N: index, %tag: index) {
-  %one = index.constant 1 : index
-  %eight = index.constant 8 : index
-  %tm = index.constant 64 : index
-  %tn = index.constant 64 : index
-  %m_tail = index.constant 63 : index
-  %n_tail = index.constant 63 : index
-  %mr = index.add %M, %m_tail : index
-  %nr = index.add %N, %n_tail : index
-  %groups_m = index.div %mr, %tm : index
-  %groups_n = index.div %nr, %tn : index
-  %waves = index.div %tm, %eight : index
-  %width = target.subgroup.size : index
-  %threads = index.mul %waves, %width : index
-  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%m: index, %k: index, %n: index, %stride: offset, %tag: index, %input_half: i1, %input_packed: i1, %count: buffer, %input: buffer, %weight: buffer, %output: buffer, %grid: buffer, %signs: buffer) {
-  %tm = index.constant 64 : index
-  template.apply<@llm.portable.mma.macro.body>(%tm, %m, %k, %n, %stride, %tag, %input_half, %input_packed, %count, %input, %weight, %output, %grid, %signs) : (index, index, index, index, offset, index, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.return
-}
-
-kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro64_narrow_split(%M: index, %N: index, %tag: index, %S: index) {
-  %one = index.constant 1 : index
   %eight = index.constant 8 : index
   %tm = index.constant 64 : index
   %tn = index.constant 64 : index
@@ -1927,43 +654,27 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro64_narrow_
 // repeated runs produce identical bits.
 kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro_reduce(%M: index, %N: index, %S: index, %TM: index) {
   %one = index.constant 1 : index
-  %four = index.constant 4 : index
-  %sixteen = index.constant 16 : index
-  %thirtytwo = index.constant 32 : index
-  %sixtyfour = index.constant 64 : index
-  %wide_tn = index.constant 160 : index
-  %is_wide = index.cmp eq, %TM, %sixtyfour : index
-  %tn = scf.select %is_wide, %wide_tn, %sixtyfour : index
-  %n_tail = index.sub %tn, %one : index
+  %tn = index.constant 64 : index
+  %n_tail = index.constant 63 : index
   %tm_tail = index.sub %TM, %one : index
   %mr = index.add %M, %tm_tail : index
   %nr = index.add %N, %n_tail : index
-  %tiles_m = index.div %mr, %TM : index
-  %tiles_n = index.div %nr, %tn : index
-  %rows_per = index.div %TM, %sixteen : index
-  %cols_per = index.div %tn, %thirtytwo : index
-  %sub_tiles = index.mul %rows_per, %cols_per : index
-  %groups_x = index.mul %tiles_n, %sub_tiles : index
-  %threads = index.constant 128 : index
-  kernel.launch.config workgroups(%groups_x, %tiles_m, %one) workgroup_size(%threads, %one, %one) : index
+  %groups_m = index.div %mr, %TM : index
+  %groups_n = index.div %nr, %tn : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups_n, %groups_m, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%m: index, %n: index, %count: buffer, %partial: buffer, %output: buffer, %splits: index, %tm: index) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %three = index.constant 3 : index
-  %four = index.constant 4 : index
-  %eight = index.constant 8 : index
-  %sixteen = index.constant 16 : index
-  %thirtytwo = index.constant 32 : index
-  %sixtyfour = index.constant 64 : index
-  %wide_tn = index.constant 160 : index
-  %is_wide = index.cmp eq, %tm, %sixtyfour : index
-  %tn = scf.select %is_wide, %wide_tn, %sixtyfour : index
-  %n_tail = index.sub %tn, %one : index
+  %packet = index.constant 4 : index
+  %tile = index.constant 16 : index
+  %tn = index.constant 64 : index
+  %n_tail = index.constant 63 : index
   %orig = index.constant 0 : offset
   %zero_f = scalar.constant 0.0 : f32
   %zero_i32 = scalar.constant 0 : i32
   %thread = kernel.workitem.id<x> : index
+  %threads = kernel.workgroup.size<x> : index
   %group_x = kernel.workgroup.id<x> : index
   %group_y = kernel.workgroup.id<y> : index
   %count_view = buffer.view %count[%orig] : buffer -> view<1xi32>
@@ -1983,257 +694,47 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro_reduce(%M
     %tiles = index.mul %tiles_m, %tiles_n : index
     %slab_cells = index.mul %tiles, %tile_cells : index
     %partial_cells = index.mul %splits, %slab_cells : index
-    %partial_last = index.sub %partial_cells, %four : index
-    %rows_per = index.div %tm, %sixteen : index
-    %cols_per = index.div %tn, %thirtytwo : index
-    %sub_tiles = index.mul %rows_per, %cols_per : index
-    %col_tile = index.div %group_x, %sub_tiles : index
-    %rem = index.rem %group_x, %sub_tiles : index
-    %r_sub = index.div %rem, %cols_per : index
-    %c_sub = index.rem %rem, %cols_per : index
-    %row_base = index.mul %r_sub, %sixteen : index
-    %col_base = index.mul %c_sub, %thirtytwo : index
-    %r_local0 = index.div %thread, %eight : index
-    %c_local0 = index.rem %thread, %eight : index
-    %c_local = index.mul %c_local0, %four : index
-    %row_local0 = index.add %row_base, %r_local0 : index
-    %row_local = index.assume %row_local0 [range(%row_local0, 0, %tm)] : index
-    %col_local0 = index.add %col_base, %c_local : index
-    %col_limit = index.sub %tn, %four : index
-    %col_local = index.assume %col_local0 [range(%col_local0, 0, %col_limit), multiple_of(%col_local0, 4)] : index
-    %tile_row = index.madd %group_y, %tiles_n, %col_tile : index
+    %partial_last = index.sub %partial_cells, %packet : index
+    %tile_row = index.madd %group_y, %tiles_n, %group_x : index
     %tile_base = index.mul %tile_row, %tile_cells : index
-    %local = index.madd %row_local, %tn, %col_local : index
-    %base = index.add %tile_base, %local : index
+    %tile_chunks = index.div %tile_cells, %packet : index
+    %zero4 = vector.splat %zero_f : vector<4xf32>
     %partial_tile = buffer.view %partial[%orig] : buffer -> view<[%partial_cells]xf32>
     %out = buffer.view %output[%orig] : buffer -> view<[%m]x[%n]xf32>
-    %zero4 = vector.splat %zero_f : vector<4xf32>
-    %quads = index.shrui %splits, %two : index
-    %rem_splits = index.rem %splits, %four : index
-    %quad_stride = index.mul %four, %slab_cells : index
-    %pair_stride = index.mul %two, %slab_cells : index
-    %sum_q, %qbase_end = scf.for %q = [%zero to %quads step %one](%acc = %zero4 : vector<4xf32>, %qbase = %base : index) -> (vector<4xf32>, index) {
-      %qbase1 = index.add %qbase, %slab_cells : index
-      %qbase2 = index.add %qbase1, %slab_cells : index
-      %qbase3 = index.add %qbase2, %slab_cells : index
-      %at0 = index.assume %qbase [range(%qbase, 0, %partial_last), multiple_of(%qbase, 4)] : index
-      %at1 = index.assume %qbase1 [range(%qbase1, 0, %partial_last), multiple_of(%qbase1, 4)] : index
-      %at2 = index.assume %qbase2 [range(%qbase2, 0, %partial_last), multiple_of(%qbase2, 4)] : index
-      %at3 = index.assume %qbase3 [range(%qbase3, 0, %partial_last), multiple_of(%qbase3, 4)] : index
-      %v0 = vector.load %partial_tile[%at0] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %v1 = vector.load %partial_tile[%at1] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %v2 = vector.load %partial_tile[%at2] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %v3 = vector.load %partial_tile[%at3] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %a1 = vector.addf %acc, %v0 : vector<4xf32>
-      %a2 = vector.addf %a1, %v1 : vector<4xf32>
-      %a3 = vector.addf %a2, %v2 : vector<4xf32>
-      %a4 = vector.addf %a3, %v3 : vector<4xf32>
-      %qnext = index.add %qbase, %quad_stride : index
-      scf.yield %a4, %qnext : vector<4xf32>, index
-    }
-    %has_pair_rem = index.cmp uge, %rem_splits, %two : index
-    %sum_p = scf.if %has_pair_rem -> (vector<4xf32>) {
-      %qbase1 = index.add %qbase_end, %slab_cells : index
-      %at0 = index.assume %qbase_end [range(%qbase_end, 0, %partial_last), multiple_of(%qbase_end, 4)] : index
-      %at1 = index.assume %qbase1 [range(%qbase1, 0, %partial_last), multiple_of(%qbase1, 4)] : index
-      %v0 = vector.load %partial_tile[%at0] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %v1 = vector.load %partial_tile[%at1] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %b1 = vector.addf %sum_q, %v0 : vector<4xf32>
-      %b2 = vector.addf %b1, %v1 : vector<4xf32>
-      scf.yield %b2 : vector<4xf32>
-    } else {
-      scf.yield %sum_q : vector<4xf32>
-    }
-    %odd_base = index.add %qbase_end, %pair_stride : index
-    %odd_src = scf.select %has_pair_rem, %odd_base, %qbase_end : index
-    %rem_odd = index.rem %rem_splits, %two : index
-    %has_odd = index.cmp ne, %rem_odd, %zero : index
-    %sum = scf.if %has_odd -> (vector<4xf32>) {
-      %at = index.assume %odd_src [range(%odd_src, 0, %partial_last), multiple_of(%odd_src, 4)] : index
-      %v = vector.load %partial_tile[%at] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %c1 = vector.addf %sum_p, %v : vector<4xf32>
-      scf.yield %c1 : vector<4xf32>
-    } else {
-      scf.yield %sum_p : vector<4xf32>
-    }
-    %row = index.madd %group_y, %tm, %row_local : index
-    %col = index.madd %col_tile, %tn, %col_local : index
-    %row_live = index.cmp ult, %row, %active : index
-    %col_end = index.add %col, %four : index
-    %full_columns = index.cmp ule, %col_end, %n : index
-    %full_write = scalar.andi %row_live, %full_columns : i1
-    scf.if %full_write {
-      %n_last = index.sub %n, %four : index
-      %row_in = index.assume %row [lt(%row, %m)] : index
-      %col_in = index.assume %col [range(%col, 0, %n_last), multiple_of(%col, 4)] : index
-      vector.store %sum, %out[%row_in, %col_in] : vector<4xf32>, view<[%m]x[%n]xf32>
-    } else {
-      scf.for %lane = [%zero to %four step %one] unroll {
-        %tail_col = index.add %col, %lane : index
-        %col_live = index.cmp ult, %tail_col, %n : index
-        %write = scalar.andi %row_live, %col_live : i1
-        scf.if %write {
-          %row_in = index.assume %row [lt(%row, %m)] : index
-          %col_in = index.assume %tail_col [lt(%tail_col, %n)] : index
-          %value = vector.extract %sum[%lane] : vector<4xf32> -> f32
-          view.store %value, %out[%row_in, %col_in] : f32, view<[%m]x[%n]xf32>
-        }
+    scf.for %i = [%thread to %tile_chunks step %threads] {
+      %local = index.mul %i, %packet : index
+      %rr = index.div %local, %tn : index
+      %cc = index.rem %local, %tn : index
+      %base = index.add %tile_base, %local : index
+      %sum = scf.for %split = [%zero to %splits step %one](%acc = %zero4 : vector<4xf32>) -> (vector<4xf32>) {
+        %at0 = index.madd %split, %slab_cells, %base : index
+        %at = index.assume %at0 [range(%at0, 0, %partial_last), multiple_of(%at0, 4)] : index
+        %values = vector.load %partial_tile[%at] : view<[%partial_cells]xf32> -> vector<4xf32>
+        %next = vector.addf %acc, %values : vector<4xf32>
+        scf.yield %next : vector<4xf32>
       }
-    }
-  }
-  kernel.return
-}
-
-// Narrow (64-column tile) split-K combine in the wide-reduce layout style. one workgroup per output tile adds the
-// per-split partial tiles in ascending split order and applies the same row
-// and column bounds as the direct epilogue. The reduction order is fixed, so
-// repeated runs produce identical bits.
-kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro_reduce_narrow(%M: index, %N: index, %S: index, %TM: index) {
-  %one = index.constant 1 : index
-  %four = index.constant 4 : index
-  %sixteen = index.constant 16 : index
-  %thirtytwo = index.constant 32 : index
-  %tn = index.constant 64 : index
-  %n_tail = index.sub %tn, %one : index
-  %tm_tail = index.sub %TM, %one : index
-  %mr = index.add %M, %tm_tail : index
-  %nr = index.add %N, %n_tail : index
-  %tiles_m = index.div %mr, %TM : index
-  %tiles_n = index.div %nr, %tn : index
-  %rows_per = index.div %TM, %sixteen : index
-  %cols_per = index.div %tn, %thirtytwo : index
-  %sub_tiles = index.mul %rows_per, %cols_per : index
-  %groups_x = index.mul %tiles_n, %sub_tiles : index
-  %threads = index.constant 128 : index
-  kernel.launch.config workgroups(%groups_x, %tiles_m, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%m: index, %n: index, %count: buffer, %partial: buffer, %output: buffer, %splits: index, %tm: index) {
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %two = index.constant 2 : index
-  %three = index.constant 3 : index
-  %four = index.constant 4 : index
-  %eight = index.constant 8 : index
-  %sixteen = index.constant 16 : index
-  %thirtytwo = index.constant 32 : index
-  %tn = index.constant 64 : index
-  %n_tail = index.sub %tn, %one : index
-  %orig = index.constant 0 : offset
-  %zero_f = scalar.constant 0.0 : f32
-  %zero_i32 = scalar.constant 0 : i32
-  %thread = kernel.workitem.id<x> : index
-  %group_x = kernel.workgroup.id<x> : index
-  %group_y = kernel.workgroup.id<y> : index
-  %count_view = buffer.view %count[%orig] : buffer -> view<1xi32>
-  %active_word = view.load %count_view[0] : view<1xi32> -> i32
-  %m32 = index.cast %m : index to i32
-  %bounded = scalar.cmpi sle, %active_word, %m32 : i32
-  %nonempty = scalar.cmpi sgt, %active_word, %zero_i32 : i32
-  %valid = scalar.andi %bounded, %nonempty : i1
-  %active = index.cast %active_word : i32 to index
-  scf.if %valid {
-    %tm_tail = index.sub %tm, %one : index
-    %padded_m = index.add %m, %tm_tail : index
-    %padded_n = index.add %n, %n_tail : index
-    %tiles_m = index.div %padded_m, %tm : index
-    %tiles_n = index.div %padded_n, %tn : index
-    %tile_cells = index.mul %tm, %tn : index
-    %tiles = index.mul %tiles_m, %tiles_n : index
-    %slab_cells = index.mul %tiles, %tile_cells : index
-    %partial_cells = index.mul %splits, %slab_cells : index
-    %partial_last = index.sub %partial_cells, %four : index
-    %rows_per = index.div %tm, %sixteen : index
-    %cols_per = index.div %tn, %thirtytwo : index
-    %sub_tiles = index.mul %rows_per, %cols_per : index
-    %col_tile = index.div %group_x, %sub_tiles : index
-    %rem = index.rem %group_x, %sub_tiles : index
-    %r_sub = index.div %rem, %cols_per : index
-    %c_sub = index.rem %rem, %cols_per : index
-    %row_base = index.mul %r_sub, %sixteen : index
-    %col_base = index.mul %c_sub, %thirtytwo : index
-    %r_local0 = index.div %thread, %eight : index
-    %c_local0 = index.rem %thread, %eight : index
-    %c_local = index.mul %c_local0, %four : index
-    %row_local0 = index.add %row_base, %r_local0 : index
-    %row_local = index.assume %row_local0 [range(%row_local0, 0, %tm)] : index
-    %col_local0 = index.add %col_base, %c_local : index
-    %col_limit = index.sub %tn, %four : index
-    %col_local = index.assume %col_local0 [range(%col_local0, 0, %col_limit), multiple_of(%col_local0, 4)] : index
-    %tile_row = index.madd %group_y, %tiles_n, %col_tile : index
-    %tile_base = index.mul %tile_row, %tile_cells : index
-    %local = index.madd %row_local, %tn, %col_local : index
-    %base = index.add %tile_base, %local : index
-    %partial_tile = buffer.view %partial[%orig] : buffer -> view<[%partial_cells]xf32>
-    %out = buffer.view %output[%orig] : buffer -> view<[%m]x[%n]xf32>
-    %zero4 = vector.splat %zero_f : vector<4xf32>
-    %quads = index.shrui %splits, %two : index
-    %rem_splits = index.rem %splits, %four : index
-    %quad_stride = index.mul %four, %slab_cells : index
-    %pair_stride = index.mul %two, %slab_cells : index
-    %sum_q, %qbase_end = scf.for %q = [%zero to %quads step %one](%acc = %zero4 : vector<4xf32>, %qbase = %base : index) -> (vector<4xf32>, index) {
-      %qbase1 = index.add %qbase, %slab_cells : index
-      %qbase2 = index.add %qbase1, %slab_cells : index
-      %qbase3 = index.add %qbase2, %slab_cells : index
-      %at0 = index.assume %qbase [range(%qbase, 0, %partial_last), multiple_of(%qbase, 4)] : index
-      %at1 = index.assume %qbase1 [range(%qbase1, 0, %partial_last), multiple_of(%qbase1, 4)] : index
-      %at2 = index.assume %qbase2 [range(%qbase2, 0, %partial_last), multiple_of(%qbase2, 4)] : index
-      %at3 = index.assume %qbase3 [range(%qbase3, 0, %partial_last), multiple_of(%qbase3, 4)] : index
-      %v0 = vector.load %partial_tile[%at0] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %v1 = vector.load %partial_tile[%at1] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %v2 = vector.load %partial_tile[%at2] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %v3 = vector.load %partial_tile[%at3] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %a1 = vector.addf %acc, %v0 : vector<4xf32>
-      %a2 = vector.addf %a1, %v1 : vector<4xf32>
-      %a3 = vector.addf %a2, %v2 : vector<4xf32>
-      %a4 = vector.addf %a3, %v3 : vector<4xf32>
-      %qnext = index.add %qbase, %quad_stride : index
-      scf.yield %a4, %qnext : vector<4xf32>, index
-    }
-    %has_pair_rem = index.cmp uge, %rem_splits, %two : index
-    %sum_p = scf.if %has_pair_rem -> (vector<4xf32>) {
-      %qbase1 = index.add %qbase_end, %slab_cells : index
-      %at0 = index.assume %qbase_end [range(%qbase_end, 0, %partial_last), multiple_of(%qbase_end, 4)] : index
-      %at1 = index.assume %qbase1 [range(%qbase1, 0, %partial_last), multiple_of(%qbase1, 4)] : index
-      %v0 = vector.load %partial_tile[%at0] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %v1 = vector.load %partial_tile[%at1] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %b1 = vector.addf %sum_q, %v0 : vector<4xf32>
-      %b2 = vector.addf %b1, %v1 : vector<4xf32>
-      scf.yield %b2 : vector<4xf32>
-    } else {
-      scf.yield %sum_q : vector<4xf32>
-    }
-    %odd_base = index.add %qbase_end, %pair_stride : index
-    %odd_src = scf.select %has_pair_rem, %odd_base, %qbase_end : index
-    %rem_odd = index.rem %rem_splits, %two : index
-    %has_odd = index.cmp ne, %rem_odd, %zero : index
-    %sum = scf.if %has_odd -> (vector<4xf32>) {
-      %at = index.assume %odd_src [range(%odd_src, 0, %partial_last), multiple_of(%odd_src, 4)] : index
-      %v = vector.load %partial_tile[%at] : view<[%partial_cells]xf32> -> vector<4xf32>
-      %c1 = vector.addf %sum_p, %v : vector<4xf32>
-      scf.yield %c1 : vector<4xf32>
-    } else {
-      scf.yield %sum_p : vector<4xf32>
-    }
-    %row = index.madd %group_y, %tm, %row_local : index
-    %col = index.madd %col_tile, %tn, %col_local : index
-    %row_live = index.cmp ult, %row, %active : index
-    %col_end = index.add %col, %four : index
-    %full_columns = index.cmp ule, %col_end, %n : index
-    %full_write = scalar.andi %row_live, %full_columns : i1
-    scf.if %full_write {
-      %n_last = index.sub %n, %four : index
-      %row_in = index.assume %row [lt(%row, %m)] : index
-      %col_in = index.assume %col [range(%col, 0, %n_last), multiple_of(%col, 4)] : index
-      vector.store %sum, %out[%row_in, %col_in] : vector<4xf32>, view<[%m]x[%n]xf32>
-    } else {
-      scf.for %lane = [%zero to %four step %one] unroll {
-        %tail_col = index.add %col, %lane : index
-        %col_live = index.cmp ult, %tail_col, %n : index
-        %write = scalar.andi %row_live, %col_live : i1
-        scf.if %write {
-          %row_in = index.assume %row [lt(%row, %m)] : index
-          %col_in = index.assume %tail_col [lt(%tail_col, %n)] : index
-          %value = vector.extract %sum[%lane] : vector<4xf32> -> f32
-          view.store %value, %out[%row_in, %col_in] : f32, view<[%m]x[%n]xf32>
+      %row = index.madd %group_y, %tm, %rr : index
+      %col = index.madd %group_x, %tn, %cc : index
+      %row_live = index.cmp ult, %row, %active : index
+      %col_end = index.add %col, %packet : index
+      %full_columns = index.cmp ule, %col_end, %n : index
+      %full_write = scalar.andi %row_live, %full_columns : i1
+      scf.if %full_write {
+        %n_last = index.sub %n, %packet : index
+        %row_in = index.assume %row [lt(%row, %m)] : index
+        %col_in = index.assume %col [range(%col, 0, %n_last), multiple_of(%col, 4)] : index
+        vector.store %sum, %out[%row_in, %col_in] : vector<4xf32>, view<[%m]x[%n]xf32>
+      } else {
+        scf.for %lane = [%zero to %packet step %one] unroll {
+          %tail_col = index.add %col, %lane : index
+          %col_live = index.cmp ult, %tail_col, %n : index
+          %write = scalar.andi %row_live, %col_live : i1
+          scf.if %write {
+            %row_in = index.assume %row [lt(%row, %m)] : index
+            %col_in = index.assume %tail_col [lt(%tail_col, %n)] : index
+            %value = vector.extract %sum[%lane] : vector<4xf32> -> f32
+            view.store %value, %out[%row_in, %col_in] : f32, view<[%m]x[%n]xf32>
+          }
         }
       }
     }
@@ -2247,7 +748,7 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.mma.macro_reduce_na
 kernel.def target(@llm.platform.target.wave64) @llm.portable.projection.stage_f32_f16(%M: index, %K: index) {
   %one = index.constant 1 : index
   %threads = index.constant 256 : index
-  %packet = index.constant 4 : index
+  %packet = index.constant 16 : index
   %threads_tail = index.constant 255 : index
   %chunks = index.div %K, %packet : index
   %packets = index.mul %M, %chunks : index
@@ -2256,7 +757,7 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.projection.stage_f3
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%M: index, %K: index, %input: buffer, %staged: buffer) {
   %origin = index.constant 0 : offset
-  %packet = index.constant 4 : index
+  %packet = index.constant 16 : index
   %threads = index.constant 256 : index
   %group = kernel.workgroup.id<x> : index
   %thread = kernel.workitem.id<x> : index
@@ -2271,12 +772,12 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.projection.stage_f3
     %column = index.mul %part, %packet : index
     %last = index.sub %K, %packet : index
     %row_in = index.assume %row [lt(%row, %M)] : index
-    %at = index.assume %column [range(%column, 0, %last), multiple_of(%column, 4)] : index
+    %at = index.assume %column [range(%column, 0, %last), multiple_of(%column, 16)] : index
     %source = buffer.view %input[%origin] : buffer -> view<[%M]x[%K]xf32>
-    %values = vector.load %source[%row_in, %at] : view<[%M]x[%K]xf32> -> vector<4xf32>
-    %half = vector.fptrunc %values : vector<4xf32> to vector<4xf16>
+    %values = vector.load %source[%row_in, %at] : view<[%M]x[%K]xf32> -> vector<16xf32>
+    %half = vector.fptrunc %values : vector<16xf32> to vector<16xf16>
     %out = buffer.view %staged[%origin] : buffer -> view<[%M]x[%K]xf16>
-    vector.store %half, %out[%row_in, %at] : vector<4xf16>, view<[%M]x[%K]xf16>
+    vector.store %half, %out[%row_in, %at] : vector<16xf16>, view<[%M]x[%K]xf16>
   }
   kernel.return
 }
@@ -2307,31 +808,23 @@ func.def pure inline @llm.portable.mma.macro_splits(%rows: index, %columns: inde
   %one = index.constant 1 : index
   %panel = index.constant 32 : index
   %panel_tail = index.constant 31 : index
-  %wide_tile = index.constant 160 : index
-  %narrow_tile = index.constant 64 : index
+  %tile = index.constant 64 : index
+  %tile_tail = index.constant 63 : index
   %wide = index.constant 64 : index
-  %cu_count = index.constant 120 : index
+  %wide_budget = index.constant 192 : index
   %narrow_budget = index.constant 384 : index
   %split_cap = index.constant 32 : index
   %tm_tail = index.sub %tm, %one : index
   %padded_rows = index.add %rows, %tm_tail : index
   %row_tiles = index.div %padded_rows, %tm : index
-  %is_wide = index.cmp eq, %tm, %wide : index
-  %tile = scf.select %is_wide, %wide_tile, %narrow_tile : index
-  %tile_tail = index.sub %tile, %one : index
   %padded_columns = index.add %columns, %tile_tail : index
   %column_tiles = index.div %padded_columns, %tile : index
   %groups = index.mul %row_tiles, %column_tiles : index
-  // Wide tiles pack up to two workgroups per CU. Below one full launch wave
-  // of groups, split until the grid fills the 120 CUs at one workgroup each;
-  // above it the original groups already give every CU work.
-  %fits_wave = index.cmp ule, %groups, %cu_count : index
-  %wide_floor = index.div %cu_count, %groups : index
-  %wide_spread = scf.select %fits_wave, %wide_floor, %one : index
-  %narrow_spread0 = index.add %narrow_budget, %groups : index
-  %narrow_spread1 = index.sub %narrow_spread0, %one : index
-  %narrow_spread = index.div %narrow_spread1, %groups : index
-  %spread = scf.select %is_wide, %wide_spread, %narrow_spread : index
+  %is_wide = index.cmp eq, %tm, %wide : index
+  %budget = scf.select %is_wide, %wide_budget, %narrow_budget : index
+  %spread0 = index.add %budget, %groups : index
+  %spread1 = index.sub %spread0, %one : index
+  %spread = index.div %spread1, %groups : index
   %capped = index.min %spread, %split_cap : index
   %padded_depth = index.add %depth, %panel_tail : index
   %panels = index.div %padded_depth, %panel : index
@@ -2349,98 +842,13 @@ func.def pure inline @llm.portable.mma.macro_stages_half(%rows: index, %columns:
   %one = index.constant 1 : index
   %panel = index.constant 32 : index
   %panel_tail = index.constant 31 : index
-  %wide_tile = index.constant 160 : index
-  %narrow_tile = index.constant 64 : index
-  %wide = index.constant 64 : index
+  %tile = index.constant 64 : index
+  %tile_tail = index.constant 63 : index
   %sixteen = index.constant 16 : index
-  %repay_wide = index.constant 49152 : index
-  %repay_narrow = index.constant 131072 : index
-  %is_wide_early = index.cmp eq, %tm, %wide : index
-  %repay = scf.select %is_wide_early, %repay_wide, %repay_narrow : index
+  %repay = index.constant 131072 : index
   %tm_tail = index.sub %tm, %one : index
   %padded_rows = index.add %rows, %tm_tail : index
   %row_tiles = index.div %padded_rows, %tm : index
-  %is_wide = index.cmp eq, %tm, %wide : index
-  %tile = scf.select %is_wide, %wide_tile, %narrow_tile : index
-  %tile_tail = index.sub %tile, %one : index
-  %padded_columns = index.add %columns, %tile_tail : index
-  %column_tiles = index.div %padded_columns, %tile : index
-  %padded_depth = index.add %depth, %panel_tail : index
-  %panels = index.div %padded_depth, %panel : index
-  %tile_rows = index.mul %row_tiles, %column_tiles : index
-  %panel_rows = index.mul %tile_rows, %panels : index
-  %staged_rows = index.mul %panel_rows, %tm : index
-  %heavy = index.cmp uge, %staged_rows, %repay : index
-  %remainder = index.rem %depth, %sixteen : index
-  %aligned = index.cmp eq, %remainder, %zero : index
-  %worth = scalar.andi %heavy, %aligned : i1
-  func.return %worth : i1
-}
-
-// Tag-aware K-split policy: q8 with the wide tile uses the 120-group policy;
-// all other codecs and the narrow tile keep the baseline 192/384 budgets over
-// the 64-column tile.
-func.def pure inline @llm.portable.mma.macro_splits_tag(%rows: index, %columns: index, %depth: index, %tm: index, %tag: index) -> (index) {
-  %one = index.constant 1 : index
-  %panel = index.constant 32 : index
-  %panel_tail = index.constant 31 : index
-  %wide_tile = index.constant 160 : index
-  %narrow_tile = index.constant 64 : index
-  %wide_rows = index.constant 64 : index
-  %q8_tag = index.constant 8 : index
-  %cu_count = index.constant 120 : index
-  %wide_budget = index.constant 192 : index
-  %narrow_budget = index.constant 384 : index
-  %split_cap = index.constant 32 : index
-  %tm_tail = index.sub %tm, %one : index
-  %padded_rows = index.add %rows, %tm_tail : index
-  %row_tiles = index.div %padded_rows, %tm : index
-  %q8 = index.cmp eq, %tag, %q8_tag : index
-  %tm_wide = index.cmp eq, %tm, %wide_rows : index
-  %q8_wide = scalar.andi %q8, %tm_wide : i1
-  %tile = scf.select %q8_wide, %wide_tile, %narrow_tile : index
-  %tile_tail = index.sub %tile, %one : index
-  %padded_columns = index.add %columns, %tile_tail : index
-  %column_tiles = index.div %padded_columns, %tile : index
-  %groups = index.mul %row_tiles, %column_tiles : index
-  %fits_wave = index.cmp ule, %groups, %cu_count : index
-  %wide_floor = index.div %cu_count, %groups : index
-  %wide_spread = scf.select %fits_wave, %wide_floor, %one : index
-  %budget = scf.select %tm_wide, %wide_budget, %narrow_budget : index
-  %narrow_spread0 = index.add %budget, %groups : index
-  %narrow_spread1 = index.sub %narrow_spread0, %one : index
-  %narrow_spread = index.div %narrow_spread1, %groups : index
-  %spread = scf.select %q8_wide, %wide_spread, %narrow_spread : index
-  %capped = index.min %spread, %split_cap : index
-  %padded_depth = index.add %depth, %panel_tail : index
-  %panels = index.div %padded_depth, %panel : index
-  %splits = index.min %capped, %panels : index
-  func.return %splits : index
-}
-
-// Tag-aware activation staging threshold: q8's wide tile repays staging at a
-// lower re-read volume because its column tile is 160 wide.
-func.def pure inline @llm.portable.mma.macro_stages_half_tag(%rows: index, %columns: index, %depth: index, %tm: index, %tag: index) -> (i1) {
-  %zero = index.constant 0 : index
-  %one = index.constant 1 : index
-  %panel = index.constant 32 : index
-  %panel_tail = index.constant 31 : index
-  %wide_tile = index.constant 160 : index
-  %narrow_tile = index.constant 64 : index
-  %wide_rows = index.constant 64 : index
-  %q8_tag = index.constant 8 : index
-  %sixteen = index.constant 16 : index
-  %repay_wide = index.constant 49152 : index
-  %repay_narrow = index.constant 131072 : index
-  %q8 = index.cmp eq, %tag, %q8_tag : index
-  %tm_wide = index.cmp eq, %tm, %wide_rows : index
-  %q8_wide = scalar.andi %q8, %tm_wide : i1
-  %tile = scf.select %q8_wide, %wide_tile, %narrow_tile : index
-  %repay = scf.select %q8_wide, %repay_wide, %repay_narrow : index
-  %tm_tail = index.sub %tm, %one : index
-  %padded_rows = index.add %rows, %tm_tail : index
-  %row_tiles = index.div %padded_rows, %tm : index
-  %tile_tail = index.sub %tile, %one : index
   %padded_columns = index.add %columns, %tile_tail : index
   %column_tiles = index.div %padded_columns, %tile : index
   %padded_depth = index.add %depth, %panel_tail : index
@@ -2464,67 +872,38 @@ template.decl @llm.portable.mma.macro.dispatch(%m: index, %k: index, %n: index, 
 template.def<@llm.portable.mma.macro.dispatch> device @llm_portable_mma_macro_dispatch(%m: index, %k: index, %n: index, %tag: index, %stride: offset, %B: index, %packed: i1, %half: i1, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) {
   %one = index.constant 1 : index
   %four = index.constant 4 : offset
-  %eight = index.constant 8 : index
   %wide_rows = index.constant 64 : index
   %narrow_rows = index.constant 32 : index
-  %wide_tile = index.constant 160 : index
-  %narrow_tile = index.constant 64 : index
+  %tile = index.constant 64 : index
+  %tile_tail = index.constant 63 : index
   %grid, %signs = template.apply<@llm.portable.projection.codebooks>(%tag, %count) : (index, buffer) -> (buffer, buffer)
   %wide = func.call pure @llm.portable.mma.use_macro64(%m, %n) : (index, index) -> (i1)
   %tm = scf.select %wide, %wide_rows, %narrow_rows : index
-  %q8 = index.cmp eq, %tag, %eight : index
-  %wide_q8 = scalar.andi %wide, %q8 : i1
-  %tn = scf.select %wide_q8, %wide_tile, %narrow_tile : index
-  %splits = func.call pure @llm.portable.mma.macro_splits_tag(%m, %n, %k, %tm, %tag) : (index, index, index, index, index) -> (index)
+  %splits = func.call pure @llm.portable.mma.macro_splits(%m, %n, %k, %tm) : (index, index, index, index) -> (index)
   %multiple = index.cmp ugt, %splits, %one : index
   scf.if %multiple {
     %tm_tail = index.sub %tm, %one : index
     %padded_m = index.add %m, %tm_tail : index
     %row_tiles = index.div %padded_m, %tm : index
-    %tn_tail = index.sub %tn, %one : index
-    %padded_n = index.add %n, %tn_tail : index
-    %column_tiles = index.div %padded_n, %tn : index
-    %tile_cells = index.mul %tm, %tn : index
+    %padded_n = index.add %n, %tile_tail : index
+    %column_tiles = index.div %padded_n, %tile : index
+    %tile_cells = index.mul %tm, %tile : index
     %tiles = index.mul %row_tiles, %column_tiles : index
     %slab_cells = index.mul %tiles, %tile_cells : index
     %partial_cells = index.mul %splits, %slab_cells : index
     %partial_bytes = index.scale %partial_cells, %four : index, offset -> offset
     %partial = buffer.alloca<global> align(16) %partial_bytes : buffer
-    scf.if %q8 {
-      scf.if %wide {
-        kernel.launch @llm.portable.mma.macro64_split[%m, %n, %tag, %splits](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs, %partial, %splits) : [index, index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer, buffer, index)
-      } else {
-        kernel.launch @llm.portable.mma.macro32_split[%m, %n, %tag, %splits](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs, %partial, %splits) : [index, index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer, buffer, index)
-      }
+    scf.if %wide {
+      kernel.launch @llm.portable.mma.macro64_split[%m, %n, %tag, %splits](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs, %partial, %splits) : [index, index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer, buffer, index)
     } else {
-      scf.if %wide {
-        kernel.launch @llm.portable.mma.macro64_narrow_split[%m, %n, %tag, %splits](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs, %partial, %splits) : [index, index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer, buffer, index)
-      } else {
-        kernel.launch @llm.portable.mma.macro32_split[%m, %n, %tag, %splits](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs, %partial, %splits) : [index, index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer, buffer, index)
-      }
+      kernel.launch @llm.portable.mma.macro32_split[%m, %n, %tag, %splits](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs, %partial, %splits) : [index, index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer, buffer, index)
     }
-    scf.if %q8 {
-      kernel.launch @llm.portable.mma.macro_reduce[%m, %n, %splits, %tm](%m, %n, %count, %partial, %output, %splits, %tm) : [index, index, index, index](index, index, buffer, buffer, buffer, index, index)
-    } else {
-      scf.if %wide {
-        kernel.launch @llm.portable.mma.macro_reduce_narrow[%m, %n, %splits, %tm](%m, %n, %count, %partial, %output, %splits, %tm) : [index, index, index, index](index, index, buffer, buffer, buffer, index, index)
-      } else {
-        kernel.launch @llm.portable.mma.macro_reduce[%m, %n, %splits, %tm](%m, %n, %count, %partial, %output, %splits, %tm) : [index, index, index, index](index, index, buffer, buffer, buffer, index, index)
-      }
-    }
+    kernel.launch @llm.portable.mma.macro_reduce[%m, %n, %splits, %tm](%m, %n, %count, %partial, %output, %splits, %tm) : [index, index, index, index](index, index, buffer, buffer, buffer, index, index)
   } else {
-    scf.if %q8 {
-      scf.if %wide {
-        kernel.launch @llm.portable.mma.macro64[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
-      } else {
-        kernel.launch @llm.portable.mma.macro32[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
-      }
+    scf.if %wide {
+      kernel.launch @llm.portable.mma.macro64[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
     } else {
-      scf.if %wide {
-        kernel.launch @llm.portable.mma.macro64_narrow[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
-      } else {
-        kernel.launch @llm.portable.mma.macro32[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
-      }
+      kernel.launch @llm.portable.mma.macro32[%m, %n, %tag](%m, %k, %n, %stride, %tag, %half, %packed, %count, %input, %weight, %output, %grid, %signs) : [index, index, index](index, index, index, offset, index, i1, i1, buffer, buffer, view<[%B]xi8>, buffer, buffer, buffer)
     }
   }
   template.return
@@ -2545,7 +924,7 @@ template.def<@llm.portable.mma.macro_launch> priority(10) @llm_portable_mma_macr
   %packed_input = scalar.xori %packed, %yes : i1
   %wide = func.call pure @llm.portable.mma.use_macro64(%m, %n) : (index, index) -> (i1)
   %tm = scf.select %wide, %wide_rows, %narrow_rows : index
-  %worth = func.call pure @llm.portable.mma.macro_stages_half_tag(%m, %n, %k, %tm, %tag) : (index, index, index, index, index) -> (i1)
+  %worth = func.call pure @llm.portable.mma.macro_stages_half(%m, %n, %k, %tm) : (index, index, index, index) -> (i1)
   %stage_half = scalar.andi %packed_input, %worth : i1
   scf.if %stage_half {
     %cells = index.mul %m, %k : index
