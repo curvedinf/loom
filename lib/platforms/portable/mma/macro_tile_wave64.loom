@@ -999,12 +999,15 @@ template.def<@llm.portable.mma.wide.consume> device @llm_portable_mma_wide_consu
   %f4 = scalar.andi %f3, %tm_ok : i1
   %fast = scalar.andi %f4, %tn_ok : i1
   // A staging bases (4-f16 chunks, 8 chunks per row, 512 threads).
-  %ta_r = index.div %thread, %eight : index
+  %ta_r_raw = index.div %thread, %eight : index
   %ta_d = index.mul %thread, %four : index
   %ta_d0 = index.rem %ta_d, %panel : index
   %ta_d4 = index.assume %ta_d0 [range(%ta_d0, 0, 28), multiple_of(%ta_d0, 4)] : index
   %ta_tasks = index.mul %tm, %eight : index
   %ta_in = index.cmp ult, %thread, %ta_tasks : index
+  // Keep every thread's derived A-staging offsets inside the LDS bounds; the
+  // stores remain predicated by %ta_in.
+  %ta_r = scf.select %ta_in, %ta_r_raw, %zero : index
   %ta_row = index.add %row_start, %ta_r : index
   %ta_row_live0 = index.cmp ult, %ta_row, %active : index
   %ta_row_live = scalar.andi %ta_row_live0, %ta_in : i1
