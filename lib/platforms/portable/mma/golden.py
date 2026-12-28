@@ -711,6 +711,7 @@ def wave64_witnesses():
         # the partial tiles: the 64-row split tile, a non-Q8 codec, and an
         # inactive-count request that must leave the output untouched.
         (8, 64, 256, 1024, 64),
+        (12, 64, 256, 1024, 64),
         (12, 63, 256, 1024, 63),
         (8, 63, 288, 71, 0),
     ):
