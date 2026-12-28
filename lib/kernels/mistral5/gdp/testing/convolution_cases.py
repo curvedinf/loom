@@ -4,6 +4,7 @@
 """Exercise the three production GDP convolution streams without a checkpoint."""
 
 from pathlib import Path
+import math
 import struct
 import sys
 
@@ -15,6 +16,8 @@ TAPS = 4
 HISTORY = TAPS - 1
 KERNEL = "llm.mistral5.gdp.convolution_tiled"
 BASELINE = "llm.mistral5.gdp.convolution_baseline"
+FUSED = "llm.mistral5.gdp.convolution_qkv_tiled"
+FUSED_DECAY = "llm.mistral5.gdp.convolution_qkv_decay_tiled"
 
 
 def history_bytes(history):
@@ -225,12 +228,117 @@ def fixture(name, rows, position, widths, baseline, mapping=None):
     return "\n".join(defs)
 
 
+
+def fused_fixture(name, widths, with_decay=False):
+    rows, position, heads = 1, 2048, 2
+    name = f"gdp_fused.{name}"
+    streams = {leg: stream(width, rows, position) for leg, width in widths.items()}
+    starts, anchor, saved = {}, bytearray(), bytearray()
+    for leg, (_, old, new, _, _) in streams.items():
+        starts[leg] = len(anchor)
+        padding = bytes([0xA5]) * (-len(old) % 256)
+        anchor.extend(old + padding)
+        saved.extend(new + padding)
+    writer = len(anchor)
+    state = bytes(anchor) + b"\xa5" * writer
+    epoch = struct.pack("<8i", rows, 1, 0, rows, position, 0, 0, -1)
+    row_binding = struct.pack("<4q", 0, writer, 0, position)
+    fixed = dict(epoch=epoch, rows=row_binding, state=state)
+    buffers = {key: f"tensor<{len(value)}xi8>" for key, value in fixed.items()}
+    for leg, width in widths.items():
+        fixed["weights_" + leg] = streams[leg][0]
+        buffers["weights_" + leg] = f"tensor<{len(fixed['weights_' + leg])}xi8>"
+        for side in ("input_", "output_"):
+            buffers[side + leg] = f"tensor<{rows * width}xf32>"
+    if with_decay:
+        baked = True
+        decays_vals = [data(heads, 100 + h) for h in range(rows)]
+        base_vals = [-0.5, 0.25][:heads]
+        bias_vals = [0.125, -0.25][:heads]
+        fixed.update(
+            decays=floats([x for row in decays_vals for x in row]),
+            a=floats(base_vals),
+            bias=floats(bias_vals),
+        )
+        for key in ("decays", "a", "bias"):
+            buffers[key] = f"tensor<{len(fixed[key])}xi8>"
+        decay_expected = bytes()
+        for h in range(heads):
+            biased = decays_vals[0][h] + bias_vals[h]
+            exponent = math.exp(-abs(biased))
+            tail = exponent - 0.5 * exponent * exponent
+            rounded = math.log1p(exponent)
+            log = tail if exponent < 0.000244140625 else rounded
+            positive = (biased if biased >= 0.0 else 0.0) + log
+            decay_expected += struct.pack("<f", math.exp(base_vals[h] * positive))
+        buffers["decay_output"] = f"tensor<{rows * heads}xf32>"
+    args = ", ".join(f"%{arg}: buffer" for arg in buffers)
+    values = ", ".join(f"%{arg}" for arg in buffers)
+    sig = ", ".join(buffers.values())
+    expected_payloads = {"state": bytes(anchor + saved)}
+    if with_decay:
+        expected_payloads["decay_output"] = decay_expected
+    defs = [
+        repeated_initializer(name + ".init", args, fixed, rows, streams, widths, True),
+        repeated_initializer(name + ".expected", args, expected_payloads, rows, streams, widths, False),
+    ]
+    lines = [*defs, f"command.def @{name}.fused_actual() launch({args}) {{",
+             f"  %tokens = index.constant {rows} : index",
+             "  %one = index.constant 1 : index",
+             "  %zero = index.constant 0 : offset"]
+    for leg, width in widths.items():
+        lines.extend([
+            f"  %width_{leg} = index.constant {width} : index",
+            f"  %layer_{leg} = index.constant {starts[leg]} : offset",
+            f"  %channels_{leg} = index.constant {width} : index",
+            f"  %origin_{leg} = index.constant 0 : offset",
+            f"  %head_base_{leg} = index.constant 0 : index",
+        ])
+    if with_decay:
+        lines.extend([
+            f"  %heads = index.constant {heads} : index",
+            "  %baked = scalar.constant true : i1",
+        ])
+    if with_decay:
+        lines.append(
+            f"  kernel.launch @{FUSED_DECAY}[%width_q, %width_k, %width_v, %heads, %one, %tokens](%tokens, %width_q, %width_k, %width_v, %layer_q, %origin_q, %channels_q, %channels_q, %width_q, %head_base_q, %layer_k, %origin_k, %channels_k, %channels_k, %width_k, %head_base_k, %layer_v, %origin_v, %channels_v, %channels_v, %width_v, %head_base_v, %epoch, %rows, %input_q, %input_k, %input_v, %weights_q, %weights_k, %weights_v, %state, %output_q, %output_k, %output_v, %heads, %baked, %epoch, %decays, %a, %bias, %decay_output)"
+            " : [index, index, index, index, index, index](index, index, index, index, offset, offset, index, index, index, index, offset, offset, index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, index, i1, buffer, buffer, buffer, buffer, buffer)"
+        )
+    else:
+        lines.append(
+            f"  kernel.launch @{FUSED}[%width_q, %width_k, %width_v, %one, %tokens](%tokens, %width_q, %width_k, %width_v, %layer_q, %origin_q, %channels_q, %channels_q, %width_q, %head_base_q, %layer_k, %origin_k, %channels_k, %channels_k, %width_k, %head_base_k, %layer_v, %origin_v, %channels_v, %channels_v, %width_v, %head_base_v, %epoch, %rows, %input_q, %input_k, %input_v, %weights_q, %weights_k, %weights_v, %state, %output_q, %output_k, %output_v)"
+            " : [index, index, index, index, index](index, index, index, index, offset, offset, index, index, index, index, offset, offset, index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)"
+        )
+    lines += ["  command.return", "}", f"check.scenario @{name}.fused {{",
+              "  check.trial[1](%trial: index, %entropy: check.entropy) {"]
+    for arg, kind in buffers.items():
+        fill = "nan" if arg.startswith("output_") or arg == "decay_output" else ("0.0" if arg.startswith("input_") else "0")
+        lines.append(f"    %{arg} = check.generate.fill value({fill}) : {kind}")
+    lines += [
+        f"    check.generate<@{name}.init>({values}) : ({sig}) -> ()",
+        f"    check.compare<@{name}.fused_actual, @{name}.expected>({values}) : ({sig}) -> () {{",
+    ]
+    for arg in ("state", *(f"output_{leg}" for leg in widths)):
+        lines.append(f"      check.expect.bitwise actual(%{arg}) expected(%{arg}) : {buffers[arg]}")
+    if with_decay:
+        lines.append(
+            f"      check.expect.approximate actual(%decay_output) expected(%decay_output) atol(0.00002) rtol(0.00002) nan(same) : tensor<{rows * heads}xf32>, tensor<{rows * heads}xf32>"
+        )
+    lines += ["    }", "  }", "  check.return", "}"]
+    lines.append(f"check.benchmark<@{name}.fused> @{name}.bench_fused")
+    return "\n".join(lines)
+
+
 def main():
     output = Path(sys.argv[1])
     baseline = "--baseline" in sys.argv[2:]
     kernels = [KERNEL, BASELINE] if baseline else [KERNEL]
+    QKV_DECL = "kernel.decl @llm.mistral5.gdp.convolution_qkv_tiled(%q_channels: index, %k_channels: index, %v_channels: index, %spans: index, %tokens: index) launch(%tokens: index, %q_channels: index, %k_channels: index, %v_channels: index, %q_layer: offset, %q_origin: offset, %q_weight_channels: index, %q_full_group: index, %q_local_group: index, %q_head_base: index, %k_layer: offset, %k_origin: offset, %k_weight_channels: index, %k_full_group: index, %k_local_group: index, %k_head_base: index, %v_layer: offset, %v_origin: offset, %v_weight_channels: index, %v_full_group: index, %v_local_group: index, %v_head_base: index, %epoch: buffer, %rows: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %q_weights: buffer, %k_weights: buffer, %v_weights: buffer, %state: buffer, %q_output: buffer, %k_output: buffer, %v_output: buffer)"
+    QKV_DECAY_DECL = "kernel.decl @llm.mistral5.gdp.convolution_qkv_decay_tiled(%q_channels: index, %k_channels: index, %v_channels: index, %heads: index, %spans: index, %tokens: index) launch(%tokens: index, %q_channels: index, %k_channels: index, %v_channels: index, %q_layer: offset, %q_origin: offset, %q_weight_channels: index, %q_full_group: index, %q_local_group: index, %q_head_base: index, %k_layer: offset, %k_origin: offset, %k_weight_channels: index, %k_full_group: index, %k_local_group: index, %k_head_base: index, %v_layer: offset, %v_origin: offset, %v_weight_channels: index, %v_full_group: index, %v_local_group: index, %v_head_base: index, %epoch: buffer, %rows: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %q_weights: buffer, %k_weights: buffer, %v_weights: buffer, %state: buffer, %q_output: buffer, %k_output: buffer, %v_output: buffer, %heads: index, %baked_decay: i1, %decay_count: buffer, %decays: buffer, %a: buffer, %bias: buffer, %decay_output: buffer)"
     lines = [
         "// Copyright 2026 AMD ROCm™ Software\n// SPDX-License-Identifier: MIT",
+        QKV_DECL,
+        QKV_DECAY_DECL,
         *(
             f"kernel.decl @{kernel}(%channels: index, %spans: index, %tokens: index) launch(%tokens: index, %columns: index, %layer: offset, %weight_origin: offset, %weight_channels: index, %full_group: index, %local_group: index, %head_base: index, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer)"
             for kernel in kernels
@@ -249,6 +357,8 @@ def main():
             baseline,
             {"q": (6, 6, 3, 3), "k": (12, 4, 2, 2), "v": (12, 4, 2, 2)},
         ),
+        fused_fixture("qkv", {"q": 65, "k": 129, "v": 67}),
+        fused_fixture("qkv_decay", {"q": 65, "k": 129, "v": 67}, with_decay=True),
     ]
     output.write_text("\n\n".join(lines) + "\n")
 

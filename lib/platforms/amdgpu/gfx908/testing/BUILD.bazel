@@ -232,7 +232,7 @@ genrule(
         ],
     )
     for name, expected in [
-        ("projection", 112),
+        ("projection", 117),
         ("routing", 14),
         ("expert", 29),
         ("projection_mma", 31),
@@ -277,7 +277,7 @@ _TAIL_WITNESSES = [
         "tail_conv",
         "//lib/kernels/mistral5/gdp/testing:convolution_fixture",
         "//lib/programs/mistral5:gdp_sources",
-        6,
+        8,
     ),
 ]
 

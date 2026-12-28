@@ -17,6 +17,7 @@ template.decl @llm.portable.projection.launch_mixed(%budget: index, %launch_rows
 template.decl @llm.projection.matrix(%rows: index, %k: index, %n: index, %tag: index, %bytes: index, %count: buffer, %input: buffer, %weights: view<[%bytes]xi8>, %output: buffer)
 template.decl @llm.projection.project_packed(%policy: index, %tag: index, %launch_rows: index, %rows: index, %k: index, %n: index, %bytes: index, %row_origin: index, %fixed_count: i32, %count_origin: offset, %count: buffer, %packed: buffer, %weight: view<[%bytes]xi8>, %output: buffer)
 template.decl @llm.projection.matrix_qkv_input(%prepacked: i1, %rows: index, %k: index, %q_width: index, %kv_width: index, %qt: index, %kt: index, %vt: index, %qb: index, %kb: index, %vb: index, %count: buffer, %input: buffer, %qw: view<[%qb]xi8>, %kw: view<[%kb]xi8>, %vw: view<[%vb]xi8>, %q: buffer, %k_out: buffer, %v: buffer)
+template.decl @llm.projection.matrix_qkv_widths(%capacity: index, %input_width: index, %query_width: index, %key_width: index, %value_width: index, %query_tag: index, %key_tag: index, %value_tag: index, %query_bytes: index, %key_bytes: index, %value_bytes: index, %count: buffer, %input: buffer, %query_weight: view<[%query_bytes]xi8>, %key_weight: view<[%key_bytes]xi8>, %value_weight: view<[%value_bytes]xi8>, %query: buffer, %key: buffer, %value: buffer)
 kernel.decl @llm.platform.q8_integer_m256(%rows: index, %k: index, %n: index) launch(%rows_arg: index, %k_arg: index, %n_arg: index, %packed: buffer, %weight: buffer, %output: buffer)
 kernel.decl @llm.decoder.add_bias_active(%rows: index, %width: index) launch(%width_arg: index, %count: buffer, %bias: buffer, %values: buffer)
 template.decl @llm.portable.gated_ffn(%rows: index, %k: index, %hidden: index, %gt: index, %ut: index, %dt: index, %gb: index, %ub: index, %db: index, %count: buffer, %input: buffer, %gate: view<[%gb]xi8>, %up: view<[%ub]xi8>, %down: view<[%db]xi8>, %output: buffer)
@@ -336,11 +337,13 @@ def projection(
     )
 
 
-def qkv(name, tags, k, q_width, kv_width, active=1, bias=False, split=False):
+def qkv(name, tags, k, q_width, kv_width, active=1, bias=False, split=False, key_width=None, value_width=None, widths_template=False):
     from preparation_subjects_fixtures import scenario
 
     activation, (row,) = activations(k, False, 1)
-    widths = (q_width, kv_width, kv_width)
+    key_w = kv_width if key_width is None else key_width
+    value_w = kv_width if value_width is None else value_width
+    widths = (q_width, key_w, value_w)
     buffers = [("control", "i32", 3, -99), ("input", "i8", len(activation), 99)]
     inputs = {"control": pack("i", [active, 0, 0]), "input": activation}
     outputs = {}
@@ -351,6 +354,8 @@ def qkv(name, tags, k, q_width, kv_width, active=1, bias=False, split=False):
         f"  %width = index.constant {k} : index",
         f"  %Q = index.constant {q_width} : index",
         f"  %KV = index.constant {kv_width} : index",
+        f"  %KW = index.constant {key_w} : index",
+        f"  %VW = index.constant {value_w} : index",
     ]
     for ordinal, (role, tag, width) in enumerate(zip("qkv", tags, widths, strict=True)):
         wire, weights = bank(tag, k, width, seed=19 * ordinal)
@@ -374,7 +379,14 @@ def qkv(name, tags, k, q_width, kv_width, active=1, bias=False, split=False):
                 f"  %{role}w = buffer.view %{role}_wire[%o] : buffer -> view<[%{role}b]xi8>",
             ]
         )
-    if split:
+    if widths_template:
+        call.append(
+            "  template.apply<@llm.projection.matrix_qkv_widths>"
+            "(%rows, %width, %Q, %KW, %VW, %qt, %kt, %vt, %qb, %kb, %vb, %control, %input, %qw, %kw, %vw, %q, %k, %v)"
+            " : (index, index, index, index, index, index, index, index, index, index, index,"
+            " buffer, buffer, view<[%qb]xi8>, view<[%kb]xi8>, view<[%vb]xi8>, buffer, buffer, buffer)"
+        )
+    elif split:
         for role, width_symbol in zip("qkv", ("Q", "KV", "KV"), strict=True):
             call.append(
                 f"  template.apply<@llm.projection.matrix>(%rows, %width, %{width_symbol}, "
@@ -689,5 +701,56 @@ if __name__ == "__main__":
         qkv("qkv_inactive", (12, 12, 12), 768, 35, 9, active=0),
         qkv("qkv_mixed", (12, 13, 14), 768, 35, 9),
         qkv("qkv_bias", (1, 1, 1), 256, 64, 16, bias=True),
+        qkv(
+            "qkv_widths_q8",
+            (8, 8, 8),
+            1056,
+            9,
+            17,
+            key_width=35,
+            value_width=17,
+            widths_template=True,
+        ),
+        qkv(
+            "qkv_widths_q4k",
+            (12, 12, 12),
+            768,
+            5,
+            7,
+            key_width=11,
+            value_width=7,
+            widths_template=True,
+        ),
+        qkv(
+            "qkv_widths_f16",
+            (1, 1, 1),
+            1040,
+            5,
+            7,
+            key_width=9,
+            value_width=7,
+            widths_template=True,
+        ),
+        qkv(
+            "qkv_widths_q8_reorder",
+            (8, 8, 8),
+            1056,
+            35,
+            7,
+            key_width=19,
+            value_width=9,
+            widths_template=True,
+        ),
+        qkv(
+            "qkv_widths_q8_inactive",
+            (8, 8, 8),
+            1056,
+            9,
+            17,
+            key_width=35,
+            value_width=17,
+            active=0,
+            widths_template=True,
+        ),
     ]
     Path(sys.argv[1]).write_text(PREFIX + "".join(pieces), encoding="utf-8")

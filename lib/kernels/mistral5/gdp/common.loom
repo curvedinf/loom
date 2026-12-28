@@ -31,14 +31,7 @@ func.def inline @llm.mistral5.gdp.silu(%x: f32) -> (f32) {
 
 func.decl @llm.decoder.active_row(%row: index, %rows: index, %count: buffer) -> (i1)
 
-kernel.def @llm.mistral5.gdp.decay(%tokens: index, %heads: index) {
-  %one = index.constant 1 : index
-  kernel.launch.config workgroups(%tokens, %heads, %one) workgroup_size(%one, %one, %one) : index
-} launch(%tokens: index, %heads: index, %baked_decay: i1, %count: buffer, %decays: buffer, %a: buffer, %bias: buffer, %output: buffer) {
-  %row_id = kernel.workgroup.id<x> : index
-  %row = index.assume %row_id [lt(%row_id, %tokens)] : index
-  %head_id = kernel.workgroup.id<y> : index
-  %head = index.assume %head_id [lt(%head_id, %heads)] : index
+func.def inline @llm.mistral5.gdp.decay_row(%tokens: index, %heads: index, %row: index, %head: index, %baked_decay: i1, %count: buffer, %decays: buffer, %a: buffer, %bias: buffer, %output: buffer) {
   %live = func.call @llm.decoder.active_row(%row, %tokens, %count) : (index, index, buffer) -> (i1)
   scf.if %live {
     %origin = index.constant 0 : offset
@@ -79,5 +72,17 @@ kernel.def @llm.mistral5.gdp.decay(%tokens: index, %heads: index) {
     %retain = scalar.expf<afn> %log_decay : f32
     view.store %retain, %dst[%row, %head] : f32, view<[%tokens]x[%heads]xf32>
   }
+  func.return
+}
+
+kernel.def @llm.mistral5.gdp.decay(%tokens: index, %heads: index) {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%tokens, %heads, %one) workgroup_size(%one, %one, %one) : index
+} launch(%tokens: index, %heads: index, %baked_decay: i1, %count: buffer, %decays: buffer, %a: buffer, %bias: buffer, %output: buffer) {
+  %row_id = kernel.workgroup.id<x> : index
+  %row = index.assume %row_id [lt(%row_id, %tokens)] : index
+  %head_id = kernel.workgroup.id<y> : index
+  %head = index.assume %head_id [lt(%head_id, %heads)] : index
+  func.call @llm.mistral5.gdp.decay_row(%tokens, %heads, %row, %head, %baked_decay, %count, %decays, %a, %bias, %output) : (index, index, index, index, i1, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }

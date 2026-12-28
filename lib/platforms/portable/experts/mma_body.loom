@@ -798,7 +798,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           %cell_bd0 = scalar.cmpi slt, %cell_id0, %assignment_limit : i32
           %cell_as0 = scalar.andi %cell_nn0, %cell_bd0 : i1
           %cell_lv0 = scalar.andi %cell_as0, %inside_col : i1
-          %src0 = scf.if %cell_lv0 -> (index) {
+          %src0_raw = scf.if %cell_lv0 -> (index) {
             %assign0 = index.cast %cell_id0 : i32 to index
             %tok0 = index.div %assign0, %T : index
             %ssrc0 = scf.select %token_input, %tok0, %out_row0 : index
@@ -807,6 +807,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           } else {
             scf.yield %zero : index
           }
+          %src0 = index.assume %src0_raw [ge(%src0_raw, 0), lt(%src0_raw, %source_rows)] : index
           %rr1 = index.add %lane_group, %four : index
           %out_row_s1 = index.add %row_start, %rr1 : index
           %out_row1 = index.assume %out_row_s1 [lt(%out_row_s1, %G)] : index
@@ -815,7 +816,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           %cell_bd1 = scalar.cmpi slt, %cell_id1, %assignment_limit : i32
           %cell_as1 = scalar.andi %cell_nn1, %cell_bd1 : i1
           %cell_lv1 = scalar.andi %cell_as1, %inside_col : i1
-          %src1 = scf.if %cell_lv1 -> (index) {
+          %src1_raw = scf.if %cell_lv1 -> (index) {
             %assign1 = index.cast %cell_id1 : i32 to index
             %tok1 = index.div %assign1, %T : index
             %ssrc1 = scf.select %token_input, %tok1, %out_row1 : index
@@ -824,6 +825,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           } else {
             scf.yield %zero : index
           }
+          %src1 = index.assume %src1_raw [ge(%src1_raw, 0), lt(%src1_raw, %source_rows)] : index
           %rr2 = index.add %lane_group, %eight : index
           %out_row_s2 = index.add %row_start, %rr2 : index
           %out_row2 = index.assume %out_row_s2 [lt(%out_row_s2, %G)] : index
@@ -832,7 +834,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           %cell_bd2 = scalar.cmpi slt, %cell_id2, %assignment_limit : i32
           %cell_as2 = scalar.andi %cell_nn2, %cell_bd2 : i1
           %cell_lv2 = scalar.andi %cell_as2, %inside_col : i1
-          %src2 = scf.if %cell_lv2 -> (index) {
+          %src2_raw = scf.if %cell_lv2 -> (index) {
             %assign2 = index.cast %cell_id2 : i32 to index
             %tok2 = index.div %assign2, %T : index
             %ssrc2 = scf.select %token_input, %tok2, %out_row2 : index
@@ -841,6 +843,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           } else {
             scf.yield %zero : index
           }
+          %src2 = index.assume %src2_raw [ge(%src2_raw, 0), lt(%src2_raw, %source_rows)] : index
           %twelve = index.constant 12 : index
           %rr3 = index.add %lane_group, %twelve : index
           %out_row_s3 = index.add %row_start, %rr3 : index
@@ -850,7 +853,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           %cell_bd3 = scalar.cmpi slt, %cell_id3, %assignment_limit : i32
           %cell_as3 = scalar.andi %cell_nn3, %cell_bd3 : i1
           %cell_lv3 = scalar.andi %cell_as3, %inside_col : i1
-          %src3 = scf.if %cell_lv3 -> (index) {
+          %src3_raw = scf.if %cell_lv3 -> (index) {
             %assign3 = index.cast %cell_id3 : i32 to index
             %tok3 = index.div %assign3, %T : index
             %ssrc3 = scf.select %token_input, %tok3, %out_row3 : index
@@ -859,6 +862,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           } else {
             scf.yield %zero : index
           }
+          %src3 = index.assume %src3_raw [ge(%src3_raw, 0), lt(%src3_raw, %source_rows)] : index
           %use_masks = index.cmp ule, %blocks, %stage_step : index
           %c0, %c1, %c2, %c3 = scf.if %use_masks -> (f32, f32, f32, f32) {
             %mc0, %mc1, %mc2, %mc3 = template.apply<@llm.portable.experts.mxfp4_wide_dots4_masks>(%K, %N, %expert, %safe_col, %source_rows, %src0, %src1, %src2, %src3, %cell_lv0, %cell_lv1, %cell_lv2, %cell_lv3, %masks_vec, %x, %weight) : (index, index, index, index, index, index, index, index, index, i1, i1, i1, i1, vector<4xi32>, view<[%source_rows]x[%K]xf16>, buffer) -> (f32, f32, f32, f32)
