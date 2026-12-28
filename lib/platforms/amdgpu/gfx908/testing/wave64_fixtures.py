@@ -1442,7 +1442,7 @@ def optimized_grouped_checks(prep):
     """Independent Python goldens for the gfx908 MXFP4 grouped GEMV/rows4 paths."""
     table = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 
-    def bank(X, N, K, extreme=False):
+    def bank(X, N, K, extreme=False, schedule=None):
         blocks = K // 32
         raw, values = bytearray(), []
         exterior = (113, 114, 121, 130, 140, 141, 127, 100)
@@ -1451,7 +1451,9 @@ def optimized_grouped_checks(prep):
             for col in range(N):
                 row = []
                 for b in range(blocks):
-                    if extreme:
+                    if schedule is not None:
+                        exponent = schedule(e, col, b)
+                    elif extreme:
                         exponent = exterior[(e * 3 + col * 5 + b * 7) % len(exterior)]
                     else:
                         exponent = 120 + (e + col + b) % 3
@@ -1484,8 +1486,9 @@ def optimized_grouped_checks(prep):
         clip=False,
         occupied=None,
         extreme=False,
+        schedule=None,
     ):
-        weight, weights = bank(X, N, K, extreme)
+        weight, weights = bank(X, N, K, extreme, schedule)
         Q = G // 64
         row_map = [-1] * G
         for r, a in rows:
@@ -1636,6 +1639,76 @@ def optimized_grouped_checks(prep):
         [[((k * 7 + r * 5 + 1) % 19 - 9) / 8.0 for k in range(K)] for r in range(M)],
         [[1.0, (0.5, 1.0, 2.0)[r % 3]] for r in range(M)],
         extreme=True,
+    )
+
+    def sparse_schedule(e, col, b):
+        if col < 16:
+            return 127
+        if col < 32:
+            return (100 if (col & 1) == 0 else 150) if b == (col % 8) else 127
+        if col < 48:
+            return (100 if (col & 1) == 0 else 150) if b in (0, 4 + col % 2) else 127
+        return 100 if (b + col) % 2 == 0 else 150
+
+    K, N, X, G, T, M = 256, 64, 8, 128, 4, 17
+    case(
+        "gfx908.mxfp4_rows16_replay_mix_up",
+        G,
+        M,
+        T,
+        X,
+        K,
+        N,
+        5,
+        [2, 6],
+        [
+            (r, (r * 3 + 5) % (M * T))
+            for r in (0, 1, 16, 17, 18, 32, 33, 34, 48, 49, 64, 65, 80, 81)
+        ],
+        [[((k * 7 + r * 5 + 1) % 19 - 9) / 8.0 for k in range(K)] for r in range(M)],
+        [[1.0, (0.5, 1.0, 2.0)[r % 3]] for r in range(M)],
+        schedule=sparse_schedule,
+    )
+    K, N, X, G, T, M = 320, 64, 8, 128, 5, 18
+    case(
+        "gfx908.mxfp4_rows16_replay_mix_down",
+        G,
+        M,
+        T,
+        X,
+        K,
+        N,
+        0,
+        [4, 7],
+        [
+            (r, (r * 7 + 1) % (M * T))
+            for r in (0, 1, 2, 16, 17, 18, 32, 33, 48, 49, 64, 65, 80, 96)
+        ],
+        [[((k * 11 + r * 3 + 2) % 23 - 11) / 8.0 for k in range(K)] for r in range(G)],
+        [[1.0, (0.25, 0.5, 1.0, 2.0, 4.0)[r % 5]] for r in range(G)],
+        clip=True,
+        occupied=64,
+        schedule=sparse_schedule,
+    )
+
+    def wide_scan_schedule(e, col, b):
+        return 150 if b in (0, 1, 64, 128) else 127
+
+    K, N, X, G, T, M = 4128, 16, 1, 128, 1, 17
+    case(
+        "gfx908.mxfp4_rows16_scan_replay",
+        G,
+        M,
+        T,
+        X,
+        K,
+        N,
+        0,
+        [0, 0],
+        [(0, 0), (1, 1), (16, 2), (17, 3), (64, 4), (80, 5)],
+        [[((k * 11 + r * 3 + 2) % 23 - 11) / 8.0 for k in range(K)] for r in range(G)],
+        [[1.0, (0.25, 0.5, 1.0, 2.0, 4.0)[r % 5]] for r in range(G)],
+        schedule=wide_scan_schedule,
     )
 
     def relu2_golden(value):
