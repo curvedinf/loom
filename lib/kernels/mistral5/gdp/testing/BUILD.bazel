@@ -106,6 +106,18 @@ _CHUNK_CASES = [
     "key_thirty_two",
     "three_spans_one_empty",
     "served_prefill",
+    "tp64",
+    "tp119",
+    "tp256",
+    "tp512",
+    "pad64_47",
+    "pad256_4x47",
+    "harsh_decay",
+    "harsh_state",
+    "harsh_v",
+    "harsh_qk",
+    "overflow_state",
+    "overflow_v",
 ]
 
 _CHUNK_ROLES = [

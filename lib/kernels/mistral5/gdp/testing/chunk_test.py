@@ -6,9 +6,11 @@
 The fixture module writes both realizations of every scenario to NPY files;
 this driver runs each scenario through loom-test under the access sanitizer
 and checks the chunked outputs and final matrices against the serial kernel.
-Output errors use the serial relative gate (floor 1e-3); state errors are
-normalized by the maximum serial state magnitude so tiny entries do not
-dominate the f16-operand test.
+Output errors use the serial relative gate with a per-span floor of
+max(1e-3, 1e-3 * max|serial output|), so small outputs stay on the fixed
+1e-3 floor while large dynamic-range witnesses absorb cancellation noise.
+State errors are normalized by the maximum serial state magnitude. A
+repeated chunk launch must match byte-for-byte under the access sanitizer.
 """
 
 import array
@@ -18,11 +20,12 @@ import subprocess
 import sys
 import tempfile
 
-OUT_MAX = 5e-2
-OUT_RMS = 5e-3
-STATE_MAX = 5e-2
-STATE_RMS = 5e-3
+OUT_MAX = 1e-3
+OUT_RMS = 1e-5
+STATE_MAX = 5e-5
+STATE_RMS = 5e-6
 FLOOR = 1e-3
+SCALE_FLOOR = 1e-3
 
 
 def read_npy(path, kind):
@@ -33,27 +36,31 @@ def read_npy(path, kind):
     return values
 
 
-def relative(actual, expected, count, offset=0):
+def relative(actual, expected, count, offset=0, floor=FLOOR):
     worst = 0.0
     total = 0.0
     for i in range(offset, offset + count):
-        scale = max(abs(expected[i]), FLOOR)
+        scale = max(abs(expected[i]), floor)
         error = abs(actual[i] - expected[i]) / scale
         worst = max(worst, error)
         total += error * error
     return worst, (total / count) ** 0.5 if count else 0.0
 
 
+def max_magnitude(values, count, offset=0):
+    return max(abs(values[i]) for i in range(offset, offset + count))
+
+
 def normalized(actual, expected, count, offset=0):
     worst = 0.0
     total = 0.0
-    magnitude = 0.0
+    peak = 0.0
     for i in range(offset, offset + count):
         error = abs(actual[i] - expected[i])
         worst = max(worst, error)
         total += error * error
-        magnitude = max(magnitude, abs(expected[i]))
-    scale = max(magnitude, FLOOR)
+        peak = max(peak, abs(expected[i]))
+    scale = max(peak, FLOOR)
     return worst / scale, (total / count) ** 0.5 / scale if count else 0.0
 
 
@@ -70,10 +77,11 @@ def main():
     failures = 0
     for name in names:
         spec = next(c for c in CASES if c[0] == name)
-        _, tokens, heads, kd, vd, updates, spans, _ = spec
+        _, tokens, heads, kd, vd, updates, spans, _, _profile = spec
         words = heads * vd * kd
         results = {}
-        for scenario in ("chunk_run", "serial_run"):
+        raw = {}
+        for scenario in ("chunk_run", "chunk_repeat", "serial_run"):
             with tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 result = subprocess.run(
@@ -101,8 +109,13 @@ def main():
                     read_npy(base / "out.npy", "f"),
                     read_npy(base / "final.npy", "f"),
                 )
-        if len(results) != 2:
+                raw[scenario] = (
+                    (base / "out.npy").read_bytes(),
+                    (base / "final.npy").read_bytes(),
+                )
+        if len(results) != 3:
             continue
+        deterministic = raw["chunk_run"] == raw["chunk_repeat"]
         chunk_out, chunk_state = results["chunk_run"]
         serial_out, serial_state = results["serial_run"]
         worst_out = rms_out = 0.0
@@ -113,7 +126,8 @@ def main():
                 continue
             count = (end - begin) * heads * vd
             offset = begin * heads * vd
-            worst, rms = relative(chunk_out, serial_out, count, offset)
+            floor = max(FLOOR, SCALE_FLOOR * max_magnitude(serial_out, count, offset))
+            worst, rms = relative(chunk_out, serial_out, count, offset, floor=floor)
             worst_out, rms_out = max(worst_out, worst), max(rms_out, rms)
             worst, rms = normalized(
                 chunk_state, serial_state, words, 2 * words * index + words
@@ -129,6 +143,7 @@ def main():
             and rms_out <= OUT_RMS
             and worst_state <= STATE_MAX
             and rms_state <= STATE_RMS
+            and deterministic
             else "FAIL"
         )
         failures += status != "ok"
@@ -136,7 +151,8 @@ def main():
             f"{name}: tokens={tokens} heads={heads} kd={kd} vd={vd} updates={updates} "
             f"output max {worst_out:.3e} rms {rms_out:.3e} | "
             f"state max {worst_state:.3e} rms {rms_state:.3e} "
-            f"(floor-relative max {state_relative:.3e}) {status}"
+            f"(floor-relative max {state_relative:.3e}) "
+            f"deterministic={'yes' if deterministic else 'NO'} {status}"
         )
     if failures:
         raise SystemExit(f"{failures} chunked GDP scenarios failed")

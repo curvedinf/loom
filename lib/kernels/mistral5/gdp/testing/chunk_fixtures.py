@@ -20,20 +20,20 @@ HEADER_WORDS = 3
 SPAN_BYTES = 20
 WORD = 4
 
-# name, tokens, heads, kd, vd, updates, [(begin, end, position)], seed
+# name, tokens, heads, kd, vd, updates, [(begin, end, position)], seed, profile
 CASES = [
-    ("one_step", 1, 2, 128, 16, 1, [(0, 1, 0)], 3),
-    ("two_steps_carried", 2, 2, 128, 16, 1, [(0, 2, 4)], 3),
-    ("three_steps_update3", 1, 2, 128, 16, 3, [(0, 1, 4)], 3),
-    ("fresh_six_steps", 2, 2, 128, 16, 3, [(0, 2, 0)], 3),
-    ("sixty_three", 21, 2, 128, 32, 3, [(0, 21, 9)], 3),
-    ("sixty_four", 64, 2, 128, 32, 1, [(0, 64, 0)], 3),
-    ("sixty_five", 65, 2, 128, 32, 1, [(0, 65, 7)], 3),
-    ("offset_two_hundred", 230, 2, 128, 32, 1, [(17, 217, 40)], 3),
-    ("offset_five_twelve", 600, 2, 128, 32, 1, [(80, 592, 40)], 3),
-    ("key_sixty_four", 21, 2, 64, 32, 3, [(0, 21, 3)], 4),
-    ("key_ninety_six", 21, 2, 96, 32, 3, [(0, 21, 3)], 4),
-    ("key_thirty_two", 21, 2, 32, 16, 3, [(0, 21, 3)], 4),
+    ("one_step", 1, 2, 128, 16, 1, [(0, 1, 0)], 3, "normal"),
+    ("two_steps_carried", 2, 2, 128, 16, 1, [(0, 2, 4)], 3, "normal"),
+    ("three_steps_update3", 1, 2, 128, 16, 3, [(0, 1, 4)], 3, "normal"),
+    ("fresh_six_steps", 2, 2, 128, 16, 3, [(0, 2, 0)], 3, "normal"),
+    ("sixty_three", 21, 2, 128, 32, 3, [(0, 21, 9)], 3, "normal"),
+    ("sixty_four", 64, 2, 128, 32, 1, [(0, 64, 0)], 3, "normal"),
+    ("sixty_five", 65, 2, 128, 32, 1, [(0, 65, 7)], 3, "normal"),
+    ("offset_two_hundred", 230, 2, 128, 32, 1, [(17, 217, 40)], 3, "normal"),
+    ("offset_five_twelve", 600, 2, 128, 32, 1, [(80, 592, 40)], 3, "normal"),
+    ("key_sixty_four", 21, 2, 64, 32, 3, [(0, 21, 3)], 4, "normal"),
+    ("key_ninety_six", 21, 2, 96, 32, 3, [(0, 21, 3)], 4, "normal"),
+    ("key_thirty_two", 21, 2, 32, 16, 3, [(0, 21, 3)], 4, "normal"),
     (
         "three_spans_one_empty",
         400,
@@ -43,8 +43,31 @@ CASES = [
         3,
         [(0, 300, 0), (300, 310, 120), (310, 310, 5)],
         5,
+        "normal",
     ),
-    ("served_prefill", 512, 24, 128, 64, 3, [(0, 512, 64)], 7),
+    ("served_prefill", 512, 24, 128, 64, 3, [(0, 512, 64)], 7, "normal"),
+    ("tp64", 64, 6, 128, 64, 3, [(0, 64, 64)], 8, "normal"),
+    ("tp119", 119, 6, 128, 64, 3, [(0, 119, 64)], 8, "normal"),
+    ("tp256", 256, 6, 128, 64, 3, [(0, 256, 64)], 8, "normal"),
+    ("tp512", 512, 6, 128, 64, 3, [(0, 512, 64)], 8, "normal"),
+    ("pad64_47", 64, 6, 128, 64, 3, [(0, 47, 64)], 9, "normal"),
+    (
+        "pad256_4x47",
+        256,
+        6,
+        128,
+        64,
+        3,
+        [(0, 47, 64), (64, 111, 64), (128, 175, 64), (192, 239, 64)],
+        9,
+        "normal",
+    ),
+    ("harsh_decay", 128, 6, 128, 64, 3, [(0, 128, 64)], 11, "harsh_decay"),
+    ("harsh_state", 128, 6, 128, 64, 3, [(0, 128, 64)], 12, "harsh_state"),
+    ("harsh_v", 128, 6, 128, 64, 3, [(0, 128, 64)], 13, "harsh_v"),
+    ("harsh_qk", 128, 6, 128, 64, 3, [(0, 128, 64)], 14, "harsh_qk"),
+    ("overflow_state", 64, 6, 128, 64, 3, [(0, 64, 64)], 15, "overflow_state"),
+    ("overflow_v", 64, 6, 128, 64, 3, [(0, 64, 64)], 16, "overflow_v"),
 ]
 
 
@@ -81,18 +104,41 @@ def uniforms(count, rng, low, high):
     return [f32(rng.uniform(low, high)) for _ in range(count)]
 
 
-def case(name, tokens, heads, kd, vd, updates, spans, seed, directory, write_data):
+def case(
+    name, tokens, heads, kd, vd, updates, spans, seed, profile, directory, write_data
+):
     rng = random.Random(seed)
-    query = uniforms(tokens * heads * kd, rng, -2.0, 2.0)
-    key = uniforms(tokens * updates * heads * kd, rng, -2.0, 2.0)
-    value = uniforms(tokens * updates * heads * vd, rng, -1.5, 1.5)
-    decays = [
-        f32(rng.uniform(0.8, 1.0) if rng.random() < 0.5 else 1.0 - rng.random() * 0.01)
-        for _ in range(tokens * heads)
-    ]
+    qk_limit = 200.0 if profile == "harsh_qk" else 2.0
+    query = uniforms(tokens * heads * kd, rng, -qk_limit, qk_limit)
+    key = uniforms(tokens * updates * heads * kd, rng, -qk_limit, qk_limit)
+    if profile == "harsh_v":
+        value = uniforms(tokens * updates * heads * vd, rng, -1500.0, 1500.0)
+    elif profile == "overflow_v":
+        value = uniforms(tokens * updates * heads * vd, rng, -1.0e5, 1.0e5)
+    else:
+        value = uniforms(tokens * updates * heads * vd, rng, -1.5, 1.5)
+    if profile == "harsh_decay":
+        decays = [
+            f32(math.exp(rng.uniform(math.log(1.0e-6), 0.0)))
+            for _ in range(tokens * heads)
+        ]
+    else:
+        decays = [
+            f32(
+                rng.uniform(0.8, 1.0)
+                if rng.random() < 0.5
+                else 1.0 - rng.random() * 0.01
+            )
+            for _ in range(tokens * heads)
+        ]
     betas = uniforms(tokens * updates * heads, rng, -4.0, 4.0)
     words = heads * vd * kd
-    state = uniforms(2 * words * len(spans), rng, -0.4, 0.4)
+    if profile == "harsh_state":
+        state = uniforms(2 * words * len(spans), rng, -1.0e4, 1.0e4)
+    elif profile == "overflow_state":
+        state = uniforms(2 * words * len(spans), rng, -1.0e5, 1.0e5)
+    else:
+        state = uniforms(2 * words * len(spans), rng, -0.4, 0.4)
     output = [-71.0] * (tokens * heads * vd)
     # Epoch header (token count, span count, output count), one five-word
     # control record per span (count, position, begin, resident row, output
@@ -177,6 +223,17 @@ func.def @{name}.noop({args}) {{
 }}
 
 check.scenario @{name}.chunk_run {{
+  check.trial[1](%trial: index, %entropy: check.entropy) {{
+{reads}    check.compare<@{name}.chunk, @{name}.noop>({vals}) : ({types}) -> () {{
+      check.expect.bitwise actual(%epoch) expected(%epoch) : tensor<{len(epoch)}xi32>
+      check.file.write.npy value(%output) path("out.npy") mode(always) : tensor<{out_words}xf32>
+      check.file.write.npy value(%state) path("final.npy") mode(always) : tensor<{len(state)}xf32>
+    }}
+  }}
+  check.return
+}}
+
+check.scenario @{name}.chunk_repeat {{
   check.trial[1](%trial: index, %entropy: check.entropy) {{
 {reads}    check.compare<@{name}.chunk, @{name}.noop>({vals}) : ({types}) -> () {{
       check.expect.bitwise actual(%epoch) expected(%epoch) : tensor<{len(epoch)}xi32>
