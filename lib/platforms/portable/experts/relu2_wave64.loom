@@ -128,7 +128,7 @@ kernel.def target(@llm.platform.target.wave64) @llm.experts.prepare_relu2_half_l
   kernel.return
 }
 
-template.def<@llm.ffn.grouped_generic.relu2_products> priority(10) @llm_gfx908_grouped_mxfp4_relu2_products(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer) where [eq(%expert_offset, 0), eq(%up_tag, 39), eq(%down_tag, 39), range(%C, 1, 512), range(%D, 256, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64), range(%X, 16, 512), range(%T, 1, 10)] {
+template.def<@llm.ffn.grouped_generic.relu2_products> priority(10) @llm_gfx908_grouped_mxfp4_relu2_products(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer) where [eq(%up_tag, 39), eq(%down_tag, 39), range(%C, 1, 512), range(%D, 256, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64), range(%X, 16, 512), range(%T, 1, 10)] {
   template.apply<@llm.ffn.grouped_generic.experts_domain>(%X) : (index)
   template.apply<@llm.ffn.grouped_generic.fanout_domain>(%T) : (index)
   %up_row = template.apply<@llm.ffn.grouped_generic.row_bytes>(%up_tag, %D) : (index, index) -> (offset)
