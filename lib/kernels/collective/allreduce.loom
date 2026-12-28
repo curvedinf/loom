@@ -5,10 +5,14 @@
 // slot, advances the generation barrier with system-scope atomics, and sums
 // every participating rank's slice into the output. The rank/world/element
 // counts are explicit launch operands so any model width can use the same
-// kernel. A single workgroup owns one invocation; when the element count is
-// a multiple of four each workitem moves and reduces 16-byte packs, so one
-// round of peer loads covers up to 4096 elements. The arena control words
-// must start zeroed and remain live for the lifetime of all ranks.
+// kernel. A single 1024-thread workgroup owns one invocation; when the element
+// count is a multiple of four each workitem moves and reduces 16-byte packs, so
+// one round of peer loads covers up to 4096 elements. For four ranks the packed
+// path specializes each rank role, loads the local source pack directly instead
+// of rereading its own arena slice, issues the three peer packs together, and
+// folds in ascending rank order (bitwise identical to the scalar loop). The
+// arena control words must start zeroed and remain live for the lifetime of all
+// ranks.
 func.def public inline @llm.collective.allreduce_body(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_bytes: offset, %arena: buffer, %input_offset: offset, %output_offset: offset) {
 
   %c0 = index.constant 0 : index
@@ -88,21 +92,119 @@ func.def public inline @llm.collective.allreduce_body(%elements_arg: index, %ran
   buffer.fence scope(system) ordering(acquire)
   scf.if %packed {
     %zero_vec = vector.splatf 0.0 : vector<4xf32>
-    scf.for %q = [%tid to %quads step %step] {
-      %i4_raw = index.mul %q, %c4 : index
-      %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
-      // One unrolled step issues four peer packs together and folds them in
-      // ascending rank order, so the f32 sum matches the scalar loop bitwise.
-      %sum = scf.for %r = [%c0 to %world step %c1](%acc = %zero_vec : vector<4xf32>) -> (vector<4xf32>) unroll(%c4) schedule(interleaved) {
-        %rbase = index.mul %r, %elements : index
-        %position = index.add %slot_base, %rbase : index
-        %read_at = index.add %position, %i4 : index
-        %packed_read = index.assume %read_at [ge(%read_at, 0), le(%read_at, %arena_last_vec), multiple_of(%read_at, 4)] : index
-        %value = vector.load %data[%packed_read] : view<[%arena_elements]xf32> -> vector<4xf32>
-        %next = vector.addf %acc, %value : vector<4xf32>
-        scf.yield %next : vector<4xf32>
+    // Four-rank fast path: keep the local pack out of the arena reads and fold
+    // ranks 0..3 in ascending order so results are bitwise identical.
+    %world_is4 = index.cmp eq, %world, %c4 : index
+    %base0 = index.add %slot_base, %c0 : index
+    %base1 = index.add %slot_base, %elements : index
+    %base2 = index.add %base1, %elements : index
+    %base3 = index.add %base2, %elements : index
+    %r0 = index.cmp eq, %rank, %c0 : index
+    %r1 = index.cmp eq, %rank, %c1 : index
+    %r2 = index.cmp eq, %rank, %c2 : index
+    scf.if %world_is4 {
+      scf.if %r0 {
+        scf.for %q = [%tid to %quads step %step] {
+          %i4_raw = index.mul %q, %c4 : index
+          %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
+          %v0 = vector.load %source[%i4] : view<[%elements]xf32> -> vector<4xf32>
+          %p1_raw = index.add %base1, %i4 : index
+          %p1 = index.assume %p1_raw [ge(%p1_raw, 0), le(%p1_raw, %arena_last_vec), multiple_of(%p1_raw, 4)] : index
+          %v1 = vector.load %data[%p1] : view<[%arena_elements]xf32> -> vector<4xf32>
+          %p2_raw = index.add %base2, %i4 : index
+          %p2 = index.assume %p2_raw [ge(%p2_raw, 0), le(%p2_raw, %arena_last_vec), multiple_of(%p2_raw, 4)] : index
+          %v2 = vector.load %data[%p2] : view<[%arena_elements]xf32> -> vector<4xf32>
+          %p3_raw = index.add %base3, %i4 : index
+          %p3 = index.assume %p3_raw [ge(%p3_raw, 0), le(%p3_raw, %arena_last_vec), multiple_of(%p3_raw, 4)] : index
+          %v3 = vector.load %data[%p3] : view<[%arena_elements]xf32> -> vector<4xf32>
+          %s00 = vector.addf %zero_vec, %v0 : vector<4xf32>
+          %s01 = vector.addf %s00, %v1 : vector<4xf32>
+          %s012 = vector.addf %s01, %v2 : vector<4xf32>
+          %sum = vector.addf %s012, %v3 : vector<4xf32>
+          vector.store %sum, %target[%i4] : vector<4xf32>, view<[%elements]xf32>
+        }
+      } else {
+        scf.if %r1 {
+          scf.for %q = [%tid to %quads step %step] {
+            %i4_raw = index.mul %q, %c4 : index
+            %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
+            %p0_raw = index.add %base0, %i4 : index
+            %p0 = index.assume %p0_raw [ge(%p0_raw, 0), le(%p0_raw, %arena_last_vec), multiple_of(%p0_raw, 4)] : index
+            %v0 = vector.load %data[%p0] : view<[%arena_elements]xf32> -> vector<4xf32>
+            %v1 = vector.load %source[%i4] : view<[%elements]xf32> -> vector<4xf32>
+            %p2_raw = index.add %base2, %i4 : index
+            %p2 = index.assume %p2_raw [ge(%p2_raw, 0), le(%p2_raw, %arena_last_vec), multiple_of(%p2_raw, 4)] : index
+            %v2 = vector.load %data[%p2] : view<[%arena_elements]xf32> -> vector<4xf32>
+            %p3_raw = index.add %base3, %i4 : index
+            %p3 = index.assume %p3_raw [ge(%p3_raw, 0), le(%p3_raw, %arena_last_vec), multiple_of(%p3_raw, 4)] : index
+            %v3 = vector.load %data[%p3] : view<[%arena_elements]xf32> -> vector<4xf32>
+            %s00 = vector.addf %zero_vec, %v0 : vector<4xf32>
+            %s01 = vector.addf %s00, %v1 : vector<4xf32>
+            %s012 = vector.addf %s01, %v2 : vector<4xf32>
+            %sum = vector.addf %s012, %v3 : vector<4xf32>
+            vector.store %sum, %target[%i4] : vector<4xf32>, view<[%elements]xf32>
+          }
+        } else {
+          scf.if %r2 {
+            scf.for %q = [%tid to %quads step %step] {
+              %i4_raw = index.mul %q, %c4 : index
+              %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
+              %p0_raw = index.add %base0, %i4 : index
+              %p0 = index.assume %p0_raw [ge(%p0_raw, 0), le(%p0_raw, %arena_last_vec), multiple_of(%p0_raw, 4)] : index
+              %v0 = vector.load %data[%p0] : view<[%arena_elements]xf32> -> vector<4xf32>
+              %p1_raw = index.add %base1, %i4 : index
+              %p1 = index.assume %p1_raw [ge(%p1_raw, 0), le(%p1_raw, %arena_last_vec), multiple_of(%p1_raw, 4)] : index
+              %v1 = vector.load %data[%p1] : view<[%arena_elements]xf32> -> vector<4xf32>
+              %v2 = vector.load %source[%i4] : view<[%elements]xf32> -> vector<4xf32>
+              %p3_raw = index.add %base3, %i4 : index
+              %p3 = index.assume %p3_raw [ge(%p3_raw, 0), le(%p3_raw, %arena_last_vec), multiple_of(%p3_raw, 4)] : index
+              %v3 = vector.load %data[%p3] : view<[%arena_elements]xf32> -> vector<4xf32>
+              %s00 = vector.addf %zero_vec, %v0 : vector<4xf32>
+              %s01 = vector.addf %s00, %v1 : vector<4xf32>
+              %s012 = vector.addf %s01, %v2 : vector<4xf32>
+              %sum = vector.addf %s012, %v3 : vector<4xf32>
+              vector.store %sum, %target[%i4] : vector<4xf32>, view<[%elements]xf32>
+            }
+          } else {
+            scf.for %q = [%tid to %quads step %step] {
+              %i4_raw = index.mul %q, %c4 : index
+              %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
+              %p0_raw = index.add %base0, %i4 : index
+              %p0 = index.assume %p0_raw [ge(%p0_raw, 0), le(%p0_raw, %arena_last_vec), multiple_of(%p0_raw, 4)] : index
+              %v0 = vector.load %data[%p0] : view<[%arena_elements]xf32> -> vector<4xf32>
+              %p1_raw = index.add %base1, %i4 : index
+              %p1 = index.assume %p1_raw [ge(%p1_raw, 0), le(%p1_raw, %arena_last_vec), multiple_of(%p1_raw, 4)] : index
+              %v1 = vector.load %data[%p1] : view<[%arena_elements]xf32> -> vector<4xf32>
+              %p2_raw = index.add %base2, %i4 : index
+              %p2 = index.assume %p2_raw [ge(%p2_raw, 0), le(%p2_raw, %arena_last_vec), multiple_of(%p2_raw, 4)] : index
+              %v2 = vector.load %data[%p2] : view<[%arena_elements]xf32> -> vector<4xf32>
+              %v3 = vector.load %source[%i4] : view<[%elements]xf32> -> vector<4xf32>
+              %s00 = vector.addf %zero_vec, %v0 : vector<4xf32>
+              %s01 = vector.addf %s00, %v1 : vector<4xf32>
+              %s012 = vector.addf %s01, %v2 : vector<4xf32>
+              %sum = vector.addf %s012, %v3 : vector<4xf32>
+              vector.store %sum, %target[%i4] : vector<4xf32>, view<[%elements]xf32>
+            }
+          }
+        }
       }
-      vector.store %sum, %target[%i4] : vector<4xf32>, view<[%elements]xf32>
+    } else {
+      scf.for %q = [%tid to %quads step %step] {
+        %i4_raw = index.mul %q, %c4 : index
+        %i4 = index.assume %i4_raw [le(%i4_raw, %last_vec), multiple_of(%i4_raw, 4)] : index
+        // One unrolled step issues four peer packs together and folds them in
+        // ascending rank order, so the f32 sum matches the scalar loop bitwise.
+        %sum = scf.for %r = [%c0 to %world step %c1](%acc = %zero_vec : vector<4xf32>) -> (vector<4xf32>) unroll(%c4) schedule(interleaved) {
+          %rbase = index.mul %r, %elements : index
+          %position = index.add %slot_base, %rbase : index
+          %read_at = index.add %position, %i4 : index
+          %packed_read = index.assume %read_at [ge(%read_at, 0), le(%read_at, %arena_last_vec), multiple_of(%read_at, 4)] : index
+          %value = vector.load %data[%packed_read] : view<[%arena_elements]xf32> -> vector<4xf32>
+          %next = vector.addf %acc, %value : vector<4xf32>
+          scf.yield %next : vector<4xf32>
+        }
+        vector.store %sum, %target[%i4] : vector<4xf32>, view<[%elements]xf32>
+      }
     }
   } else {
     %zero_f32 = scalar.constant 0.0 : f32

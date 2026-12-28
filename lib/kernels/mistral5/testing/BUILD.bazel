@@ -65,6 +65,7 @@ loom_merge(
     srcs = [
         ":tp_witness_fixture",
         "//lib/kernels/collective:allreduce.loom",
+        "//lib/kernels/collective:allreduce_large.loom",
         "//lib/kernels/mistral5:tp.loom",
         "//lib/kernels/projection:shard_columns.loom",
         "//lib/programs/mistral5:sparse_attention_sources",

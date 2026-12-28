@@ -51,10 +51,12 @@ kernel.decl @mistral5.attend_selected_reduce4(%tile: index) launch(%rows: index,
 kernel.decl @mistral5.local_argmax_rows_f32(%grid_slots: index) launch(%slots: index, %vocab: index, %control: buffer, %logits: buffer, %values: buffer, %ids: buffer)
 kernel.decl @llm.collective.argmax_exchange() launch(%slots: index, %vocab_local: index, %rank: index, %world: index, %arena_base: i64, %arena_bytes: offset, %values: buffer, %ids: buffer, %token: buffer)
 kernel.decl @llm.collective.allreduce() launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset, %input_offset: offset, %output_offset: offset)
+kernel.decl @llm.collective.allreduce_large() launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_base: i64, %arena_bytes: offset, %input_offset: offset, %output_offset: offset)
 kernel.decl @llm.collective.gather_logits() launch(%slots: index, %vocab_local: index, %vocab_full: index, %rank: index, %world: index, %arena_base: i64, %arena_bytes: offset, %control: buffer, %local_logits: buffer, %full_logits: buffer)
 kernel.decl @llm.weights.copy_columns() launch(%input: buffer, %output: buffer)
 func.decl @llm.collective.argmax_exchange_body(%slots_arg: index, %vocab_local_arg: index, %rank_arg: index, %world_arg: index, %arena_bytes: offset, %arena: buffer, %values: buffer, %ids: buffer, %token: buffer)
 func.decl @llm.collective.allreduce_body(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_bytes: offset, %arena: buffer, %input_offset: offset, %output_offset: offset)
+func.decl @llm.collective.allreduce_large_body(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_bytes: offset, %arena: buffer, %input_offset: offset, %output_offset: offset)
 func.decl @llm.collective.gather_logits_body(%slots_arg: index, %vocab_local_arg: index, %vocab_full_arg: index, %rank_arg: index, %world_arg: index, %arena_bytes: offset, %arena: buffer, %control: buffer, %local_logits: buffer, %full_logits: buffer)
 """
 
@@ -75,6 +77,16 @@ kernel.def @tpw.allreduce_buf() {
   kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_bytes: offset, %arena: buffer, %input_offset: offset, %output_offset: offset) {
   func.call @llm.collective.allreduce_body(%elements_arg, %rank_arg, %world_arg, %input, %output, %arena_bytes, %arena, %input_offset, %output_offset) : (index, index, index, buffer, buffer, offset, buffer, offset, offset)
+  kernel.return
+}
+
+kernel.def @tpw.allreduce_large_buf() {
+  %one = index.constant 1 : index
+  %groups = index.constant 2 : index
+  %threads = index.constant 512 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%elements_arg: index, %rank_arg: index, %world_arg: index, %input: buffer, %output: buffer, %arena_bytes: offset, %arena: buffer, %input_offset: offset, %output_offset: offset) {
+  func.call @llm.collective.allreduce_large_body(%elements_arg, %rank_arg, %world_arg, %input, %output, %arena_bytes, %arena, %input_offset, %output_offset) : (index, index, index, buffer, buffer, offset, buffer, offset, offset)
   kernel.return
 }
 
@@ -362,6 +374,191 @@ def emit_allreduce():
 
 
 emit_allreduce()
+
+
+# ---------------------------------------------------------------------------
+# 2c. Four-rank packed decode all-reduce fast path.
+def emit_allreduce_w4():
+    elements, world = 8, 4
+    words = [0] * 128
+    words[0] = world - 1  # arrive slot: ranks 1..3 already arrived
+    words[16] = 0  # generation parity 0 selects the lower arena half
+    slot_base = 64
+    raws = [
+        [f32(((i * 7 + r * 11 + 3) % 9 - 4) * 0.25) for i in range(elements)]
+        for r in range(world)
+    ]
+    for r in range(1, world):
+        base = slot_base + r * elements
+        for i, value in enumerate(raws[r]):
+            words[base + i] = f32_bits(value)
+    inputs = [-77.0] * 16
+    inputs[4 : 4 + elements] = raws[0]
+    expected_out = [-77.0] * 16
+    for i in range(elements):
+        total = 0.0
+        for r in range(world):
+            total = f32(total + raws[r][i])
+        expected_out[8 + i] = total
+    expected_words = list(words)
+    expected_words[0] = world
+    expected_words[16] = 1
+    for i, value in enumerate(raws[0]):
+        expected_words[slot_base + i] = f32_bits(value)
+    args = ["arena", "input", "output"]
+    types = ["tensor<128xi32>", "tensor<16xf32>", "tensor<16xf32>"]
+    out.func("allreduce_w4.init", args)
+    out.fill("arena", 128, "i32", 0)
+    out.copy_ro("arena", 0, "allreduce_w4.arena", BUILD(f"<{len(words)}i", *words))
+    out.fill("input", 16, "f32", -77.0)
+    out.copy_ro("input", 0, "allreduce_w4.input", BUILD(f"<{len(inputs)}f", *inputs))
+    out.fill("output", 16, "f32", -77.0)
+    out.end()
+    out.func("allreduce_w4.expected", args)
+    out.copy_ro(
+        "arena",
+        0,
+        "allreduce_w4.exp_arena",
+        BUILD(f"<{len(expected_words)}i", *expected_words),
+    )
+    out.copy_ro(
+        "output",
+        0,
+        "allreduce_w4.output",
+        BUILD(f"<{len(expected_out)}f", *expected_out),
+    )
+    out.end()
+    body = (
+        f"  %elements = index.constant {elements} : index\n"
+        "  %rank = index.constant 0 : index\n"
+        f"  %world = index.constant {world} : index\n"
+        "  %bytes = index.constant 512 : offset\n"
+        "  %in_off = index.constant 16 : offset\n"
+        "  %out_off = index.constant 32 : offset\n"
+        "  kernel.launch @tpw.allreduce_buf(%elements, %rank, %world, %input, %output, %bytes, %arena, %in_off, %out_off) : (index, index, index, buffer, buffer, offset, buffer, offset, offset)"
+    )
+    out.command("allreduce_w4.actual", args, body)
+    out.scenario(
+        "allreduce_w4",
+        args,
+        types,
+        ["arena", "output"],
+        {"arena": -97, "input": -77.0, "output": -77.0},
+    )
+
+
+emit_allreduce_w4()
+
+
+# ---------------------------------------------------------------------------
+# 2d. Large all-reduce simulated rank-0 witnesses. The arena preloads peer
+# slices with raw chunk 0 plus peers' already-reduced chunks, and preloads both
+# arrival words so the lone simulated rank publishes and completes both
+# barriers. Each invocation checks offsets, double-buffer control words, and
+# the bitwise ascending-rank sum.
+def emit_allreduce_large(name, world, elements, vectorized):
+    words = [0] * 256
+    groups = 2
+    total = world * groups
+    preload = total - groups
+    words[1] = preload  # phase-1/barrier-1 arrival word already has peers
+    words[15] = preload  # phase-2/barrier-2 arrival word already has peers
+    words[16] = 0
+    slot_base = 64
+    raws = [
+        [f32(((i * 7 + r * 11 + 3) % 9 - 4) * 0.25) for i in range(elements)]
+        for r in range(world)
+    ]
+    if vectorized:
+        assert elements % (4 * world) == 0
+        chunk = elements // world
+        for r in range(1, world):
+            base = slot_base + r * elements
+            for i in range(chunk):
+                words[base + i] = f32_bits(raws[r][i])
+            for j in range(chunk):
+                idx = r * chunk + j
+                total_value = 0.0
+                for rr in range(world):
+                    total_value = f32(total_value + raws[rr][idx])
+                words[base + idx] = f32_bits(total_value)
+    else:
+        for r in range(1, world):
+            base = slot_base + r * elements
+            for i, value in enumerate(raws[r]):
+                words[base + i] = f32_bits(value)
+    inputs = [-77.0] * (elements + 8)
+    inputs[4 : 4 + elements] = raws[0]
+    expected_out = [-77.0] * (elements + 12)
+    for i in range(elements):
+        total_value = 0.0
+        for r in range(world):
+            total_value = f32(total_value + raws[r][i])
+        expected_out[8 + i] = total_value
+    expected_words = list(words)
+    expected_words[1] = preload + groups
+    if vectorized:
+        expected_words[15] = preload + groups
+        expected_words[16] = 3
+        chunk = elements // world
+        for i in range(elements):
+            expected_words[slot_base + i] = f32_bits(raws[0][i])
+        for i in range(chunk):
+            total_value = 0.0
+            for r in range(world):
+                total_value = f32(total_value + raws[r][i])
+            expected_words[slot_base + i] = f32_bits(total_value)
+    else:
+        expected_words[16] = 1
+        for i, value in enumerate(raws[0]):
+            expected_words[slot_base + i] = f32_bits(value)
+    args = ["arena", "input", "output"]
+    types = [
+        "tensor<256xi32>",
+        f"tensor<{len(inputs)}xf32>",
+        f"tensor<{len(expected_out)}xf32>",
+    ]
+    out.func(name + ".init", args)
+    out.fill("arena", 256, "i32", 0)
+    out.copy_ro("arena", 0, name + ".arena", BUILD(f"<{len(words)}i", *words))
+    out.fill("input", len(inputs), "f32", -77.0)
+    out.copy_ro("input", 0, name + ".input", BUILD(f"<{len(inputs)}f", *inputs))
+    out.fill("output", len(expected_out), "f32", -77.0)
+    out.end()
+    out.func(name + ".expected", args)
+    out.copy_ro(
+        "arena",
+        0,
+        name + ".exp_arena",
+        BUILD(f"<{len(expected_words)}i", *expected_words),
+    )
+    out.copy_ro(
+        "output", 0, name + ".output", BUILD(f"<{len(expected_out)}f", *expected_out)
+    )
+    out.end()
+    body = (
+        f"  %elements = index.constant {elements} : index\n"
+        "  %rank = index.constant 0 : index\n"
+        f"  %world = index.constant {world} : index\n"
+        "  %bytes = index.constant 1024 : offset\n"
+        "  %in_off = index.constant 16 : offset\n"
+        "  %out_off = index.constant 32 : offset\n"
+        "  kernel.launch @tpw.allreduce_large_buf(%elements, %rank, %world, %input, %output, %bytes, %arena, %in_off, %out_off) : (index, index, index, buffer, buffer, offset, buffer, offset, offset)"
+    )
+    out.command(name + ".actual", args, body)
+    out.scenario(
+        name,
+        args,
+        types,
+        ["arena", "output"],
+        {"arena": -97, "input": -77.0, "output": -77.0},
+    )
+
+
+emit_allreduce_large("allreduce_large_w2", 2, 8, True)
+emit_allreduce_large("allreduce_large_w4", 4, 16, True)
+emit_allreduce_large("allreduce_large_w4_scalar", 4, 6, False)
+
 
 # ---------------------------------------------------------------------------
 # 3. Sampled-policy full-logit gather, plus greedy no-op/zero-traffic path.

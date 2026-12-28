@@ -23,12 +23,12 @@ def main():
     result.check_returncode()
     summary = json.loads(result.stdout)
     if (
-        summary["scenario_count"] != 9
-        or summary["trial_count"] != 9
+        summary["scenario_count"] != 13
+        or summary["trial_count"] != 13
         or summary["failed_trial_count"]
         or summary["skipped_scenario_count"]
     ):
-        raise RuntimeError("expected all 9 gfx908 TP witnesses to pass")
+        raise RuntimeError("expected all 13 gfx908 TP witnesses to pass")
 
 
 if __name__ == "__main__":
