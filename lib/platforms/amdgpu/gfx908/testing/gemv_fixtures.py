@@ -5,8 +5,9 @@
 
 Every scenario goes through @llm.projection.matrix with rows=1 and tag=8 so the
 linked library selects shape-keyed staged providers for aligned K in {768,
-1024, 1536, 2048, 3072, 4096}, falls back to the generic Q8_0 GEMV for other
-K multiples of 32 (288, 1056, 3104), and exercises output-column tails,
+1024, 1536, 2048, 3072, 4096}, stages full rows in LDS for 1024-aligned K in
+(4096, 12288] (5120, 9216, 12288), falls back to the generic Q8_0 GEMV for
+other K multiples of 32 (288, 1056, 3104), and exercises output-column tails,
 inactive rows (count=0), active multi-row counts (count>1), N<=256 one-row and
 N>256 four-row/tiled dispatch, and guard regions around the output. Inputs and
 Q8_0 wire bytes are constructed so every product and partial sum is an exact
@@ -50,6 +51,12 @@ SCENARIOS = [
     ("k2048_n257_c1", 2048, 257, 1, 44),
     ("k3072_n257_c1", 3072, 257, 1, 45),
     ("k4096_n257_c1", 4096, 257, 1, 46),
+    ("k5120_n5_c1", 5120, 5, 1, 51),
+    ("k5120_n3_c0", 5120, 3, 0, 52),
+    ("k9216_n7_c1", 9216, 7, 1, 53),
+    ("k12288_n5_c1", 12288, 5, 1, 54),
+    ("k12288_n3_c2", 12288, 3, 2, 55),
+    ("k12288_n7_c0", 12288, 7, 0, 56),
 ]
 
 PREFIX = """// Copyright 2026 AMD ROCm™ Software

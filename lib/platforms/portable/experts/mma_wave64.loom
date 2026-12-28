@@ -60,6 +60,8 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.experts.grouped_mxf
 
 func.decl @llm.experts.mxfp4_decode_dot(%aligned: i1, %weight: buffer, %origin: offset, %input: vector<32xf32>) -> (f32)
 
+func.decl @llm.experts.mxfp4_aligned_parts(%w: buffer, %origin: offset) -> (vector<16xi8>, i8)
+
 func.decl pure @llm.experts.grouped_dispatch_rows(%capacity: index, %used: i32) -> (index)
 
 func.decl pure @llm.experts.selected_launch_count(%groups: index, %M: index, %minimum: index, %large: i1, %active: i32) -> (index)
@@ -260,9 +262,63 @@ func.def inline @llm.portable.experts.gemv_reduce32(%value: f32) -> (f32) {
 }
 
 // Single-token grouped MXFP4 GEMV: each workgroup owns a 64-row bucket and
-// four or eight output columns per wave. Every lane consumes a strided set of
+// eight or two output columns per wave. Every lane consumes a strided set of
 // 32-value weight blocks of its column, so adjacent lanes read adjacent blocks
-// of the same weight row; a shuffle tree finishes each column dot.
+// of the same weight row; a shuffle tree finishes each column dot. The packed
+// inverse map places live rows at the bucket start, so scan until the first
+// hole and prefetch the next map entry while computing the current row.
+// MXFP4 E2M1 codes are exact integers in f16; pair-dot them directly with the
+// f16 activation row (vector.dot2f) and apply the block scale once after the
+// reduction.
+func.def inline @llm_portable_mxfp4_f16_parts(%payload: vector<16xi8>) -> (vector<16xf16>, vector<16xf16>) {
+  %mask = vector.splati 15 : vector<16xi8>
+  %four = vector.splati 4 : vector<16xi8>
+  %lower = vector.andi %payload, %mask : vector<16xi8>
+  %shifted = vector.shrui %payload, %four : vector<16xi8>
+  %upper = vector.andi %shifted, %mask : vector<16xi8>
+  %k0 = scalar.constant 0 : i8
+  %k1 = scalar.constant 60 : i8
+  %k2 = scalar.constant 64 : i8
+  %k3 = scalar.constant 66 : i8
+  %k4 = scalar.constant 68 : i8
+  %k5 = scalar.constant 70 : i8
+  %k6 = scalar.constant 72 : i8
+  %k7 = scalar.constant 74 : i8
+  %k9 = scalar.constant -68 : i8
+  %k10 = scalar.constant -64 : i8
+  %k11 = scalar.constant -62 : i8
+  %k12 = scalar.constant -60 : i8
+  %k13 = scalar.constant -58 : i8
+  %k14 = scalar.constant -56 : i8
+  %k15 = scalar.constant -54 : i8
+  %codebook = vector.from_elements %k0, %k1, %k2, %k3, %k4, %k5, %k6, %k7, %k0, %k9, %k10, %k11, %k12, %k13, %k14, %k15 : vector<16xi8>
+  %lo_hi = vector.table.lookup %codebook[%lower] : vector<16xi8>, vector<16xi8> -> vector<16xi8>
+  %hi_hi = vector.table.lookup %codebook[%upper] : vector<16xi8>, vector<16xi8> -> vector<16xi8>
+  %zeros8 = vector.splati 0 : vector<16xi8>
+  %lo_bytes = vector.interleave<0> %zeros8, %lo_hi : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+  %hi_bytes = vector.interleave<0> %zeros8, %hi_hi : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+  %lo_raw = vector.bitcast %lo_bytes : vector<32xi8> to vector<16xi16>
+  %hi_raw = vector.bitcast %hi_bytes : vector<32xi8> to vector<16xi16>
+  %lo_f = vector.bitcast %lo_raw : vector<16xi16> to vector<16xf16>
+  %hi_f = vector.bitcast %hi_raw : vector<16xi16> to vector<16xf16>
+  func.return %lo_f, %hi_f : vector<16xf16>, vector<16xf16>
+}
+
+func.def inline @llm_portable_mxfp4_scale(%e8: i8) -> (f32) {
+  %e = scalar.extui %e8 : i8 to i32
+  %c2 = scalar.constant 2 : i32
+  %c1 = scalar.constant 1 : i32
+  %c23 = scalar.constant 23 : i32
+  %tiny_base = scalar.constant 2097152 : i32
+  %low = scalar.cmpi ult, %e, %c2 : i32
+  %tiny = scalar.shli %tiny_base, %e : i32
+  %em1 = scalar.subi %e, %c1 : i32
+  %normal = scalar.shli %em1, %c23 : i32
+  %bits = scf.select %low, %tiny, %normal : i32
+  %scale = scalar.bitcast %bits : i32 to f32
+  func.return %scale : f32
+}
+
 kernel.def target(@llm.platform.target.wave64) @llm.portable.experts.grouped_mxfp4_gemv_wave64(%G: index, %N: index, %K: index, %M: index, %T: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>) {
   %one = index.constant 1 : index
   %columns, %rows = func.call readonly @llm.portable.experts.mxfp4_gemv_grid(%G, %N, %M, %minimum, %selection_count, %clip, %occupied) : (index, index, index, index, view<3xi32>, i1, view<1xi32>) -> (index, index)
@@ -271,15 +327,12 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.experts.grouped_mxf
 } launch(%kind: index, %G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %tiles: buffer, %map: buffer, %input: buffer, %factors: buffer, %weight: buffer, %output: buffer) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
-  %tile = index.constant 16 : index
   %bucket = index.constant 64 : index
   %origin = index.constant 0 : offset
   %block = index.constant 32 : index
   %wire = index.constant 17 : offset
-  %four_idx = index.constant 4 : index
   %zero32 = scalar.constant 0 : i32
   %zf = scalar.constant 0.0 : f32
-  %yes = scalar.constant true : i1
   %wave = target.subgroup.size : index
   %lanes = func.call pure @llm.portable.experts.mxfp4_gemv_lanes(%N) : (index) -> (index)
   %cols_per_wg = index.div %wave, %lanes : index
@@ -312,18 +365,26 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.experts.grouped_mxf
     %scales = buffer.view %factors[%origin] : buffer -> view<[%source_rows]x2xf32>
     %out = buffer.view %output[%origin] : buffer -> view<[%G]x[%N]xf32>
     %col_live = index.cmp ult, %col0, %N : index
-    %base = index.mul %gy, %bucket : index
-    scf.for %r = [%zero to %T step %one] {
-      %row0 = index.add %base, %r : index
+    %base_raw = index.mul %gy, %bucket : index
+    %base = index.assume %base_raw [lt(%base_raw, %G)] : index
+    %id0 = view.load %map_view[%base] : view<[%G]xi32> -> i32
+    %r, %id_last = scf.while(%rr = %zero : index, %idc = %id0 : i32) -> (index, i32) {
+      %lt = index.cmp ult, %rr, %T : index
+      %nn = scalar.cmpi sge, %idc, %zero32 : i32
+      %nb = scalar.cmpi slt, %idc, %assignment_limit : i32
+      %valid = scalar.andi %nn, %nb : i1
+      %more = scalar.andi %lt, %valid : i1
+      scf.condition %more, %rr, %idc : i1, index, i32
+    } do(%rr: index, %idc: i32) {
+      %row0 = index.add %base, %rr : index
       %row = index.assume %row0 [lt(%row0, %G)] : index
-      %id32 = view.load %map_view[%row] : view<[%G]xi32> -> i32
-      %id_nonneg = scalar.cmpi sge, %id32, %zero32 : i32
-      %id_bound = scalar.cmpi slt, %id32, %assignment_limit : i32
-      %assigned = scalar.andi %id_nonneg, %id_bound : i1
-      %go = scalar.andi %assigned, %col_live : i1
-      %partial = scf.if %go -> (f32) {
+      %next_r = index.add %rr, %one : index
+      %next_row0 = index.add %base, %next_r : index
+      %next_row = index.assume %next_row0 [lt(%next_row0, %G)] : index
+      %next_id = view.load %map_view[%next_row] : view<[%G]xi32> -> i32
+      %partial = scf.if %col_live -> (f32) {
         %col = index.assume %col0 [lt(%col0, %N)] : index
-        %assignment = index.cast %id32 : i32 to index
+        %assignment = index.cast %idc : i32 to index
         %token = index.div %assignment, %T : index
         %src = scf.select %token_input, %token, %row : index
         %src_safe = index.assume %src [lt(%src, %source_rows)] : index
@@ -335,9 +396,17 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.experts.grouped_mxf
           %block_index = index.add %first_block, %b_idx : index
           %offset = index.scale %block_index, %wire : index, offset -> offset
           %depth = index.mul %b_idx, %block : index
-          %half = vector.load %x[%src_safe, %depth] : view<[%source_rows]x[%K]xf16> -> vector<32xf16>
-          %value = vector.extf %half : vector<32xf16> to vector<32xf32>
-          %dot = func.call @llm.experts.mxfp4_decode_dot(%yes, %weight, %offset, %value) : (i1, buffer, offset, vector<32xf32>) -> (f32)
+          %payload, %e8 = func.call @llm.experts.mxfp4_aligned_parts(%weight, %offset) : (buffer, offset) -> (vector<16xi8>, i8)
+          %xh = vector.load %x[%src_safe, %depth] : view<[%source_rows]x[%K]xf16> -> vector<32xf16>
+          %xl = vector.slice %xh[0] : vector<32xf16> -> vector<16xf16>
+          %xhi = vector.slice %xh[16] : vector<32xf16> -> vector<16xf16>
+          %wl, %wh = func.call inline @llm_portable_mxfp4_f16_parts(%payload) : (vector<16xi8>) -> (vector<16xf16>, vector<16xf16>)
+          %zero8 = vector.splatf 0.0 : vector<8xf32>
+          %d0 = vector.dot2f %wl, %xl, %zero8 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+          %d1 = vector.dot2f %wh, %xhi, %d0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+          %raw_dot = vector.reduce<addf> %d1, %zf : vector<8xf32>, f32
+          %scale = func.call inline @llm_portable_mxfp4_scale(%e8) : (i8) -> (f32)
+          %dot = scalar.mulf %raw_dot, %scale : f32
           %next = scalar.addf %acc, %dot : f32
           scf.yield %next : f32
         }
@@ -353,10 +422,10 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.experts.grouped_mxf
         scf.yield %s : f32
       }
       %leader = index.cmp eq, %lane_local, %zero : index
-      %store = scalar.andi %go, %leader : i1
+      %store = scalar.andi %col_live, %leader : i1
       scf.if %store {
         %col = index.assume %col0 [lt(%col0, %N)] : index
-        %assignment = index.cast %id32 : i32 to index
+        %assignment = index.cast %idc : i32 to index
         %token = index.div %assignment, %T : index
         %src = scf.select %token_input, %token, %row : index
         %src_safe = index.assume %src [lt(%src, %source_rows)] : index
@@ -364,6 +433,7 @@ kernel.def target(@llm.platform.target.wave64) @llm.portable.experts.grouped_mxf
         %result = scalar.mulf %total, %inverse : f32
         view.store %result, %out[%row, %col] : f32, view<[%G]x[%N]xf32>
       }
+      scf.yield %next_r, %next_id : index, i32
     }
   }
   kernel.return

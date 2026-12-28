@@ -65,7 +65,7 @@ func.def public inline @llm.experts.mxfp4_values(%w: buffer, %origin: offset) ->
 // The complete weight buffer is dword-aligned and its byte size is a
 // multiple of four. These five aligned words cover the block without reading
 // beyond that buffer, even at the first or last encoded block.
-func.def inline @llm.experts.mxfp4_aligned_codes(%w: buffer, %origin: offset) -> (vector<32xi8>, f32) {
+func.def public inline @llm.experts.mxfp4_aligned_parts(%w: buffer, %origin: offset) -> (vector<16xi8>, i8) {
   %byte = index.cast %origin : offset to index
   %four = index.constant 4 : index
   %word_bytes = index.constant 4 : offset
@@ -99,6 +99,11 @@ func.def inline @llm.experts.mxfp4_aligned_codes(%w: buffer, %origin: offset) ->
   %joined = vector.ori %lower, %higher : vector<4xi32>
   %packed = scf.select %upper, %hi, %joined : vector<4xi32>
   %payload = vector.bitcast %packed : vector<4xi32> to vector<16xi8>
+  func.return %payload, %exponent : vector<16xi8>, i8
+}
+
+func.def inline @llm.experts.mxfp4_aligned_codes(%w: buffer, %origin: offset) -> (vector<32xi8>, f32) {
+  %payload, %exponent = func.call @llm.experts.mxfp4_aligned_parts(%w, %origin) : (buffer, offset) -> (vector<16xi8>, i8)
   %raw, %scale = func.call @llm.experts.mxfp4_unpack(%exponent, %payload) : (i8, vector<16xi8>) -> (vector<32xi8>, f32)
   func.return %raw, %scale : vector<32xi8>, f32
 }

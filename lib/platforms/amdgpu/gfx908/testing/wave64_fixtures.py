@@ -1442,10 +1442,10 @@ def optimized_grouped_checks(prep):
     """Independent Python goldens for the gfx908 MXFP4 grouped GEMV/rows4 paths."""
     table = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 
-    def bank(X, N, K, extreme=False, schedule=None):
+    def bank(X, N, K, extreme=False, schedule=None, exponents=None):
         blocks = K // 32
         raw, values = bytearray(), []
-        exterior = (113, 114, 121, 130, 140, 141, 127, 100)
+        exterior = exponents or (113, 114, 121, 130, 140, 141, 127, 100)
         for e in range(X):
             per_expert = []
             for col in range(N):
@@ -1487,8 +1487,9 @@ def optimized_grouped_checks(prep):
         occupied=None,
         extreme=False,
         schedule=None,
+        exponents=None,
     ):
-        weight, weights = bank(X, N, K, extreme, schedule)
+        weight, weights = bank(X, N, K, extreme, schedule, exponents)
         Q = G // 64
         row_map = [-1] * G
         for r, a in rows:
@@ -1925,6 +1926,78 @@ def optimized_grouped_checks(prep):
             provider_outputs,
             provider_command,
         )
+    )
+    # Packed-prefix multi-row buckets at the maximum token stride T=10, with
+    # an empty bucket between live buckets and an odd N tail on the narrow
+    # (32 lanes per column) GEMV path.
+    K, N, X, G, T, M = 32, 17, 4, 192, 10, 1
+    case(
+        "gfx908.mxfp4_gemv_packed_prefix",
+        G,
+        M,
+        T,
+        X,
+        K,
+        N,
+        5,
+        [2, -1, 4],
+        [(r, (r * 7 + 3) % T) for r in range(10)]
+        + [(64 + r, (r * 3 + 1) % T) for r in range(2)],
+        [[((k * 5 + 3) % 17 - 8) / 8.0 for k in range(K)]],
+        [[1.0, 0.5]],
+    )
+    # Down-projection token kind, occupied-prefix clipping, and a wider packed
+    # prefix in the second bucket.
+    K, N, X, G, T, M = 64, 25, 4, 192, 7, 1
+    case(
+        "gfx908.mxfp4_gemv_down_tail",
+        G,
+        M,
+        T,
+        X,
+        K,
+        N,
+        0,
+        [0, 2, 3],
+        [(0, 0), (1, 5), (64, 2), (65, 6), (66, 1)],
+        [[((k * 3 + r * 7) % 13 - 6) / 4.0 for k in range(K)] for r in range(G)],
+        [[1.0, (0.5, 1.0, 2.0, 1.0)[r % 4]] for r in range(G)],
+        clip=True,
+        occupied=128,
+    )
+    # Extreme and subnormal MXFP4 exponents on the single-token GEMV path.
+    K, N, X, G, T, M = 64, 24, 4, 128, 10, 1
+    case(
+        "gfx908.mxfp4_gemv_extreme",
+        G,
+        M,
+        T,
+        X,
+        K,
+        N,
+        5,
+        [1, 3],
+        [(0, 0), (1, 4), (2, 9), (64, 1), (65, 8)],
+        [[((k * 5 + 3) % 17 - 8) / 8.0 for k in range(K)]],
+        [[1.0, 0.5]],
+        extreme=True,
+        exponents=(0, 1, 2, 100, 113, 114, 121, 127, 130, 140, 141),
+    )
+    # Wide-N tail: N >= 2048 selects eight lanes per output column.
+    K, N, X, G, T, M = 32, 2051, 1, 64, 5, 1
+    case(
+        "gfx908.mxfp4_gemv_wide_tail",
+        G,
+        M,
+        T,
+        X,
+        K,
+        N,
+        5,
+        [0],
+        [(0, 3)],
+        [[((k * 5 + 3) % 17 - 8) / 8.0 for k in range(K)]],
+        [[1.0, 0.5]],
     )
     return "".join(lines)
 

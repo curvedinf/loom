@@ -131,7 +131,7 @@ py_test(
     args = [
         "$(rootpath %s)" % _LOOM_TEST,
         "$(rootpath :gemv_q8_checks_bc)",
-        "31",
+        "37",
     ],
     data = [
         _LOOM_TEST,
@@ -234,7 +234,7 @@ genrule(
     for name, expected in [
         ("projection", 102),
         ("routing", 11),
-        ("expert", 25),
+        ("expert", 29),
         ("projection_mma", 29),
     ]
     for form in [
