@@ -108,6 +108,16 @@ kernel.decl @llm.portable.gemv(%tokens: index, %columns$98: index) launch(%rows:
 
 template.decl @llm.portable.projection.gemv_dispatch(%wave64: index, %rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
 
+template.decl @llm.projection.matrix(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer)
+
+// Small batches share each decoded weight packet across the live rows instead
+// of launching one full weight pass per row.
+template.def<@llm.projection.matrix> priority(55) @llm_portable_matrix_gemv_batch(%rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%rows, 2, 16), range(%K, 16, 65536), multiple_of(%K, 16), range(%N, 1, 262208)] {
+  %wave = index.constant 0 : index
+  template.apply<@llm.portable.projection.gemv_dispatch>(%wave, %rows, %K, %N, %tag, %B, %count, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, view<[%B]xi8>, buffer)
+  template.return
+}
+
 template.def<@llm.portable.projection.gemv_dispatch> priority(5) @llm_portable_matrix_batch(%wave64: index, %rows: index, %K: index, %N: index, %tag: index, %B: index, %count: buffer, %input: buffer, %weight: view<[%B]xi8>, %output: buffer) where [range(%rows, 2, 16)] {
   %yes = scalar.constant true : i1
   %no = scalar.constant false : i1
