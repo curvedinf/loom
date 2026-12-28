@@ -155,9 +155,9 @@ template.def<@llm.portable.experts.stage_weight> device @llm_portable_experts_st
 // Stage MXFP4 weights from preloaded block bytes into the LDS f16 tiles.
 // Splitting the global load from the decode lets the grouped linear body
 // prefetch the next stage while the current stage decodes and issues MFMAs.
-template.decl @llm.portable.experts.stage_weight_mxfp4_bytes(%valid: i1, %payload: vector<16xi8>, %e: i32, %low_bits: view<16x16xi16>, %high_bits: view<16x16xi16>, %lane: index) -> (i1)
+template.decl @llm.portable.experts.stage_weight_mxfp4_bytes(%valid: i1, %payload: vector<16xi8>, %e: i32, %bias: i32, %low_bits: view<16x16xi16>, %high_bits: view<16x16xi16>, %lane: index) -> (i1)
 
-template.def<@llm.portable.experts.stage_weight_mxfp4_bytes> device @llm_portable_experts_stage_weight_mxfp4_bytes(%valid: i1, %payload: vector<16xi8>, %e: i32, %low_bits: view<16x16xi16>, %high_bits: view<16x16xi16>, %lane: index) -> (i1) {
+template.def<@llm.portable.experts.stage_weight_mxfp4_bytes> device @llm_portable_experts_stage_weight_mxfp4_bytes(%valid: i1, %payload: vector<16xi8>, %e: i32, %bias: i32, %low_bits: view<16x16xi16>, %high_bits: view<16x16xi16>, %lane: index) -> (i1) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
   %sixteen = index.constant 16 : index
@@ -194,18 +194,20 @@ template.def<@llm.portable.experts.stage_weight_mxfp4_bytes> device @llm_portabl
     %lo_raw = vector.bitcast %lo_bytes : vector<32xi8> to vector<16xi16>
     %hi_raw = vector.bitcast %hi_bytes : vector<32xi8> to vector<16xi16>
     %ten = scalar.constant 10 : i32
-    %c113 = scalar.constant 113 : i32
-    %expf = scalar.subi %e, %c113 : i32
-    %shiftf = scalar.shli %expf, %ten : i32
+    %e_bits = scalar.shli %e, %ten : i32
+    %shiftf = scalar.subi %e_bits, %bias : i32
     %bits16 = scalar.trunci %shiftf : i32 to i16
     %scale_half = scalar.bitcast %bits16 : i16 to f16
-    %c114 = scalar.constant 114 : i32
-    %c140 = scalar.constant 140 : i32
-    %ge = scalar.cmpi sge, %e, %c114 : i32
-    %le = scalar.cmpi sle, %e, %c140 : i32
+    %c1024 = scalar.constant 1024 : i32
+    %c27648 = scalar.constant 27648 : i32
+    %ge = scalar.cmpi sge, %shiftf, %c1024 : i32
+    %le = scalar.cmpi sle, %shiftf, %c27648 : i32
     %normal = scalar.andi %ge, %le : i1
     // Out-of-window blocks contribute zero to the f16 MMA accumulator and
-    // are replayed exactly in F32 by the epilogue.
+    // are replayed exactly in F32 by the epilogue.  The caller folds any
+    // column power-of-two shift into the (113 - shift) << 10 scale bias, so
+    // the scale exponent and the in-window check keep the same instruction
+    // count as the unshifted path.
     %zero_half = scalar.constant 0.0 : f16
     %scale_value = scf.select %normal, %scale_half, %zero_half : f16
     %splat_half = vector.splat %scale_value : vector<16xf16>
@@ -285,6 +287,10 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4> device @llm_portable_expert
   %row_bytes = index.scale %blocks, %wire : index, offset -> offset
   %row = index.madd %expert, %N, %col : index
   %start = index.scale %row, %row_bytes : index, offset -> offset
+  %src0_safe = index.assume %src0 [lt(%src0, %R)] : index
+  %src1_safe = index.assume %src1 [lt(%src1, %R)] : index
+  %src2_safe = index.assume %src2 [lt(%src2, %R)] : index
+  %src3_safe = index.assume %src3 [lt(%src3, %R)] : index
   %r0, %r1, %r2, %r3 = scf.for %packet = [%zero to %blocks step %one](%a0 = %z : f32, %a1 = %z : f32, %a2 = %z : f32, %a3 = %z : f32) -> (f32, f32, f32, f32) unroll(%one) {
     %offset = index.scale %packet, %wire : index, offset -> offset
     %origin = index.add %start, %offset : offset
@@ -300,7 +306,7 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4> device @llm_portable_expert
       %decoded = template.apply<@llm.experts.mxfp4_block_f32>(%weight, %origin) : (buffer, offset) -> (vector<32xf32>)
       %column = index.mul %packet, %block : index
       %b0 = scf.if %on0 -> (f32) {
-        %half0 = vector.load %input[%src0, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
+        %half0 = vector.load %input[%src0_safe, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
         %val0 = vector.extf %half0 : vector<32xf16> to vector<32xf32>
         %prod0 = vector.mulf %val0, %decoded : vector<32xf32>
         %next0 = vector.reduce<addf> %prod0, %a0 : vector<32xf32>, f32
@@ -309,7 +315,7 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4> device @llm_portable_expert
         scf.yield %a0 : f32
       }
       %b1 = scf.if %on1 -> (f32) {
-        %half1 = vector.load %input[%src1, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
+        %half1 = vector.load %input[%src1_safe, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
         %val1 = vector.extf %half1 : vector<32xf16> to vector<32xf32>
         %prod1 = vector.mulf %val1, %decoded : vector<32xf32>
         %next1 = vector.reduce<addf> %prod1, %a1 : vector<32xf32>, f32
@@ -318,7 +324,7 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4> device @llm_portable_expert
         scf.yield %a1 : f32
       }
       %b2 = scf.if %on2 -> (f32) {
-        %half2 = vector.load %input[%src2, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
+        %half2 = vector.load %input[%src2_safe, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
         %val2 = vector.extf %half2 : vector<32xf16> to vector<32xf32>
         %prod2 = vector.mulf %val2, %decoded : vector<32xf32>
         %next2 = vector.reduce<addf> %prod2, %a2 : vector<32xf32>, f32
@@ -327,7 +333,7 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4> device @llm_portable_expert
         scf.yield %a2 : f32
       }
       %b3 = scf.if %on3 -> (f32) {
-        %half3 = vector.load %input[%src3, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
+        %half3 = vector.load %input[%src3_safe, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
         %val3 = vector.extf %half3 : vector<32xf16> to vector<32xf32>
         %prod3 = vector.mulf %val3, %decoded : vector<32xf32>
         %next3 = vector.reduce<addf> %prod3, %a3 : vector<32xf32>, f32
@@ -363,6 +369,10 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4_masks> device @llm_portable_
   %row_bytes = index.scale %blocks, %wire : index, offset -> offset
   %row = index.madd %expert, %N, %col : index
   %start = index.scale %row, %row_bytes : index, offset -> offset
+  %src0_safe = index.assume %src0 [lt(%src0, %R)] : index
+  %src1_safe = index.assume %src1 [lt(%src1, %R)] : index
+  %src2_safe = index.assume %src2 [lt(%src2, %R)] : index
+  %src3_safe = index.assume %src3 [lt(%src3, %R)] : index
   %init0 = vector.extract %masks[0] : vector<4xi32> -> i32
   %init1 = vector.extract %masks[1] : vector<4xi32> -> i32
   %init2 = vector.extract %masks[2] : vector<4xi32> -> i32
@@ -407,7 +417,7 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4_masks> device @llm_portable_
     %zblock = scalar.constant 0.0 : f32
     %column = index.mul %block_safe, %block : index
     %d0 = scf.if %on0 -> (f32) {
-      %half0 = vector.load %input[%src0, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
+      %half0 = vector.load %input[%src0_safe, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
       %pv0 = vector.dot2f %codes_h, %half0, %zero16 : vector<32xf16>, vector<32xf16>, vector<16xf32>
       %sum0 = vector.reduce<addf> %pv0, %zblock : vector<16xf32>, f32
       %val0 = scalar.mulf %sum0, %scale_d : f32
@@ -417,7 +427,7 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4_masks> device @llm_portable_
       scf.yield %a0 : f32
     }
     %d1 = scf.if %on1 -> (f32) {
-      %half1 = vector.load %input[%src1, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
+      %half1 = vector.load %input[%src1_safe, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
       %pv1 = vector.dot2f %codes_h, %half1, %zero16 : vector<32xf16>, vector<32xf16>, vector<16xf32>
       %sum1 = vector.reduce<addf> %pv1, %zblock : vector<16xf32>, f32
       %val1 = scalar.mulf %sum1, %scale_d : f32
@@ -427,7 +437,7 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4_masks> device @llm_portable_
       scf.yield %a1 : f32
     }
     %d2 = scf.if %on2 -> (f32) {
-      %half2 = vector.load %input[%src2, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
+      %half2 = vector.load %input[%src2_safe, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
       %pv2 = vector.dot2f %codes_h, %half2, %zero16 : vector<32xf16>, vector<32xf16>, vector<16xf32>
       %sum2 = vector.reduce<addf> %pv2, %zblock : vector<16xf32>, f32
       %val2 = scalar.mulf %sum2, %scale_d : f32
@@ -437,7 +447,7 @@ template.def<@llm.portable.experts.mxfp4_wide_dots4_masks> device @llm_portable_
       scf.yield %a2 : f32
     }
     %d3 = scf.if %on3 -> (f32) {
-      %half3 = vector.load %input[%src3, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
+      %half3 = vector.load %input[%src3_safe, %column] : view<[%R]x[%K]xf16> -> vector<32xf16>
       %pv3 = vector.dot2f %codes_h, %half3, %zero16 : vector<32xf16>, vector<32xf16>, vector<16xf32>
       %sum3 = vector.reduce<addf> %pv3, %zblock : vector<16xf32>, f32
       %val3 = scalar.mulf %sum3, %scale_d : f32
@@ -503,6 +513,15 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
   %zero32 = scalar.constant 0 : i32
   %one32 = scalar.constant 1 : i32
   %absent = scalar.constant -1 : i32
+  %c10 = scalar.constant 10 : i32
+  %c23 = scalar.constant 23 : i32
+  %c24 = scalar.constant 24 : i32
+  %c113 = scalar.constant 113 : i32
+  %c114 = scalar.constant 114 : i32
+  %c120 = scalar.constant 120 : i32
+  %c126 = scalar.constant 126 : i32
+  %c127 = scalar.constant 127 : i32
+  %c138 = scalar.constant 138 : i32
   %yes = scalar.constant true : i1
   %no = scalar.constant false : i1
   %width = target.subgroup.size : index
@@ -612,6 +631,40 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
         %off0 = index.scale %block0, %wire : index, offset -> offset
         %at0 = index.add %row_origin, %off0 : offset
         %w0_p, %w0_e = func.call inline @llm.portable.experts.load_mxfp4_raw_uncond(%weight, %at0) : (buffer, offset) -> (vector<16xi8>, i32)
+        // The four lane groups first-load blocks 0..3 of the same weight column.
+        // Dense low-scale outlier columns cluster all blocks in a narrow E8M0
+        // window, so combining those four exponents is enough to pick a
+        // per-column power-of-two shift into the lossless f16 window [114,140].
+        // Any later block that still falls outside stays masked and replays in
+        // F32, so correctness does not depend on the heuristic fitting all K.
+        %shift16 = scalar.constant 16 : i32
+        %shift32 = scalar.constant 32 : i32
+        %width32p = index.cast %width : index to i32
+        %fb_peer16, %fb_v16 = kernel.subgroup.shuffle<xor> %w0_e, %shift16, %width32p : i32, i32, i32
+        %fb_peer32, %fb_v32 = kernel.subgroup.shuffle<xor> %w0_e, %shift32, %width32p : i32, i32, i32
+        %fb_peer48, %fb_v48 = kernel.subgroup.shuffle<xor> %fb_peer32, %shift16, %width32p : i32, i32, i32
+        %fb_min01 = scalar.minsi %w0_e, %fb_peer16 : i32
+        %fb_max01 = scalar.maxsi %w0_e, %fb_peer16 : i32
+        %fb_min23 = scalar.minsi %fb_peer32, %fb_peer48 : i32
+        %fb_max23 = scalar.maxsi %fb_peer32, %fb_peer48 : i32
+        %fb_min = scalar.minsi %fb_min01, %fb_min23 : i32
+        %fb_max = scalar.maxsi %fb_max01, %fb_max23 : i32
+        %fb_all_low = scalar.cmpi slt, %fb_min, %c114 : i32
+        %fb_max_ok = scalar.cmpi sle, %fb_max, %c120 : i32
+        %fb_span = scalar.subi %fb_max, %fb_min : i32
+        %fb_span_ok = scalar.cmpi sle, %fb_span, %c24 : i32
+        %fb_raw_shift = scalar.subi %c138, %fb_max : i32
+        %fb_shift_hi = scalar.cmpi sle, %fb_raw_shift, %c126 : i32
+        %fb_fit0 = scalar.andi %fb_all_low, %fb_max_ok : i1
+        %fb_fit1 = scalar.andi %fb_fit0, %fb_span_ok : i1
+        %fb_fit = scalar.andi %fb_fit1, %fb_shift_hi : i1
+        %fb_column = scalar.andi %fb_fit, %inside_col : i1
+        %shift_exp = scf.select %fb_column, %fb_raw_shift, %zero32 : i32
+        %shift_base = scalar.subi %c113, %shift_exp : i32
+        %shift_bias = scalar.shli %shift_base, %c10 : i32
+        %shift_inv_exp = scalar.subi %c127, %shift_exp : i32
+        %shift_bits = scalar.shli %shift_inv_exp, %c23 : i32
+        %shift_factor = scalar.bitcast %shift_bits : i32 to f32
         %a_last = index.sub %K, %eight : index
         %a0_col_raw = index.min %a_col, %a_last : index
         %a0_col = index.assume %a0_col_raw [le(%a0_col_raw, %a_last), multiple_of(%a0_col_raw, 8)] : index
@@ -637,7 +690,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           %a_col_raw = index.min %a_col_k, %a_last : index
           %a_col_clamped = index.assume %a_col_raw [le(%a_col_raw, %a_last), multiple_of(%a_col_raw, 8)] : index
           %next_a = vector.load %x[%a_src_idx, %a_col_clamped] : view<[%source_rows]x[%K]xf16> -> vector<8xf16>
-          %lost_block = template.apply<@llm.portable.experts.stage_weight_mxfp4_bytes>(%decode_valid, %cur_p, %cur_e, %low_view, %high_view, %lane_col) : (i1, vector<16xi8>, i32, view<16x16xi16>, view<16x16xi16>, index) -> (i1)
+          %lost_block = template.apply<@llm.portable.experts.stage_weight_mxfp4_bytes>(%decode_valid, %cur_p, %cur_e, %shift_bias, %low_view, %high_view, %lane_col) : (i1, vector<16xi8>, i32, i32, view<16x16xi16>, view<16x16xi16>, index) -> (i1)
           %stage_q = index.div %panel, %stage_step : index
           %stage_q32 = index.cast %stage_q : index to i32
           %c31 = scalar.constant 31 : i32
@@ -808,6 +861,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
             scf.yield %zero : index
           }
           %src0 = index.assume %src0_raw [ge(%src0_raw, 0), lt(%src0_raw, %source_rows)] : index
+          %src0_ws = index.assume %src0 [lt(%src0, %source_rows)] : index
           %rr1 = index.add %lane_group, %four : index
           %out_row_s1 = index.add %row_start, %rr1 : index
           %out_row1 = index.assume %out_row_s1 [lt(%out_row_s1, %G)] : index
@@ -826,6 +880,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
             scf.yield %zero : index
           }
           %src1 = index.assume %src1_raw [ge(%src1_raw, 0), lt(%src1_raw, %source_rows)] : index
+          %src1_ws = index.assume %src1 [lt(%src1, %source_rows)] : index
           %rr2 = index.add %lane_group, %eight : index
           %out_row_s2 = index.add %row_start, %rr2 : index
           %out_row2 = index.assume %out_row_s2 [lt(%out_row_s2, %G)] : index
@@ -844,6 +899,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
             scf.yield %zero : index
           }
           %src2 = index.assume %src2_raw [ge(%src2_raw, 0), lt(%src2_raw, %source_rows)] : index
+          %src2_ws = index.assume %src2 [lt(%src2, %source_rows)] : index
           %twelve = index.constant 12 : index
           %rr3 = index.add %lane_group, %twelve : index
           %out_row_s3 = index.add %row_start, %rr3 : index
@@ -863,6 +919,7 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
             scf.yield %zero : index
           }
           %src3 = index.assume %src3_raw [ge(%src3_raw, 0), lt(%src3_raw, %source_rows)] : index
+          %src3_ws = index.assume %src3 [lt(%src3, %source_rows)] : index
           %use_masks = index.cmp ule, %blocks, %stage_step : index
           %c0, %c1, %c2, %c3 = scf.if %use_masks -> (f32, f32, f32, f32) {
             %mc0, %mc1, %mc2, %mc3 = template.apply<@llm.portable.experts.mxfp4_wide_dots4_masks>(%K, %N, %expert, %safe_col, %source_rows, %src0, %src1, %src2, %src3, %cell_lv0, %cell_lv1, %cell_lv2, %cell_lv3, %masks_vec, %x, %weight) : (index, index, index, index, index, index, index, index, index, i1, i1, i1, i1, vector<4xi32>, view<[%source_rows]x[%K]xf16>, buffer) -> (f32, f32, f32, f32)
@@ -876,29 +933,33 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
           scf.if %cell_lv0 {
             %sum0 = view.load %result_view[%rr0, %lane_col] : view<16x16xf32> -> f32
             %dot0 = scalar.addf %sum0, %c0 : f32
-            %inv0 = view.load %scales[%src0, %one] : view<[%source_rows]x2xf32> -> f32
-            %rest0 = scalar.mulf %dot0, %inv0 : f32
+            %dot0u = scalar.mulf %dot0, %shift_factor : f32
+            %inv0 = view.load %scales[%src0_ws, %one] : view<[%source_rows]x2xf32> -> f32
+            %rest0 = scalar.mulf %dot0u, %inv0 : f32
             view.store %rest0, %out[%out_row0, %out_col_rs] : f32, view<[%G]x[%N]xf32>
           }
           scf.if %cell_lv1 {
             %sum1 = view.load %result_view[%rr1, %lane_col] : view<16x16xf32> -> f32
             %dot1 = scalar.addf %sum1, %c1 : f32
-            %inv1 = view.load %scales[%src1, %one] : view<[%source_rows]x2xf32> -> f32
-            %rest1 = scalar.mulf %dot1, %inv1 : f32
+            %dot1u = scalar.mulf %dot1, %shift_factor : f32
+            %inv1 = view.load %scales[%src1_ws, %one] : view<[%source_rows]x2xf32> -> f32
+            %rest1 = scalar.mulf %dot1u, %inv1 : f32
             view.store %rest1, %out[%out_row1, %out_col_rs] : f32, view<[%G]x[%N]xf32>
           }
           scf.if %cell_lv2 {
             %sum2 = view.load %result_view[%rr2, %lane_col] : view<16x16xf32> -> f32
             %dot2 = scalar.addf %sum2, %c2 : f32
-            %inv2 = view.load %scales[%src2, %one] : view<[%source_rows]x2xf32> -> f32
-            %rest2 = scalar.mulf %dot2, %inv2 : f32
+            %dot2u = scalar.mulf %dot2, %shift_factor : f32
+            %inv2 = view.load %scales[%src2_ws, %one] : view<[%source_rows]x2xf32> -> f32
+            %rest2 = scalar.mulf %dot2u, %inv2 : f32
             view.store %rest2, %out[%out_row2, %out_col_rs] : f32, view<[%G]x[%N]xf32>
           }
           scf.if %cell_lv3 {
             %sum3 = view.load %result_view[%rr3, %lane_col] : view<16x16xf32> -> f32
             %dot3 = scalar.addf %sum3, %c3 : f32
-            %inv3 = view.load %scales[%src3, %one] : view<[%source_rows]x2xf32> -> f32
-            %rest3 = scalar.mulf %dot3, %inv3 : f32
+            %dot3u = scalar.mulf %dot3, %shift_factor : f32
+            %inv3 = view.load %scales[%src3_ws, %one] : view<[%source_rows]x2xf32> -> f32
+            %rest3 = scalar.mulf %dot3u, %inv3 : f32
             view.store %rest3, %out[%out_row3, %out_col_rs] : f32, view<[%G]x[%N]xf32>
           }
         } else {
@@ -922,7 +983,8 @@ template.def<@llm.portable.experts.grouped_linear_wave64_body> device @llm_porta
               %cell_src_safe = index.assume %cell_src [lt(%cell_src, %source_rows)] : index
               %inverse = view.load %scales[%cell_src_safe, %one] : view<[%source_rows]x2xf32> -> f32
               %sum_value = view.load %result_view[%r, %c] : view<16x16xf32> -> f32
-              %restored0 = scalar.mulf %sum_value, %inverse : f32
+              %unscaled_sum = scalar.mulf %sum_value, %shift_factor : f32
+              %restored0 = scalar.mulf %unscaled_sum, %inverse : f32
               view.store %restored0, %out[%out_row, %out_col_safe] : f32, view<[%G]x[%N]xf32>
             }
           }

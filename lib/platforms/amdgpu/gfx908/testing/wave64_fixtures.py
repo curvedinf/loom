@@ -1878,6 +1878,66 @@ def optimized_grouped_checks(prep):
         schedule=sparse_schedule,
     )
 
+    def realistic_schedule(e, col, b):
+        # Mirrors the observed ep4r47c up-projection E8M0 distribution:
+        # dense low-scale outlier columns (span <= 2), boundary columns that
+        # mix 113 with normal 114/115, ordinary normal columns, and sparse
+        # out-of-window blocks that must still replay.  Categories interleave
+        # within each 16-column MFMA cohort so the epilogue handles shifted and
+        # replayed columns in the same wave.
+        if (col & 3) == 0:
+            return 63 + ((e + col + b) % 3)
+        if (col & 3) == 1:
+            return 113 + ((e + col + b) % 3)
+        if (col & 3) == 2:
+            return 119 + ((e + col + b) % 3)
+        if b == ((col + 1) % 10):
+            return 100
+        if b == ((col + 4) % 10):
+            return 150
+        return 127
+
+    K, N, X, G, T, M = 320, 64, 8, 128, 4, 17
+    case(
+        "gfx908.mxfp4_rows16_realistic_up",
+        G,
+        M,
+        T,
+        X,
+        K,
+        N,
+        5,
+        [2, 6],
+        [
+            (r, (r * 3 + 5) % (M * T))
+            for r in (0, 1, 16, 17, 18, 32, 33, 34, 48, 49, 64, 65, 80, 81)
+        ],
+        [[((k * 7 + r * 5 + 1) % 19 - 9) / 8.0 for k in range(K)] for r in range(M)],
+        [[1.0, (0.5, 1.0, 2.0)[r % 3]] for r in range(M)],
+        schedule=realistic_schedule,
+    )
+    K, N, X, G, T, M = 320, 64, 8, 128, 5, 18
+    case(
+        "gfx908.mxfp4_rows16_realistic_down",
+        G,
+        M,
+        T,
+        X,
+        K,
+        N,
+        0,
+        [4, 7],
+        [
+            (r, (r * 7 + 1) % (M * T))
+            for r in (0, 1, 2, 16, 17, 18, 32, 33, 48, 49, 64, 65, 80, 96)
+        ],
+        [[((k * 11 + r * 3 + 2) % 23 - 11) / 8.0 for k in range(K)] for r in range(G)],
+        [[1.0, (0.25, 0.5, 1.0, 2.0, 4.0)[r % 5]] for r in range(G)],
+        clip=True,
+        occupied=64,
+        schedule=realistic_schedule,
+    )
+
     def wide_scan_schedule(e, col, b):
         return 150 if b in (0, 1, 64, 128) else 127
 
