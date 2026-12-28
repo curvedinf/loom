@@ -1463,7 +1463,10 @@ def optimized_grouped_checks(prep):
             values.append(per_expert)
         return bytes(raw), values
 
-    lines = []
+    lines = [
+        "kernel.decl @llm.experts.prepare_relu2_half_large(%M: index, %R: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>) launch(%M_arg: index, %R_arg: index, %K: index, %T: index, %count: buffer, %map: buffer, %input: buffer, %scales: buffer, %output: buffer)\n",
+        "template.decl @llm.ffn.latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>)\n",
+    ]
 
     def case(
         name,
@@ -1633,6 +1636,222 @@ def optimized_grouped_checks(prep):
         [[((k * 7 + r * 5 + 1) % 19 - 9) / 8.0 for k in range(K)] for r in range(M)],
         [[1.0, (0.5, 1.0, 2.0)[r % 3]] for r in range(M)],
         extreme=True,
+    )
+
+    def relu2_golden(value):
+        scaled = f32(f32(value) * 0.0625)
+        bounded = f32(f32(math.tanh(scaled)) * 16.0)
+        bits = struct.unpack("<I", struct.pack("<f", bounded))[0]
+        high = (bits >> 16) & 0xFFFF
+        tie = high & 1
+        rounded = (bits + 0x7FFF + tie) & 0xFFFFFFFF
+        finite = rounded >> 16
+        absolute = bits & 0x7FFFFFFF
+        nan = absolute > 0x7F800000
+        packed = (high | 64) & 0xFFFF if nan else finite
+        restored = struct.unpack("<f", struct.pack("<I", (packed << 16) & 0xFFFFFFFF))[
+            0
+        ]
+        positive = max(f32(restored), 0.0)
+        return f32(positive * positive)
+
+    def scaled_f16_factors_golden(maximum):
+        bits = struct.unpack("<I", struct.pack("<f", f32(maximum)))[0]
+        biased = (bits >> 23) & 255
+        unbiased = biased - 127
+        raw = unbiased - 13
+        exponent = min(max(raw, 0), 100)
+        scale = struct.unpack("<f", struct.pack("<I", (127 - exponent) << 23))[0]
+        inverse = struct.unpack("<f", struct.pack("<I", (127 + exponent) << 23))[0]
+        return scale, inverse
+
+    def prep_direct_scenario(
+        name, G_, F_, M_, T_, occupied_, row_map_, input_values, exact
+    ):
+        # input_values has the full row-major [G_ x F_] f32 values.
+        active_ = M_ * T_
+        output_values = []
+        factor_values = []
+        for row in range(G_):
+            if row >= occupied_:
+                output_values.extend([-777.0] * F_)
+                factor_values.extend([-55.0, -55.0])
+            elif row_map_[row] >= 0 and row_map_[row] < active_:
+                activated = []
+                for col in range(F_):
+                    v = input_values[row * F_ + col]
+                    activated.append(
+                        256.0
+                        if exact and v in (1000.0, 3.0e38)
+                        else (0.0 if exact else relu2_golden(v))
+                    )
+                maximum = max(activated) if activated else 0.0
+                scale, inverse = scaled_f16_factors_golden(maximum)
+                for value in activated:
+                    scaled = f32(f32(value) * f32(scale))
+                    output_values.append(
+                        struct.unpack("<e", struct.pack("<e", scaled))[0]
+                    )
+                factor_values.extend([scale, inverse])
+            else:
+                output_values.extend([0.0] * F_)
+                factor_values.extend([1.0, 1.0])
+        command = f"""  %M = index.constant {M_} : index
+  %G = index.constant {G_} : index
+  %F = index.constant {F_} : index
+  %T = index.constant {T_} : index
+  %zero = index.constant 0 : index
+  %yes = scalar.constant true : i1
+  %origin = index.constant 0 : offset
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %occupied_view = buffer.view %occupied[%origin] : buffer -> view<1xi32>
+  kernel.launch @llm.experts.prepare_relu2_half_large[%M, %G, %zero, %count_view, %yes, %occupied_view](%M, %G, %F, %T, %count_view, %map, %input, %scales, %output) : [index, index, index, view<3xi32>, i1, view<1xi32>](index, index, index, index, view<3xi32>, buffer, buffer, buffer, buffer)
+"""
+        buffers = [
+            ("count", "i32", 3, -99),
+            ("occupied", "i32", 1, -99),
+            ("map", "i32", G_, -99),
+            ("input", "f32", G_ * F_, -777.0),
+            ("scales", "f32", G_ * 2, -55.0),
+            ("output", "f16", G_ * F_, -777.0),
+        ]
+        inputs = {
+            "count": prep.bytes_of([M_, 0, 0], "i"),
+            "occupied": prep.bytes_of([occupied_], "i"),
+            "map": prep.bytes_of(row_map_, "i"),
+            "input": prep.bytes_of(input_values, "f"),
+        }
+        outputs = {
+            "scales": prep.bytes_of(factor_values, "f"),
+            "output": prep.bytes_of(output_values, "e"),
+        }
+        lines.append(
+            prep.scenario(
+                name,
+                buffers,
+                inputs,
+                outputs,
+                command,
+                approximate=() if exact else ("output",),
+                tolerances={"output": (0.05, 0.01)},
+            )
+        )
+
+    G_r, F_r, M_r, T_r, occ_r = 192, 320, 17, 10, 128
+    active_r = M_r * T_r
+    map_exact = [-1] * G_r
+    live_exact = [0, 1, 2, 3, 15, 16, 17, 31, 63, 64, 65, 66, 126, 127]
+    for idx, row in enumerate(live_exact):
+        map_exact[row] = (idx * 13) % active_r
+    map_exact[0] = 0
+    map_exact[127] = active_r - 1
+    map_exact[4] = -1
+    map_exact[5] = active_r
+    map_exact[6] = active_r + 1
+    map_exact[7] = -2
+    for row in range(occ_r, G_r):
+        map_exact[row] = 0 if row % 2 == 0 else active_r - 1
+    exact_pattern = [1000.0, -1000.0, 3.0e38, -3.0e38, 0.0, -1.0, 1.0e-38, -1.0e-38]
+    all_negative = [0.0, -1000.0, -3.0e38, -1.0, -1.0e-38, 0.0, -2.0, 0.0]
+    input_exact = [-777.0] * (G_r * F_r)
+    for row in live_exact:
+        pat = all_negative if row == 127 else exact_pattern
+        for col in range(F_r):
+            input_exact[row * F_r + col] = pat[col % len(pat)]
+    prep_direct_scenario(
+        "gfx908.mxfp4_relu2_prepare_exact",
+        G_r,
+        F_r,
+        M_r,
+        T_r,
+        occ_r,
+        map_exact,
+        input_exact,
+        True,
+    )
+
+    map_mixed = [-1] * G_r
+    live_mixed = [0, 1, 2, 17, 63, 64, 65, 126, 127]
+    for idx, row in enumerate(live_mixed):
+        map_mixed[row] = (idx * 19) % active_r
+    map_mixed[3] = -1
+    map_mixed[4] = active_r
+    map_mixed[5] = active_r + 3
+    for row in range(occ_r, G_r):
+        map_mixed[row] = active_r - 1 if row % 2 else 0
+    input_mixed = [-777.0] * (G_r * F_r)
+    for row in live_mixed:
+        for col in range(F_r):
+            input_mixed[row * F_r + col] = ((row * 7 + col * 5) % 97 - 31) / 8.0
+    prep_direct_scenario(
+        "gfx908.mxfp4_relu2_prepare_mixed",
+        G_r,
+        F_r,
+        M_r,
+        T_r,
+        occ_r,
+        map_mixed,
+        input_mixed,
+        False,
+    )
+
+    # Provider-level witness: the grouped MXFP4 ReLU2 path must select the
+    # fused prepare kernel and produce the exact saturated value for active
+    # tokens while emitting zero for inactive tokens.
+    C_p, D_p, F_p, X_p, T_p = 17, 256, 256, 16, 10
+    block = bytes([127]) + bytes([0x11]) * 16
+    bank_bytes = block * (X_p * F_p * (D_p // 32))
+    up_p = bank_bytes
+    down_p = bank_bytes
+    UB_p = len(up_p)
+    DB_p = len(down_p)
+    provider_command = f"""  %C = index.constant {C_p} : index
+  %D = index.constant {D_p} : index
+  %F = index.constant {F_p} : index
+  %X = index.constant {X_p} : index
+  %E = index.constant 0 : index
+  %T = index.constant {T_p} : index
+  %tag = index.constant 39 : index
+  %UB = index.constant {UB_p} : index
+  %DB = index.constant {DB_p} : index
+  %origin = index.constant 0 : offset
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %input_view = buffer.view %input[%origin] : buffer -> view<{C_p}x{D_p}xf32>
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<{C_p}x{T_p}xi32>
+  %weights_view = buffer.view %weights[%origin] : buffer -> view<{C_p}x{T_p}xf32>
+  %up_view = buffer.view %up[%origin] : buffer -> view<{UB_p}xi8>
+  %down_view = buffer.view %down[%origin] : buffer -> view<{DB_p}xi8>
+  %output_view = buffer.view %output[%origin] : buffer -> view<{C_p}x{D_p}xf32>
+  template.apply<@llm.ffn.latent_relu2_selected>(%C, %D, %F, %X, %E, %T, %tag, %tag, %UB, %DB, %count_view, %input_view, %ids_view, %weights_view, %up_view, %down_view, %output_view) : (index, index, index, index, index, index, index, index, index, index, view<3xi32>, view<{C_p}x{D_p}xf32>, view<{C_p}x{T_p}xi32>, view<{C_p}x{T_p}xf32>, view<{UB_p}xi8>, view<{DB_p}xi8>, view<{C_p}x{D_p}xf32>)
+"""
+    provider_buffers = [
+        ("count", "i32", 3, -99),
+        ("input", "f32", C_p * D_p, -777.0),
+        ("ids", "i32", C_p * T_p, -99),
+        ("weights", "f32", C_p * T_p, -777.0),
+        ("up", "i8", UB_p, 99),
+        ("down", "i8", DB_p, 99),
+        ("output", "f32", C_p * D_p, -9.0),
+    ]
+    provider_inputs = {
+        "count": prep.bytes_of([15, 0, 0], "i"),
+        "input": prep.bytes_of([1.0] * (C_p * D_p), "f"),
+        "ids": prep.bytes_of(list(range(T_p)) * C_p, "i"),
+        "weights": prep.bytes_of(([1.0] + [0.0] * (T_p - 1)) * C_p, "f"),
+        "up": up_p,
+        "down": down_p,
+    }
+    provider_outputs = {
+        "output": prep.bytes_of([32768.0] * (15 * D_p) + [0.0] * (2 * D_p), "f"),
+    }
+    lines.append(
+        prep.scenario(
+            "gfx908.mxfp4_relu2_provider",
+            provider_buffers,
+            provider_inputs,
+            provider_outputs,
+            provider_command,
+        )
     )
     return "".join(lines)
 

@@ -1,0 +1,167 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+// Fused gfx908 grouped-MXFP4 ReLU² activation and scaled-F16 preparation.
+// Replaces the separate relu2_rows pass and grouped prepare_half pass while
+// keeping the portable row max-scaling policy and ReLU² conversion exact.
+
+target.decl @llm.platform.target.wave64
+
+func.decl pure @llm.experts.relu2_bf16(%value: f32) -> (f32)
+
+func.decl @llm.projection.scaled_f16_factors(%maximum: f32) -> (f32, f32)
+
+func.decl @llm.experts.group_active_assignments_for(%tokens: index, %fanout: index, %count: buffer) -> (index)
+
+func.decl pure @llm.experts.grouped_dispatch_rows(%capacity: index, %used: i32) -> (index)
+
+func.decl pure @llm.experts.selected_launch_count(%groups: index, %M: index, %minimum: index, %large: i1, %active: i32) -> (index)
+
+template.decl @llm.ffn.grouped_generic.relu2_products(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer)
+
+template.decl @llm.ffn.grouped_generic.launch_large(%G: index, %M: index, %K: index, %N: index, %X: index, %T: index, %Q: index, %R: index, %GB: index, %UB: index, %tag: index, %up_tag: index, %kind: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>, %tiles: view<[%Q]xi32>, %map: view<[%G]xi32>, %input: view<[%R]x[%K]xf16>, %factors: view<[%R]x2xf32>, %gate: view<[%GB]xi8>, %up: view<[%UB]xi8>, %output: view<[%G]x[%N]xf32>, %activation_limit: f32)
+
+template.decl @llm.ffn.grouped_generic.occupied_grid(%C: index, %D: index, %F: index, %X: index, %T: index, %gt: index, %ut: index, %dt: index) -> (i1)
+
+template.decl @llm.ffn.grouped_generic.experts_domain(%X: index)
+
+template.decl @llm.ffn.grouped_generic.fanout_domain(%T: index)
+
+template.decl @llm.ffn.grouped_generic.row_bytes(%tag: index, %width: index) -> (offset)
+
+template.decl @llm.ffn.grouped_generic.extent(%bytes: index, %expected: offset)
+
+template.decl @llm.ffn.grouped_half.workspace(%M: index, %X: index, %T: index, %K: index, %N: index) -> (index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+kernel.decl @llm.experts.group64_counts_filtered(%M: index, %X$202: index, %minimum: index, %selection_count: view<3xi32>) launch(%M_arg: index, %X$207: index, %T: index, %expert_base: index, %count: buffer, %ids: buffer, %counts: buffer)
+
+kernel.decl @llm.experts.group64_offsets_large(%M: index, %G: index, %minimum: index, %selection_count: view<3xi32>) launch(%M_arg: index, %G_arg: index, %X: index, %T: index, %counts: buffer, %offsets: buffer, %inverse: buffer, %forward: buffer, %tiles: buffer, %occupied: buffer)
+
+kernel.decl @llm.experts.group64_pack_filtered(%M: index, %G: index, %X$208: index, %minimum: index, %selection_count: view<3xi32>) launch(%M_arg: index, %G_arg: index, %X$209: index, %T: index, %expert_base: index, %count: buffer, %ids: buffer, %counts: buffer, %offsets: buffer, %inverse: buffer, %forward: buffer, %tiles: buffer)
+
+kernel.decl @llm.experts.prepare_half_large(%M: index, %R: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>) launch(%M_arg: index, %R_arg: index, %K: index, %T: index, %grouped: i1, %count: buffer, %map: buffer, %input: buffer, %scales: buffer, %output: buffer)
+
+// One workgroup owns one grouped row. Live rows apply relu2_bf16 to the
+// activated F32 row, reduce the row maximum, derive the portable F16 factors,
+// and write the scaled F16 row. Two passes over live rows avoid an F32
+// intermediate; dead dispatched rows skip activation and write zero F16 with
+// unit factors. Rows outside the clipped dispatch prefix are untouched.
+kernel.def target(@llm.platform.target.wave64) @llm.experts.prepare_relu2_half_large(%M: index, %R: index, %minimum: index, %selection_count: view<3xi32>, %clip: i1, %occupied: view<1xi32>) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %selection_large = scalar.constant true : i1
+  %selection_active = view.load %selection_count[0] : view<3xi32> -> i32
+  %selected_x = func.call pure @llm.experts.selected_launch_count(%R, %M, %minimum, %selection_large, %selection_active) : (index, index, index, i1, i32) -> (index)
+  %zero = index.constant 0 : index
+  %selected_path = index.cmp ne, %selected_x, %zero : index
+  %read_occupied = scalar.andi %clip, %selected_path : i1
+  %used = scf.if %read_occupied -> (i32) {
+    %loaded = view.load %occupied[0] : view<1xi32> -> i32
+    scf.yield %loaded : i32
+  } else {
+    %full_capacity = scalar.constant -1 : i32
+    scf.yield %full_capacity : i32
+  }
+  %rows = func.call pure @llm.experts.grouped_dispatch_rows(%R, %used) : (index, i32) -> (index)
+  %dispatched = scf.select %selected_path, %rows, %zero : index
+  %bounded_x = index.assume %dispatched [range(%dispatched, 0, 65535)] : index
+  kernel.launch.config workgroups(%bounded_x, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%M_arg: index, %R_arg: index, %K: index, %T: index, %count: buffer, %map: buffer, %input: buffer, %scales: buffer, %output: buffer) {
+  %M = index.assume %M_arg [range(%M_arg, 1, 512)] : index
+  %R = index.assume %R_arg [range(%R_arg, 1, 37376)] : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [lt(%row0, %R)] : index
+  %tid0 = kernel.workitem.id<x> : index
+  %tid = index.assume %tid0 [range(%tid0, 0, 255)] : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %step = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %zero32 = scalar.constant 0 : i32
+  %zero_f32 = scalar.constant 0.0 : f32
+  %zero_f16 = scalar.constant 0.0 : f16
+  %one_f32 = scalar.constant 1.0 : f32
+  %active = func.call @llm.experts.group_active_assignments_for(%M, %T, %count) : (index, index, buffer) -> (index)
+  %inverse = buffer.view %map[%origin] : buffer -> view<[%R]xi32>
+  %a32 = view.load %inverse[%row] : view<[%R]xi32> -> i32
+  %nonnegative = scalar.cmpi sge, %a32, %zero32 : i32
+  %a = index.cast %a32 : i32 to index
+  %in_active = index.cmp ult, %a, %active : index
+  %live = scalar.andi %nonnegative, %in_active : i1
+  %source = buffer.view %input[%origin] : buffer -> view<[%R]x[%K]xf32>
+  %destination = buffer.view %output[%origin] : buffer -> view<[%R]x[%K]xf16>
+  %metadata = buffer.view %scales[%origin] : buffer -> view<[%R]x2xf32>
+  scf.if %live {
+    %local = scf.for %column = [%tid to %K step %step](%maximum = %zero_f32 : f32) -> (f32) {
+      %c = index.assume %column [lt(%column, %K)] : index
+      %value = view.load %source[%row, %c] : view<[%R]x[%K]xf32> -> f32
+      %activated = func.call pure @llm.experts.relu2_bf16(%value) : (f32) -> (f32)
+      %magnitude = scalar.absf %activated : f32
+      %next = scalar.maxnumf %maximum, %magnitude : f32
+      scf.yield %next : f32
+    }
+    %maximum = kernel.workgroup.reduce<maxnumf> %local : f32
+    %scale, %inverse_scale = func.call @llm.projection.scaled_f16_factors(%maximum) : (f32) -> (f32, f32)
+    scf.for %column = [%tid to %K step %step] {
+      %c = index.assume %column [lt(%column, %K)] : index
+      %value = view.load %source[%row, %c] : view<[%R]x[%K]xf32> -> f32
+      %activated = func.call pure @llm.experts.relu2_bf16(%value) : (f32) -> (f32)
+      %scaled = scalar.mulf %activated, %scale : f32
+      %half = scalar.fptrunc %scaled : f32 to f16
+      view.store %half, %destination[%row, %c] : f16, view<[%R]x[%K]xf16>
+    }
+    %writer = index.cmp eq, %tid, %zero : index
+    scf.if %writer {
+      view.store %scale, %metadata[%row, %zero] : f32, view<[%R]x2xf32>
+      view.store %inverse_scale, %metadata[%row, %one] : f32, view<[%R]x2xf32>
+    }
+  } else {
+    scf.for %column = [%tid to %K step %step] {
+      %c = index.assume %column [lt(%column, %K)] : index
+      view.store %zero_f16, %destination[%row, %c] : f16, view<[%R]x[%K]xf16>
+    }
+    %writer = index.cmp eq, %tid, %zero : index
+    scf.if %writer {
+      view.store %one_f32, %metadata[%row, %zero] : f32, view<[%R]x2xf32>
+      view.store %one_f32, %metadata[%row, %one] : f32, view<[%R]x2xf32>
+    }
+  }
+  kernel.return
+}
+
+template.def<@llm.ffn.grouped_generic.relu2_products> priority(10) @llm_gfx908_grouped_mxfp4_relu2_products(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %minimum: index, %count: view<3xi32>, %ids: view<[%C]x[%T]xi32>, %input: view<[%C]x[%D]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>) -> (index, buffer, buffer) where [eq(%expert_offset, 0), eq(%up_tag, 39), eq(%down_tag, 39), range(%C, 1, 512), range(%D, 256, 8192), multiple_of(%D, 64), range(%F, 256, 8192), multiple_of(%F, 64), range(%X, 16, 512), range(%T, 1, 10)] {
+  template.apply<@llm.ffn.grouped_generic.experts_domain>(%X) : (index)
+  template.apply<@llm.ffn.grouped_generic.fanout_domain>(%T) : (index)
+  %up_row = template.apply<@llm.ffn.grouped_generic.row_bytes>(%up_tag, %D) : (index, index) -> (offset)
+  %down_row = template.apply<@llm.ffn.grouped_generic.row_bytes>(%down_tag, %F) : (index, index) -> (offset)
+  %up_rows = index.mul %X, %F : index
+  %down_rows = index.mul %X, %D : index
+  %up_extent = index.scale %up_rows, %up_row : index, offset -> offset
+  %down_extent = index.scale %down_rows, %down_row : index, offset -> offset
+  template.apply<@llm.ffn.grouped_generic.extent>(%UB, %up_extent) : (index, offset)
+  template.apply<@llm.ffn.grouped_generic.extent>(%DB, %down_extent) : (index, offset)
+  %origin = index.constant 0 : offset
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %relu2 = index.constant 5 : index
+  %plain = index.constant 0 : index
+  %no_limit = scalar.constant 0.0 : f32
+  %G, %Q, %counts, %offsets, %inverse, %forward, %tiles, %occupied, %token_half, %token_factors, %activated, %down_half, %down_factors, %down_products = template.apply<@llm.ffn.grouped_half.workspace>(%C, %X, %T, %D, %F) : (index, index, index, index, index) -> (index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @llm.experts.group64_counts_filtered[%C, %X, %minimum, %count](%C, %X, %T, %expert_offset, %count, %ids, %counts) : [index, index, index, view<3xi32>](index, index, index, index, view<3xi32>, view<[%C]x[%T]xi32>, buffer)
+  kernel.launch @llm.experts.group64_offsets_large[%C, %G, %minimum, %count](%C, %G, %X, %T, %counts, %offsets, %inverse, %forward, %tiles, %occupied) : [index, index, index, view<3xi32>](index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @llm.experts.group64_pack_filtered[%C, %G, %X, %minimum, %count](%C, %G, %X, %T, %expert_offset, %count, %ids, %counts, %offsets, %inverse, %forward, %tiles) : [index, index, index, index, view<3xi32>](index, index, index, index, index, view<3xi32>, view<[%C]x[%T]xi32>, buffer, buffer, buffer, buffer, buffer)
+  %occupied_view = buffer.view %occupied[%origin] : buffer -> view<1xi32>
+  %clip = template.apply<@llm.ffn.grouped_generic.occupied_grid>(%C, %D, %F, %X, %T, %up_tag, %up_tag, %down_tag) : (index, index, index, index, index, index, index, index) -> (i1)
+  kernel.launch @llm.experts.prepare_half_large[%C, %C, %minimum, %count, %no, %occupied_view](%C, %C, %D, %T, %no, %count, %count, %input, %token_factors, %token_half) : [index, index, index, view<3xi32>, i1, view<1xi32>](index, index, index, index, i1, view<3xi32>, view<3xi32>, view<[%C]x[%D]xf32>, buffer, buffer)
+  %tile_view = buffer.view %tiles[%origin] : buffer -> view<[%Q]xi32>
+  %map_view = buffer.view %inverse[%origin] : buffer -> view<[%G]xi32>
+  %token_view = buffer.view %token_half[%origin] : buffer -> view<[%C]x[%D]xf16>
+  %token_factor_view = buffer.view %token_factors[%origin] : buffer -> view<[%C]x2xf32>
+  %activated_view = buffer.view %activated[%origin] : buffer -> view<[%G]x[%F]xf32>
+  template.apply<@llm.ffn.grouped_generic.launch_large>(%G, %C, %D, %F, %X, %T, %Q, %C, %UB, %UB, %up_tag, %up_tag, %relu2, %minimum, %count, %clip, %occupied_view, %tile_view, %map_view, %token_view, %token_factor_view, %up, %up, %activated_view, %no_limit) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, view<3xi32>, i1, view<1xi32>, view<[%Q]xi32>, view<[%G]xi32>, view<[%C]x[%D]xf16>, view<[%C]x2xf32>, view<[%UB]xi8>, view<[%UB]xi8>, view<[%G]x[%F]xf32>, f32)
+  kernel.launch @llm.experts.prepare_relu2_half_large[%C, %G, %minimum, %count, %clip, %occupied_view](%C, %G, %F, %T, %count, %inverse, %activated, %down_factors, %down_half) : [index, index, index, view<3xi32>, i1, view<1xi32>](index, index, index, index, view<3xi32>, buffer, buffer, buffer, buffer)
+  %down_input_view = buffer.view %down_half[%origin] : buffer -> view<[%G]x[%F]xf16>
+  %down_factor_view = buffer.view %down_factors[%origin] : buffer -> view<[%G]x2xf32>
+  %down_output_view = buffer.view %down_products[%origin] : buffer -> view<[%G]x[%D]xf32>
+  template.apply<@llm.ffn.grouped_generic.launch_large>(%G, %C, %F, %D, %X, %T, %Q, %G, %DB, %DB, %down_tag, %down_tag, %plain, %minimum, %count, %clip, %occupied_view, %tile_view, %map_view, %down_input_view, %down_factor_view, %down, %down, %down_output_view, %no_limit) : (index, index, index, index, index, index, index, index, index, index, index, index, index, index, view<3xi32>, i1, view<1xi32>, view<[%Q]xi32>, view<[%G]xi32>, view<[%G]x[%F]xf16>, view<[%G]x2xf32>, view<[%DB]xi8>, view<[%DB]xi8>, view<[%G]x[%D]xf32>, f32)
+  template.return %G, %forward, %down_products : index, buffer, buffer
+}

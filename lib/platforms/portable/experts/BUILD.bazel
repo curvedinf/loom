@@ -12,6 +12,7 @@ exports_files([
     "mma.loom",
     "mma_body.loom",
     "mma_wave64.loom",
+    "relu2_wave64.loom",
     "router.loom",
     "situ_decode.loom",
     "targets_amdgpu.loom",
@@ -55,5 +56,6 @@ loom_merge(
         ":implementation",
         "mma_body.loom",
         "mma_wave64.loom",
+        "relu2_wave64.loom",
     ],
 )
