@@ -57,10 +57,10 @@ filegroup(
         "codecs.loom",
         "gated_ffn.loom",
         "lowbit_decode.loom",
-        ":lowbit_tables",
-        "rows.loom",
         "narrow_rows.loom",
+        "rows.loom",
         ":codebooks",
+        ":lowbit_tables",
     ],
     visibility = ["//lib/platforms/portable:__pkg__"],
 )
@@ -75,8 +75,8 @@ genrule(
     outs = ["codec_checks.loom"],
     cmd = "$(LOOM_PORT_PYTHON) $(location codec_fixtures.py) $@ $(locations //lib/programs/projection/testing/matrix:scenario_helpers)",
     visibility = [
-        "//lib/platforms/portable/testing:__pkg__",
         "//lib/platforms/amdgpu/gfx908/testing:__pkg__",
+        "//lib/platforms/portable/testing:__pkg__",
     ],
 )
 
@@ -91,8 +91,8 @@ exports_files(
         "wide_head.loom",
     ],
     visibility = [
-        "//lib/platforms/portable/testing:__pkg__",
         "//lib/platforms/amdgpu/gfx908/testing:__pkg__",
+        "//lib/platforms/portable/testing:__pkg__",
     ],
 )
 

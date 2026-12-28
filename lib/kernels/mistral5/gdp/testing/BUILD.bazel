@@ -164,8 +164,8 @@ loom_merge(
     testonly = True,
     srcs = [
         ":chunk_scenarios",
-        "//lib/programs/mistral5:gdp_sources",
         "//lib/platforms/amdgpu/gfx908:targets_gfx908",
+        "//lib/programs/mistral5:gdp_sources",
     ],
     output_format = "text",
 )
@@ -185,10 +185,10 @@ py_test(
         "amdgpu:gfx908",
     ],
     data = [
-        "@hrx_system//loom/src/loom/tools/loom-test",
         ":chunk_checks",
-        ":chunk_scenarios",
         ":chunk_scenario_data",
+        ":chunk_scenarios",
+        "@hrx_system//loom/src/loom/tools/loom-test",
     ],
     main = "chunk_test.py",
     tags = [
