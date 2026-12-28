@@ -1,6 +1,28 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+target.decl @llm.platform.target.wave32
+
+amdgpu.target<gfx908> @llm.mistral5.gdp.chunk_gfx908
+
+// Compile-time target check: resolves to true only for the gfx908 target.
+template.decl pure @llm.mistral5.gdp.chunk_target_active() -> (i1)
+
+template.def<@llm.mistral5.gdp.chunk_target_active> target(@llm.mistral5.gdp.chunk_gfx908) priority(10) @llm_mistral5_gdp_chunk_target_yes() -> (i1) {
+  %yes = scalar.constant true : i1
+  template.return %yes : i1
+}
+
+template.def<@llm.mistral5.gdp.chunk_target_active> priority(1) @llm_mistral5_gdp_chunk_target_no() -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+func.def pure inline target(@llm.platform.target.wave32) @llm.mistral5.gdp.chunk_target_ok() -> (i1) {
+  %active = template.apply<@llm.mistral5.gdp.chunk_target_active>() pure : () -> (i1)
+  func.return %active : i1
+}
+
 kernel.decl @llm.mistral5.gdp.convolution(%channels: index, %spans: index) launch(%tokens: index, %columns: index, %layer: offset, %weight_origin: offset, %weight_channels: index, %full_group: index, %local_group: index, %head_base: index, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer)
 
 kernel.decl @llm.mistral5.gdp.convolution_tiled(%channels: index, %spans: index, %tokens$14: index) launch(%tokens$15: index, %columns: index, %layer: offset, %weight_origin: offset, %weight_channels: index, %full_group: index, %local_group: index, %head_base: index, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer)
@@ -9,9 +31,40 @@ kernel.decl @llm.mistral5.gdp.recurrent(%heads: index, %vd: index, %spans: index
 
 kernel.decl @llm.mistral5.gdp.recurrent_register(%heads: index, %vd: index, %spans: index) launch(%tokens: index, %state_heads: index, %kd: index, %value_width: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer)
 
+kernel.decl @llm.mistral5.gdp.recurrent_chunk(%heads: index, %vd: index, %spans: index) launch(%tokens: index, %state_heads: index, %kd: index, %value_width: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer)
+
 kernel.decl @llm.mistral5.gdp.decay(%tokens_grid: index, %heads_grid: index) launch(%tokens: index, %heads: index, %baked_decay: i1, %count: buffer, %decays: buffer, %a: buffer, %bias: buffer, %output: buffer)
 
 kernel.decl @llm.mistral5.gdp.output(%tokens: index, %heads: index) launch(%rows: index, %groups: index, %vd: index, %epsilon: f32, %count: buffer, %input: buffer, %gate: buffer, %norm: buffer, %output: buffer)
+
+// Chunked gated-delta recurrence for long prefills, selected by span and shape.
+// The gfx908 target check resolves through the target-attributed helper above;
+// every other target and every short/decode span keeps the serial kernel.
+template.decl @llm.mistral5.gdp.recurrent_launch(%chunk_target: i1, %span: index, %spans: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer)
+
+template.def<@llm.mistral5.gdp.recurrent_launch> priority(10) @llm_mistral5_gdp_recurrent_chunked(%chunk_target: i1, %span: index, %spans: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer) where [eq(%chunk_target, 1), ge(%span, 64), range(%kd, 32, 128), multiple_of(%kd, 32), range(%vd, 16, 1048576), multiple_of(%vd, 16), range(%updates, 1, 3)] {
+  kernel.launch @llm.mistral5.gdp.recurrent_chunk[%heads, %vd, %spans](%span, %heads, %kd, %vd, %updates, %layer, %epoch, %rows, %query, %key, %value, %decays, %betas, %state, %output) : [index, index, index](index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.def<@llm.mistral5.gdp.recurrent_launch> priority(1) @llm_mistral5_gdp_recurrent_serial(%chunk_target: i1, %span: index, %spans: index, %heads: index, %kd: index, %vd: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer) {
+  %register_min = index.constant 32 : index
+  %register_max = index.constant 128 : index
+  %register_tile = index.constant 4 : index
+  %empty = index.constant 0 : index
+  %enough_keys = index.cmp uge, %kd, %register_min : index
+  %fits_wave = index.cmp ule, %kd, %register_max : index
+  %tail = index.rem %kd, %register_tile : index
+  %aligned = index.cmp eq, %tail, %empty : index
+  %in_range = scalar.andi %enough_keys, %fits_wave : i1
+  %use_registers = scalar.andi %in_range, %aligned : i1
+  scf.if %use_registers {
+    kernel.launch @llm.mistral5.gdp.recurrent_register[%heads, %vd, %spans](%span, %heads, %kd, %vd, %updates, %layer, %epoch, %rows, %query, %key, %value, %decays, %betas, %state, %output) : [index, index, index](index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @llm.mistral5.gdp.recurrent[%heads, %vd, %spans](%span, %heads, %kd, %vd, %updates, %layer, %epoch, %rows, %query, %key, %value, %decays, %betas, %state, %output) : [index, index, index](index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  template.return
+}
 
 // Per-layer state is an aligned F32 recurrent matrix followed by the three
 // BF16 convolution windows. The epoch row table selects the resident copy.
@@ -92,10 +145,42 @@ command.def @mistral5.gdp(%tokens: index, %spans: index, %heads: index, %kd: ind
     kernel.launch @llm.mistral5.gdp.convolution[%v_width, %spans](%tokens, %v_width, %v_state, %v_weight_at, %v_full_channels, %v_full_group, %out_width, %v_head_base, %epoch, %rows, %value, %v_weight, %state, %v) : [index, index](index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
   }
   kernel.launch @llm.mistral5.gdp.decay[%tokens, %heads](%tokens, %heads, %baked_decay, %epoch, %decays, %a, %bias, %retention) : [index, index](index, index, i1, buffer, buffer, buffer, buffer, buffer)
-  scf.if %use_registers {
-    kernel.launch @llm.mistral5.gdp.recurrent_register[%heads, %vd, %spans](%tokens, %heads, %kd, %vd, %updates, %r_state, %epoch, %rows, %q, %k, %v, %retention, %betas, %state, %raw) : [index, index, index](index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %chunk_target = func.call pure @llm.mistral5.gdp.chunk_target_ok() : () -> (i1)
+  %sixty_four = index.constant 64 : index
+  %thirty_two = index.constant 32 : index
+  %hundred_twenty_eight = index.constant 128 : index
+  %sixteen = index.constant 16 : index
+  %one = index.constant 1 : index
+  %three = index.constant 3 : index
+  %empty_index = index.constant 0 : index
+  %max_value_width = index.constant 1048576 : index
+  %span_ok = index.cmp uge, %tokens, %sixty_four : index
+  %kd_min = index.cmp uge, %kd, %thirty_two : index
+  %kd_max = index.cmp ule, %kd, %hundred_twenty_eight : index
+  %kd_rem = index.rem %kd, %thirty_two : index
+  %kd_multiple = index.cmp eq, %kd_rem, %empty_index : index
+  %kd_range = scalar.andi %kd_min, %kd_max : i1
+  %kd_ok = scalar.andi %kd_range, %kd_multiple : i1
+  %vd_min = index.cmp uge, %vd, %sixteen : index
+  %vd_max = index.cmp ule, %vd, %max_value_width : index
+  %vd_rem = index.rem %vd, %sixteen : index
+  %vd_multiple = index.cmp eq, %vd_rem, %empty_index : index
+  %vd_range = scalar.andi %vd_min, %vd_max : i1
+  %vd_ok = scalar.andi %vd_range, %vd_multiple : i1
+  %updates_min = index.cmp uge, %updates, %one : index
+  %updates_max = index.cmp ule, %updates, %three : index
+  %updates_ok = scalar.andi %updates_min, %updates_max : i1
+  %span_kd = scalar.andi %span_ok, %kd_ok : i1
+  %vd_updates = scalar.andi %vd_ok, %updates_ok : i1
+  %eligible = scalar.andi %span_kd, %vd_updates : i1
+  scf.if %eligible {
+    %span_a = index.assume %tokens [ge(%tokens, 64)] : index
+    %kd_a = index.assume %kd [range(%kd, 32, 128), multiple_of(%kd, 32)] : index
+    %vd_a = index.assume %vd [range(%vd, 16, 1048576), multiple_of(%vd, 16)] : index
+    %updates_a = index.assume %updates [range(%updates, 1, 3)] : index
+    template.apply<@llm.mistral5.gdp.recurrent_launch>(%chunk_target, %span_a, %spans, %heads, %kd_a, %vd_a, %updates_a, %r_state, %epoch, %rows, %q, %k, %v, %retention, %betas, %state, %raw) : (i1, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   } else {
-    kernel.launch @llm.mistral5.gdp.recurrent[%heads, %vd, %spans](%tokens, %heads, %kd, %vd, %updates, %r_state, %epoch, %rows, %q, %k, %v, %retention, %betas, %state, %raw) : [index, index, index](index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    template.apply<@llm.mistral5.gdp.recurrent_launch>(%chunk_target, %tokens, %spans, %heads, %kd, %vd, %updates, %r_state, %epoch, %rows, %q, %k, %v, %retention, %betas, %state, %raw) : (i1, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   }
   kernel.launch @llm.mistral5.gdp.output[%tokens, %heads](%tokens, %heads, %vd, %epsilon, %epoch, %raw, %gate, %norm, %output) : [index, index](index, index, index, f32, buffer, buffer, buffer, buffer, buffer)
   command.return

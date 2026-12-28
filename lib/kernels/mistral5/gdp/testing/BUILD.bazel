@@ -90,3 +90,95 @@ genrule(
     "text",
     "bc",
 ]]
+
+_CHUNK_CASES = [
+    "one_step",
+    "two_steps_carried",
+    "three_steps_update3",
+    "fresh_six_steps",
+    "sixty_three",
+    "sixty_four",
+    "sixty_five",
+    "offset_two_hundred",
+    "offset_five_twelve",
+    "key_sixty_four",
+    "key_ninety_six",
+    "key_thirty_two",
+    "three_spans_one_empty",
+    "served_prefill",
+]
+
+_CHUNK_ROLES = [
+    "epoch",
+    "rows",
+    "query",
+    "key",
+    "value",
+    "decays",
+    "betas",
+    "state",
+    "output",
+]
+
+_CHUNK_COMMAND = "$(LOOM_PORT_PYTHON) $(location chunk_fixtures.py) $(@D) %s " + " ".join(_CHUNK_CASES)
+
+genrule(
+    name = "chunk_scenarios",
+    testonly = True,
+    srcs = ["chunk_fixtures.py"],
+    outs = ["chunk_scenarios.loom"],
+    cmd = _CHUNK_COMMAND % "module",
+)
+
+genrule(
+    name = "chunk_scenario_data",
+    testonly = True,
+    srcs = ["chunk_fixtures.py"],
+    outs = ["cases.txt"] + [
+        "%s.%s.npy" % (case, role)
+        for case in _CHUNK_CASES
+        for role in _CHUNK_ROLES
+    ],
+    cmd = _CHUNK_COMMAND % "data",
+)
+
+# Both kernels publish their realizations; the driver compares them.
+loom_merge(
+    name = "chunk_checks",
+    testonly = True,
+    srcs = [
+        ":chunk_scenarios",
+        "//lib/programs/mistral5:gdp_sources",
+        "//lib/platforms/amdgpu/gfx908:targets_gfx908",
+    ],
+    output_format = "text",
+)
+
+py_test(
+    name = "chunk_gfx908_test",
+    size = "medium",
+    srcs = [
+        "chunk_fixtures.py",
+        "chunk_test.py",
+    ],
+    args = [
+        "$(rootpath @hrx_system//loom/src/loom/tools/loom-test)",
+        "$(rootpath :chunk_checks)",
+        "$(rootpath chunk_fixtures.py)",
+        "amdgpu://0",
+        "amdgpu:gfx908",
+    ],
+    data = [
+        "@hrx_system//loom/src/loom/tools/loom-test",
+        ":chunk_checks",
+        ":chunk_scenarios",
+        ":chunk_scenario_data",
+    ],
+    main = "chunk_test.py",
+    tags = [
+        "amdgpu",
+        "gfx908",
+        "gpu",
+        "resources:gpu:1",
+    ],
+)
