@@ -68,6 +68,30 @@ CASES = [
     ("harsh_qk", 128, 6, 128, 64, 3, [(0, 128, 64)], 14, "harsh_qk"),
     ("overflow_state", 64, 6, 128, 64, 3, [(0, 64, 64)], 15, "overflow_state"),
     ("overflow_v", 64, 6, 128, 64, 3, [(0, 64, 64)], 16, "overflow_v"),
+    ("zero_decay", 128, 6, 128, 64, 3, [(0, 119, 64)], 21, "zero_decay"),
+    (
+        "zero_decay_edges",
+        128,
+        6,
+        128,
+        64,
+        3,
+        [(0, 119, 64)],
+        22,
+        "zero_decay_edges",
+    ),
+    ("zero_decay_all", 64, 6, 128, 64, 3, [(0, 64, 64)], 23, "zero_decay_all"),
+    (
+        "underflow_decay",
+        128,
+        6,
+        128,
+        64,
+        3,
+        [(0, 119, 64)],
+        24,
+        "underflow_decay",
+    ),
 ]
 
 
@@ -122,6 +146,38 @@ def case(
             f32(math.exp(rng.uniform(math.log(1.0e-6), 0.0)))
             for _ in range(tokens * heads)
         ]
+    elif profile == "zero_decay":
+        decays = [
+            f32(0.0 if index % 5 == 0 else 0.9) for index in range(tokens * heads)
+        ]
+    elif profile == "zero_decay_all":
+        decays = [f32(0.0) for _ in range(tokens * heads)]
+    elif profile == "zero_decay_edges":
+        edge_zero = {0, 1, 21, 22, 42, 63, 64, 65, 106, 118}
+        decays = []
+        for token in range(tokens):
+            for head in range(heads):
+                if token in edge_zero:
+                    decay = 0.0
+                elif (token + head) % 9 == 0:
+                    decay = 1.0e-40
+                elif (token + head) % 4 == 0:
+                    decay = 0.99999994
+                else:
+                    decay = 0.9
+                decays.append(f32(decay))
+    elif profile == "underflow_decay":
+        cycle = [
+            1.401298464324817e-45,
+            1.0e-40,
+            1.0e-30,
+            4.656612873077393e-10,
+            9.313225746154785e-10,
+            5.0e-9,
+            0.99999994,
+            0.9,
+        ]
+        decays = [f32(cycle[index % len(cycle)]) for index in range(tokens * heads)]
     else:
         decays = [
             f32(

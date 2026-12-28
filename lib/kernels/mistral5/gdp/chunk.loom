@@ -13,6 +13,9 @@
 //   rhs_i = b_i (v_i - exp(G_i) k~_i S^T),  ut = A rhs
 //   S' = exp(G_L) S + sum_i exp(G_L - G_i) ut_i k~_i^T
 //   o_j = scale (exp(G_j) S q~_j + sum_{i<=j} exp(G_j - G_i) (q~_j.k~_i) ut_i)
+// Decays below 2^-30 are treated as exact zero barriers; kept decay logs are
+// summed in f64 and interval factors are zeroed across a barrier, so zero or
+// underflowed decays never create -inf - -inf and ratios keep f32 precision.
 // Every decay ratio is at most one. q~/k~ carry the serial kernel's
 // rsqrt(x.x + eps) normalization and the output keeps its rsqrt(kd) factor.
 //
@@ -95,18 +98,23 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
       %o_zero = index.constant 61568 : offset
       %o_b = index.constant 62592 : offset
       %o_g = index.constant 62848 : offset
-      %o_eg = index.constant 63104 : offset
-      %o_rat = index.constant 63360 : offset
-      %o_tok = index.constant 63616 : offset
-      %o_upd = index.constant 63872 : offset
+      %o_eg = index.constant 63360 : offset
+      %o_rat = index.constant 63616 : offset
+      %o_tok = index.constant 63872 : offset
+      %o_upd = index.constant 64128 : offset
       %o_qn = index.constant 42240 : offset
       %o_dblock = index.constant 50688 : offset
       %o_qs = index.constant 54848 : offset
       %o_x = index.constant 42240 : offset
-      %arena_bytes = index.constant 64128 : offset
+      %o_zc = index.constant 64384 : offset
+      %o_scan_z = index.constant 42752 : offset
+      %arena_bytes = index.constant 64640 : offset
       %zero_f = scalar.constant 0.0 : f32
       %one_f = scalar.constant 1.0 : f32
+      %zero_i = scalar.constant 0 : i32
+      %zero64 = scalar.constant 0.0 : f64
       %eps = scalar.constant 9.999999975e-07 : f32
+      %decay_floor = scalar.constant 9.3132257461547852e-10 : f32
       %false = scalar.constant false : i1
       %true = scalar.constant true : i1
       %zero16f32 = vector.splatf 0.0 : vector<16xf32>
@@ -163,11 +171,14 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
       %qs = buffer.view %arena[%o_qs] : buffer -> view<16x17xf32>
       %xphys = buffer.view %arena[%o_x] : buffer -> view<16x68xf32>
       %bv = buffer.view %arena[%o_b] : buffer -> view<64xf32>
-      %gv = buffer.view %arena[%o_g] : buffer -> view<64xf32>
+      %gv = buffer.view %arena[%o_g] : buffer -> view<64xf64>
       %egv = buffer.view %arena[%o_eg] : buffer -> view<64xf32>
       %ratv = buffer.view %arena[%o_rat] : buffer -> view<64xf32>
       %tokv = buffer.view %arena[%o_tok] : buffer -> view<64xi32>
       %updv = buffer.view %arena[%o_upd] : buffer -> view<64xi32>
+      %zc = buffer.view %arena[%o_zc] : buffer -> view<64xi32>
+      %gscan = buffer.view %arena[%o_tmat] : buffer -> view<64xf64>
+      %zscan = buffer.view %arena[%o_scan_z] : buffer -> view<64xi32>
       %zerom = buffer.view %arena[%o_zero] : buffer -> view<16x16xf32>
       %zeroflat = buffer.view %arena[%o_zero] : buffer -> view<256xf32>
       %ztid = index.assume %tid [range(%tid, 0, 255)] : index
@@ -253,27 +264,36 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
         view.store %a1_sum, %partial[%row, %part] : f32, view<64x4xf32>
         %a1_ispart0 = index.cmp eq, %part, %zero : index
         scf.if %a1_ispart0 {
-          %a1_logd, %a1_strength = scf.if %a1_valid -> (f32, f32) {
+          %a1_logd, %a1_strength, %a1_zero = scf.if %a1_valid -> (f32, f32, i32) {
             %a1_tb = index.assume %a1_tok0 [ge(%a1_tok0, 0), lt(%a1_tok0, %tokens)] : index
             %a1_ub = index.assume %a1_upd [ge(%a1_upd, 0), lt(%a1_upd, %upd)] : index
             %a1_first = index.cmp eq, %a1_upd, %zero : index
-            %a1_ld = scf.if %a1_first -> (f32) {
+            %a1_ld, %a1_ldz = scf.if %a1_first -> (f32, i32) {
               %a1_d = view.load %decay[%a1_tb, %head] : view<[%tokens]x[%heads]xf32> -> f32
-              %a1_l = scalar.logf<afn> %a1_d : f32
-              scf.yield %a1_l : f32
+              %a1_small = scalar.cmpf olt, %a1_d, %decay_floor : f32
+              %a1_zbit = scalar.extui %a1_small : i1 to i32
+              %a1_l = scf.if %a1_small -> (f32) {
+                scf.yield %zero_f : f32
+              } else {
+                %a1_lv = scalar.logf<afn> %a1_d : f32
+                scf.yield %a1_lv : f32
+              }
+              scf.yield %a1_l, %a1_zbit : f32, i32
             } else {
-              scf.yield %zero_f : f32
+              scf.yield %zero_f, %zero_i : f32, i32
             }
             %a1_bl = view.load %beta[%a1_tb, %a1_ub, %head] : view<[%tokens]x[%upd]x[%heads]xf32> -> f32
             %a1_st = scalar.logisticf<afn> %a1_bl : f32
-            scf.yield %a1_ld, %a1_st : f32, f32
+            scf.yield %a1_ld, %a1_st, %a1_ldz : f32, f32, i32
           } else {
-            scf.yield %zero_f, %zero_f : f32, f32
+            scf.yield %zero_f, %zero_f, %zero_i : f32, f32, i32
           }
           %a1_t32 = index.cast %a1_tok0 : index to i32
           %a1_u32 = index.cast %a1_upd : index to i32
+          %a1_logd64 = scalar.extf %a1_logd : f32 to f64
           view.store %a1_strength, %bv[%row] : f32, view<64xf32>
-          view.store %a1_logd, %gv[%row] : f32, view<64xf32>
+          view.store %a1_logd64, %gv[%row] : f64, view<64xf64>
+          view.store %a1_zero, %zc[%row] : i32, view<64xi32>
           view.store %a1_t32, %tokv[%row] : i32, view<64xi32>
           view.store %a1_u32, %updv[%row] : i32, view<64xi32>
         }
@@ -303,109 +323,186 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
           vector.store %a3_n0, %knl[%r64, %a3_k0] : vector<16xf32>, view<64x132xf32>
           vector.store %a3_n1, %knl[%r64, %a3_k1] : vector<16xf32>, view<64x132xf32>
         }
+        // Phase A4: f64 log-prefix and zero-barrier prefix scans; zero/
+        // subthreshold decay rows increment the barrier count so every
+        // interval spanning them is masked to exact zero.
         scf.if %lt64 {
           %sc_j = index.assume %tid [range(%tid, 0, 63)] : index
-          %sc_cur = view.load %gv[%sc_j] : view<64xf32> -> f32
+          %sc_g = view.load %gv[%sc_j] : view<64xf64> -> f64
+          %sc_z = view.load %zc[%sc_j] : view<64xi32> -> i32
           %sc_ge = index.cmp uge, %sc_j, %one : index
-          %sc_prev = scf.if %sc_ge -> (f32) {
+          %sc_gp = scf.if %sc_ge -> (f64) {
             %sc_i0 = index.sub %sc_j, %one : index
             %sc_i = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
-            %sc_l = view.load %gv[%sc_i] : view<64xf32> -> f32
-            scf.yield %sc_l : f32
+            %sc_l = view.load %gv[%sc_i] : view<64xf64> -> f64
+            scf.yield %sc_l : f64
           } else {
-            scf.yield %zero_f : f32
+            scf.yield %zero64 : f64
           }
-          %sc_sum = scalar.addf %sc_cur, %sc_prev : f32
-          view.store %sc_sum, %ratv[%sc_j] : f32, view<64xf32>
+          %sc_zp = scf.if %sc_ge -> (i32) {
+            %sc_i0 = index.sub %sc_j, %one : index
+            %sc_ia = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
+            %sc_zl = view.load %zc[%sc_ia] : view<64xi32> -> i32
+            scf.yield %sc_zl : i32
+          } else {
+            scf.yield %zero_i : i32
+          }
+          %sc_gsum = scalar.addf %sc_g, %sc_gp : f64
+          %sc_zsum = scalar.addi %sc_z, %sc_zp : i32
+          view.store %sc_gsum, %gscan[%sc_j] : f64, view<64xf64>
+          view.store %sc_zsum, %zscan[%sc_j] : i32, view<64xi32>
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.if %lt64 {
           %sc_j = index.assume %tid [range(%tid, 0, 63)] : index
-          %sc_cur = view.load %ratv[%sc_j] : view<64xf32> -> f32
+          %sc_g = view.load %gscan[%sc_j] : view<64xf64> -> f64
+          %sc_z = view.load %zscan[%sc_j] : view<64xi32> -> i32
           %sc_ge = index.cmp uge, %sc_j, %two : index
-          %sc_prev = scf.if %sc_ge -> (f32) {
+          %sc_gp = scf.if %sc_ge -> (f64) {
             %sc_i0 = index.sub %sc_j, %two : index
             %sc_i = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
-            %sc_l = view.load %ratv[%sc_i] : view<64xf32> -> f32
-            scf.yield %sc_l : f32
+            %sc_l = view.load %gscan[%sc_i] : view<64xf64> -> f64
+            scf.yield %sc_l : f64
           } else {
-            scf.yield %zero_f : f32
+            scf.yield %zero64 : f64
           }
-          %sc_sum = scalar.addf %sc_cur, %sc_prev : f32
-          view.store %sc_sum, %gv[%sc_j] : f32, view<64xf32>
+          %sc_zp = scf.if %sc_ge -> (i32) {
+            %sc_i0 = index.sub %sc_j, %two : index
+            %sc_ia = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
+            %sc_zl = view.load %zscan[%sc_ia] : view<64xi32> -> i32
+            scf.yield %sc_zl : i32
+          } else {
+            scf.yield %zero_i : i32
+          }
+          %sc_gsum = scalar.addf %sc_g, %sc_gp : f64
+          %sc_zsum = scalar.addi %sc_z, %sc_zp : i32
+          view.store %sc_gsum, %gv[%sc_j] : f64, view<64xf64>
+          view.store %sc_zsum, %zc[%sc_j] : i32, view<64xi32>
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.if %lt64 {
           %sc_j = index.assume %tid [range(%tid, 0, 63)] : index
-          %sc_cur = view.load %gv[%sc_j] : view<64xf32> -> f32
+          %sc_g = view.load %gv[%sc_j] : view<64xf64> -> f64
+          %sc_z = view.load %zc[%sc_j] : view<64xi32> -> i32
           %sc_ge = index.cmp uge, %sc_j, %four : index
-          %sc_prev = scf.if %sc_ge -> (f32) {
+          %sc_gp = scf.if %sc_ge -> (f64) {
             %sc_i0 = index.sub %sc_j, %four : index
             %sc_i = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
-            %sc_l = view.load %gv[%sc_i] : view<64xf32> -> f32
-            scf.yield %sc_l : f32
+            %sc_l = view.load %gv[%sc_i] : view<64xf64> -> f64
+            scf.yield %sc_l : f64
           } else {
-            scf.yield %zero_f : f32
+            scf.yield %zero64 : f64
           }
-          %sc_sum = scalar.addf %sc_cur, %sc_prev : f32
-          view.store %sc_sum, %ratv[%sc_j] : f32, view<64xf32>
+          %sc_zp = scf.if %sc_ge -> (i32) {
+            %sc_i0 = index.sub %sc_j, %four : index
+            %sc_ia = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
+            %sc_zl = view.load %zc[%sc_ia] : view<64xi32> -> i32
+            scf.yield %sc_zl : i32
+          } else {
+            scf.yield %zero_i : i32
+          }
+          %sc_gsum = scalar.addf %sc_g, %sc_gp : f64
+          %sc_zsum = scalar.addi %sc_z, %sc_zp : i32
+          view.store %sc_gsum, %gscan[%sc_j] : f64, view<64xf64>
+          view.store %sc_zsum, %zscan[%sc_j] : i32, view<64xi32>
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.if %lt64 {
           %sc_j = index.assume %tid [range(%tid, 0, 63)] : index
-          %sc_cur = view.load %ratv[%sc_j] : view<64xf32> -> f32
+          %sc_g = view.load %gscan[%sc_j] : view<64xf64> -> f64
+          %sc_z = view.load %zscan[%sc_j] : view<64xi32> -> i32
           %sc_ge = index.cmp uge, %sc_j, %eight : index
-          %sc_prev = scf.if %sc_ge -> (f32) {
+          %sc_gp = scf.if %sc_ge -> (f64) {
             %sc_i0 = index.sub %sc_j, %eight : index
             %sc_i = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
-            %sc_l = view.load %ratv[%sc_i] : view<64xf32> -> f32
-            scf.yield %sc_l : f32
+            %sc_l = view.load %gscan[%sc_i] : view<64xf64> -> f64
+            scf.yield %sc_l : f64
           } else {
-            scf.yield %zero_f : f32
+            scf.yield %zero64 : f64
           }
-          %sc_sum = scalar.addf %sc_cur, %sc_prev : f32
-          view.store %sc_sum, %gv[%sc_j] : f32, view<64xf32>
+          %sc_zp = scf.if %sc_ge -> (i32) {
+            %sc_i0 = index.sub %sc_j, %eight : index
+            %sc_ia = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
+            %sc_zl = view.load %zscan[%sc_ia] : view<64xi32> -> i32
+            scf.yield %sc_zl : i32
+          } else {
+            scf.yield %zero_i : i32
+          }
+          %sc_gsum = scalar.addf %sc_g, %sc_gp : f64
+          %sc_zsum = scalar.addi %sc_z, %sc_zp : i32
+          view.store %sc_gsum, %gv[%sc_j] : f64, view<64xf64>
+          view.store %sc_zsum, %zc[%sc_j] : i32, view<64xi32>
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.if %lt64 {
           %sc_j = index.assume %tid [range(%tid, 0, 63)] : index
-          %sc_cur = view.load %gv[%sc_j] : view<64xf32> -> f32
+          %sc_g = view.load %gv[%sc_j] : view<64xf64> -> f64
+          %sc_z = view.load %zc[%sc_j] : view<64xi32> -> i32
           %sc_ge = index.cmp uge, %sc_j, %sixteen : index
-          %sc_prev = scf.if %sc_ge -> (f32) {
+          %sc_gp = scf.if %sc_ge -> (f64) {
             %sc_i0 = index.sub %sc_j, %sixteen : index
             %sc_i = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
-            %sc_l = view.load %gv[%sc_i] : view<64xf32> -> f32
-            scf.yield %sc_l : f32
+            %sc_l = view.load %gv[%sc_i] : view<64xf64> -> f64
+            scf.yield %sc_l : f64
           } else {
-            scf.yield %zero_f : f32
+            scf.yield %zero64 : f64
           }
-          %sc_sum = scalar.addf %sc_cur, %sc_prev : f32
-          view.store %sc_sum, %ratv[%sc_j] : f32, view<64xf32>
+          %sc_zp = scf.if %sc_ge -> (i32) {
+            %sc_i0 = index.sub %sc_j, %sixteen : index
+            %sc_ia = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
+            %sc_zl = view.load %zc[%sc_ia] : view<64xi32> -> i32
+            scf.yield %sc_zl : i32
+          } else {
+            scf.yield %zero_i : i32
+          }
+          %sc_gsum = scalar.addf %sc_g, %sc_gp : f64
+          %sc_zsum = scalar.addi %sc_z, %sc_zp : i32
+          view.store %sc_gsum, %gscan[%sc_j] : f64, view<64xf64>
+          view.store %sc_zsum, %zscan[%sc_j] : i32, view<64xi32>
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.if %lt64 {
           %sc_j = index.assume %tid [range(%tid, 0, 63)] : index
-          %sc_cur = view.load %ratv[%sc_j] : view<64xf32> -> f32
+          %sc_g = view.load %gscan[%sc_j] : view<64xf64> -> f64
+          %sc_z = view.load %zscan[%sc_j] : view<64xi32> -> i32
           %sc_ge = index.cmp uge, %sc_j, %thirty_two : index
-          %sc_prev = scf.if %sc_ge -> (f32) {
+          %sc_gp = scf.if %sc_ge -> (f64) {
             %sc_i0 = index.sub %sc_j, %thirty_two : index
             %sc_i = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
-            %sc_l = view.load %ratv[%sc_i] : view<64xf32> -> f32
-            scf.yield %sc_l : f32
+            %sc_l = view.load %gscan[%sc_i] : view<64xf64> -> f64
+            scf.yield %sc_l : f64
           } else {
-            scf.yield %zero_f : f32
+            scf.yield %zero64 : f64
           }
-          %sc_sum = scalar.addf %sc_cur, %sc_prev : f32
-          view.store %sc_sum, %gv[%sc_j] : f32, view<64xf32>
+          %sc_zp = scf.if %sc_ge -> (i32) {
+            %sc_i0 = index.sub %sc_j, %thirty_two : index
+            %sc_ia = index.assume %sc_i0 [range(%sc_i0, 0, 63)] : index
+            %sc_zl = view.load %zscan[%sc_ia] : view<64xi32> -> i32
+            scf.yield %sc_zl : i32
+          } else {
+            scf.yield %zero_i : i32
+          }
+          %sc_gsum = scalar.addf %sc_g, %sc_gp : f64
+          %sc_zsum = scalar.addi %sc_z, %sc_zp : i32
+          view.store %sc_gsum, %gv[%sc_j] : f64, view<64xf64>
+          view.store %sc_zsum, %zc[%sc_j] : i32, view<64xi32>
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         scf.if %lt64 {
           %eg_j = index.assume %tid [range(%tid, 0, 63)] : index
-          %eg_gj = view.load %gv[%eg_j] : view<64xf32> -> f32
-          %eg_gl = view.load %gv[%sixty_three] : view<64xf32> -> f32
-          %eg_v = scalar.expf<afn> %eg_gj : f32
-          %eg_diff = scalar.subf %eg_gl, %eg_gj : f32
-          %eg_r = scalar.expf<afn> %eg_diff : f32
+          %eg_zj = view.load %zc[%eg_j] : view<64xi32> -> i32
+          %eg_zl = view.load %zc[%sixty_three] : view<64xi32> -> i32
+          %eg_gj64 = view.load %gv[%eg_j] : view<64xf64> -> f64
+          %eg_gl64 = view.load %gv[%sixty_three] : view<64xf64> -> f64
+          %eg_from_start = scalar.cmpi eq, %eg_zj, %zero_i : i32
+          %eg_gj = scalar.fptrunc %eg_gj64 : f64 to f32
+          %eg_raw = scalar.expf<afn> %eg_gj : f32
+          %eg_v = scf.select %eg_from_start, %eg_raw, %zero_f : f32
+          %eg_same = scalar.cmpi eq, %eg_zj, %eg_zl : i32
+          %eg_diff64 = scalar.subf %eg_gl64, %eg_gj64 : f64
+          %eg_diff = scalar.fptrunc %eg_diff64 : f64 to f32
+          %eg_rraw = scalar.expf<afn> %eg_diff : f32
+          %eg_r = scf.select %eg_same, %eg_rraw, %zero_f : f32
           view.store %eg_v, %egv[%eg_j] : f32, view<64xf32>
           view.store %eg_r, %ratv[%eg_j] : f32, view<64xf32>
         }
@@ -453,53 +550,73 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
         %tb_n0_e0_row = index.assume %tb_n0_e0_row0 [range(%tb_n0_e0_row0, 0, 63)] : index
         %tb_n0_e0_dot = vector.extract %tb0_acc_4[0] : vector<4xf32> -> f32
         %tb_n0_e0_bi = view.load %bv[%tb_n0_e0_row] : view<64xf32> -> f32
-        %tb_n0_e0_gi = view.load %gv[%tb_n0_e0_row] : view<64xf32> -> f32
-        %tb_n0_e0_gj = view.load %gv[%tb_n0_col] : view<64xf32> -> f32
+        %tb_n0_e0_gi = view.load %gv[%tb_n0_e0_row] : view<64xf64> -> f64
+        %tb_n0_e0_gj = view.load %gv[%tb_n0_col] : view<64xf64> -> f64
+        %tb_n0_e0_zi = view.load %zc[%tb_n0_e0_row] : view<64xi32> -> i32
+        %tb_n0_e0_zj = view.load %zc[%tb_n0_col] : view<64xi32> -> i32
+        %tb_n0_e0_same = scalar.cmpi eq, %tb_n0_e0_zi, %tb_n0_e0_zj : i32
         %tb_n0_e0_gt = index.cmp ugt, %tb_n0_e0_row, %tb_n0_col : index
-        %tb_n0_e0_diff = scalar.subf %tb_n0_e0_gi, %tb_n0_e0_gj : f32
+        %tb_n0_e0_keep = scalar.andi %tb_n0_e0_gt, %tb_n0_e0_same : i1
+        %tb_n0_e0_diff64 = scalar.subf %tb_n0_e0_gi, %tb_n0_e0_gj : f64
+        %tb_n0_e0_diff = scalar.fptrunc %tb_n0_e0_diff64 : f64 to f32
         %tb_n0_e0_fac = scalar.expf<afn> %tb_n0_e0_diff : f32
         %tb_n0_e0_prod = scalar.mulf %tb_n0_e0_dot, %tb_n0_e0_bi : f32
         %tb_n0_e0_scaled = scalar.mulf %tb_n0_e0_prod, %tb_n0_e0_fac : f32
-        %tb_n0_e0_val = scf.select %tb_n0_e0_gt, %tb_n0_e0_scaled, %zero_f : f32
+        %tb_n0_e0_val = scf.select %tb_n0_e0_keep, %tb_n0_e0_scaled, %zero_f : f32
         %tb_n0_e0_neg = scalar.negf %tb_n0_e0_val : f32
         %tb_n0_e1_row0 = index.add %tb_rbase, %one : index
         %tb_n0_e1_row = index.assume %tb_n0_e1_row0 [range(%tb_n0_e1_row0, 0, 63)] : index
         %tb_n0_e1_dot = vector.extract %tb0_acc_4[1] : vector<4xf32> -> f32
         %tb_n0_e1_bi = view.load %bv[%tb_n0_e1_row] : view<64xf32> -> f32
-        %tb_n0_e1_gi = view.load %gv[%tb_n0_e1_row] : view<64xf32> -> f32
-        %tb_n0_e1_gj = view.load %gv[%tb_n0_col] : view<64xf32> -> f32
+        %tb_n0_e1_gi = view.load %gv[%tb_n0_e1_row] : view<64xf64> -> f64
+        %tb_n0_e1_gj = view.load %gv[%tb_n0_col] : view<64xf64> -> f64
+        %tb_n0_e1_zi = view.load %zc[%tb_n0_e1_row] : view<64xi32> -> i32
+        %tb_n0_e1_zj = view.load %zc[%tb_n0_col] : view<64xi32> -> i32
+        %tb_n0_e1_same = scalar.cmpi eq, %tb_n0_e1_zi, %tb_n0_e1_zj : i32
         %tb_n0_e1_gt = index.cmp ugt, %tb_n0_e1_row, %tb_n0_col : index
-        %tb_n0_e1_diff = scalar.subf %tb_n0_e1_gi, %tb_n0_e1_gj : f32
+        %tb_n0_e1_keep = scalar.andi %tb_n0_e1_gt, %tb_n0_e1_same : i1
+        %tb_n0_e1_diff64 = scalar.subf %tb_n0_e1_gi, %tb_n0_e1_gj : f64
+        %tb_n0_e1_diff = scalar.fptrunc %tb_n0_e1_diff64 : f64 to f32
         %tb_n0_e1_fac = scalar.expf<afn> %tb_n0_e1_diff : f32
         %tb_n0_e1_prod = scalar.mulf %tb_n0_e1_dot, %tb_n0_e1_bi : f32
         %tb_n0_e1_scaled = scalar.mulf %tb_n0_e1_prod, %tb_n0_e1_fac : f32
-        %tb_n0_e1_val = scf.select %tb_n0_e1_gt, %tb_n0_e1_scaled, %zero_f : f32
+        %tb_n0_e1_val = scf.select %tb_n0_e1_keep, %tb_n0_e1_scaled, %zero_f : f32
         %tb_n0_e1_neg = scalar.negf %tb_n0_e1_val : f32
         %tb_n0_e2_row0 = index.add %tb_rbase, %two : index
         %tb_n0_e2_row = index.assume %tb_n0_e2_row0 [range(%tb_n0_e2_row0, 0, 63)] : index
         %tb_n0_e2_dot = vector.extract %tb0_acc_4[2] : vector<4xf32> -> f32
         %tb_n0_e2_bi = view.load %bv[%tb_n0_e2_row] : view<64xf32> -> f32
-        %tb_n0_e2_gi = view.load %gv[%tb_n0_e2_row] : view<64xf32> -> f32
-        %tb_n0_e2_gj = view.load %gv[%tb_n0_col] : view<64xf32> -> f32
+        %tb_n0_e2_gi = view.load %gv[%tb_n0_e2_row] : view<64xf64> -> f64
+        %tb_n0_e2_gj = view.load %gv[%tb_n0_col] : view<64xf64> -> f64
+        %tb_n0_e2_zi = view.load %zc[%tb_n0_e2_row] : view<64xi32> -> i32
+        %tb_n0_e2_zj = view.load %zc[%tb_n0_col] : view<64xi32> -> i32
+        %tb_n0_e2_same = scalar.cmpi eq, %tb_n0_e2_zi, %tb_n0_e2_zj : i32
         %tb_n0_e2_gt = index.cmp ugt, %tb_n0_e2_row, %tb_n0_col : index
-        %tb_n0_e2_diff = scalar.subf %tb_n0_e2_gi, %tb_n0_e2_gj : f32
+        %tb_n0_e2_keep = scalar.andi %tb_n0_e2_gt, %tb_n0_e2_same : i1
+        %tb_n0_e2_diff64 = scalar.subf %tb_n0_e2_gi, %tb_n0_e2_gj : f64
+        %tb_n0_e2_diff = scalar.fptrunc %tb_n0_e2_diff64 : f64 to f32
         %tb_n0_e2_fac = scalar.expf<afn> %tb_n0_e2_diff : f32
         %tb_n0_e2_prod = scalar.mulf %tb_n0_e2_dot, %tb_n0_e2_bi : f32
         %tb_n0_e2_scaled = scalar.mulf %tb_n0_e2_prod, %tb_n0_e2_fac : f32
-        %tb_n0_e2_val = scf.select %tb_n0_e2_gt, %tb_n0_e2_scaled, %zero_f : f32
+        %tb_n0_e2_val = scf.select %tb_n0_e2_keep, %tb_n0_e2_scaled, %zero_f : f32
         %tb_n0_e2_neg = scalar.negf %tb_n0_e2_val : f32
         %tb_n0_e3_row0 = index.add %tb_rbase, %three : index
         %tb_n0_e3_row = index.assume %tb_n0_e3_row0 [range(%tb_n0_e3_row0, 0, 63)] : index
         %tb_n0_e3_dot = vector.extract %tb0_acc_4[3] : vector<4xf32> -> f32
         %tb_n0_e3_bi = view.load %bv[%tb_n0_e3_row] : view<64xf32> -> f32
-        %tb_n0_e3_gi = view.load %gv[%tb_n0_e3_row] : view<64xf32> -> f32
-        %tb_n0_e3_gj = view.load %gv[%tb_n0_col] : view<64xf32> -> f32
+        %tb_n0_e3_gi = view.load %gv[%tb_n0_e3_row] : view<64xf64> -> f64
+        %tb_n0_e3_gj = view.load %gv[%tb_n0_col] : view<64xf64> -> f64
+        %tb_n0_e3_zi = view.load %zc[%tb_n0_e3_row] : view<64xi32> -> i32
+        %tb_n0_e3_zj = view.load %zc[%tb_n0_col] : view<64xi32> -> i32
+        %tb_n0_e3_same = scalar.cmpi eq, %tb_n0_e3_zi, %tb_n0_e3_zj : i32
         %tb_n0_e3_gt = index.cmp ugt, %tb_n0_e3_row, %tb_n0_col : index
-        %tb_n0_e3_diff = scalar.subf %tb_n0_e3_gi, %tb_n0_e3_gj : f32
+        %tb_n0_e3_keep = scalar.andi %tb_n0_e3_gt, %tb_n0_e3_same : i1
+        %tb_n0_e3_diff64 = scalar.subf %tb_n0_e3_gi, %tb_n0_e3_gj : f64
+        %tb_n0_e3_diff = scalar.fptrunc %tb_n0_e3_diff64 : f64 to f32
         %tb_n0_e3_fac = scalar.expf<afn> %tb_n0_e3_diff : f32
         %tb_n0_e3_prod = scalar.mulf %tb_n0_e3_dot, %tb_n0_e3_bi : f32
         %tb_n0_e3_scaled = scalar.mulf %tb_n0_e3_prod, %tb_n0_e3_fac : f32
-        %tb_n0_e3_val = scf.select %tb_n0_e3_gt, %tb_n0_e3_scaled, %zero_f : f32
+        %tb_n0_e3_val = scf.select %tb_n0_e3_keep, %tb_n0_e3_scaled, %zero_f : f32
         %tb_n0_e3_neg = scalar.negf %tb_n0_e3_val : f32
         %tb_n0_vec = vector.from_elements %tb_n0_e0_neg, %tb_n0_e1_neg, %tb_n0_e2_neg, %tb_n0_e3_neg : vector<4xf32>
         %tb_n0_diag = index.cmp eq, %wave, %zero : index
@@ -556,53 +673,73 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
           %tb_n1_e0_row = index.assume %tb_n1_e0_row0 [range(%tb_n1_e0_row0, 0, 63)] : index
           %tb_n1_e0_dot = vector.extract %tb1_acc_35[0] : vector<4xf32> -> f32
           %tb_n1_e0_bi = view.load %bv[%tb_n1_e0_row] : view<64xf32> -> f32
-          %tb_n1_e0_gi = view.load %gv[%tb_n1_e0_row] : view<64xf32> -> f32
-          %tb_n1_e0_gj = view.load %gv[%tb_n1_col] : view<64xf32> -> f32
+          %tb_n1_e0_gi = view.load %gv[%tb_n1_e0_row] : view<64xf64> -> f64
+          %tb_n1_e0_gj = view.load %gv[%tb_n1_col] : view<64xf64> -> f64
+          %tb_n1_e0_zi = view.load %zc[%tb_n1_e0_row] : view<64xi32> -> i32
+          %tb_n1_e0_zj = view.load %zc[%tb_n1_col] : view<64xi32> -> i32
+          %tb_n1_e0_same = scalar.cmpi eq, %tb_n1_e0_zi, %tb_n1_e0_zj : i32
           %tb_n1_e0_gt = index.cmp ugt, %tb_n1_e0_row, %tb_n1_col : index
-          %tb_n1_e0_diff = scalar.subf %tb_n1_e0_gi, %tb_n1_e0_gj : f32
+          %tb_n1_e0_keep = scalar.andi %tb_n1_e0_gt, %tb_n1_e0_same : i1
+          %tb_n1_e0_diff64 = scalar.subf %tb_n1_e0_gi, %tb_n1_e0_gj : f64
+          %tb_n1_e0_diff = scalar.fptrunc %tb_n1_e0_diff64 : f64 to f32
           %tb_n1_e0_fac = scalar.expf<afn> %tb_n1_e0_diff : f32
           %tb_n1_e0_prod = scalar.mulf %tb_n1_e0_dot, %tb_n1_e0_bi : f32
           %tb_n1_e0_scaled = scalar.mulf %tb_n1_e0_prod, %tb_n1_e0_fac : f32
-          %tb_n1_e0_val = scf.select %tb_n1_e0_gt, %tb_n1_e0_scaled, %zero_f : f32
+          %tb_n1_e0_val = scf.select %tb_n1_e0_keep, %tb_n1_e0_scaled, %zero_f : f32
           %tb_n1_e0_neg = scalar.negf %tb_n1_e0_val : f32
           %tb_n1_e1_row0 = index.add %tb_rbase, %one : index
           %tb_n1_e1_row = index.assume %tb_n1_e1_row0 [range(%tb_n1_e1_row0, 0, 63)] : index
           %tb_n1_e1_dot = vector.extract %tb1_acc_35[1] : vector<4xf32> -> f32
           %tb_n1_e1_bi = view.load %bv[%tb_n1_e1_row] : view<64xf32> -> f32
-          %tb_n1_e1_gi = view.load %gv[%tb_n1_e1_row] : view<64xf32> -> f32
-          %tb_n1_e1_gj = view.load %gv[%tb_n1_col] : view<64xf32> -> f32
+          %tb_n1_e1_gi = view.load %gv[%tb_n1_e1_row] : view<64xf64> -> f64
+          %tb_n1_e1_gj = view.load %gv[%tb_n1_col] : view<64xf64> -> f64
+          %tb_n1_e1_zi = view.load %zc[%tb_n1_e1_row] : view<64xi32> -> i32
+          %tb_n1_e1_zj = view.load %zc[%tb_n1_col] : view<64xi32> -> i32
+          %tb_n1_e1_same = scalar.cmpi eq, %tb_n1_e1_zi, %tb_n1_e1_zj : i32
           %tb_n1_e1_gt = index.cmp ugt, %tb_n1_e1_row, %tb_n1_col : index
-          %tb_n1_e1_diff = scalar.subf %tb_n1_e1_gi, %tb_n1_e1_gj : f32
+          %tb_n1_e1_keep = scalar.andi %tb_n1_e1_gt, %tb_n1_e1_same : i1
+          %tb_n1_e1_diff64 = scalar.subf %tb_n1_e1_gi, %tb_n1_e1_gj : f64
+          %tb_n1_e1_diff = scalar.fptrunc %tb_n1_e1_diff64 : f64 to f32
           %tb_n1_e1_fac = scalar.expf<afn> %tb_n1_e1_diff : f32
           %tb_n1_e1_prod = scalar.mulf %tb_n1_e1_dot, %tb_n1_e1_bi : f32
           %tb_n1_e1_scaled = scalar.mulf %tb_n1_e1_prod, %tb_n1_e1_fac : f32
-          %tb_n1_e1_val = scf.select %tb_n1_e1_gt, %tb_n1_e1_scaled, %zero_f : f32
+          %tb_n1_e1_val = scf.select %tb_n1_e1_keep, %tb_n1_e1_scaled, %zero_f : f32
           %tb_n1_e1_neg = scalar.negf %tb_n1_e1_val : f32
           %tb_n1_e2_row0 = index.add %tb_rbase, %two : index
           %tb_n1_e2_row = index.assume %tb_n1_e2_row0 [range(%tb_n1_e2_row0, 0, 63)] : index
           %tb_n1_e2_dot = vector.extract %tb1_acc_35[2] : vector<4xf32> -> f32
           %tb_n1_e2_bi = view.load %bv[%tb_n1_e2_row] : view<64xf32> -> f32
-          %tb_n1_e2_gi = view.load %gv[%tb_n1_e2_row] : view<64xf32> -> f32
-          %tb_n1_e2_gj = view.load %gv[%tb_n1_col] : view<64xf32> -> f32
+          %tb_n1_e2_gi = view.load %gv[%tb_n1_e2_row] : view<64xf64> -> f64
+          %tb_n1_e2_gj = view.load %gv[%tb_n1_col] : view<64xf64> -> f64
+          %tb_n1_e2_zi = view.load %zc[%tb_n1_e2_row] : view<64xi32> -> i32
+          %tb_n1_e2_zj = view.load %zc[%tb_n1_col] : view<64xi32> -> i32
+          %tb_n1_e2_same = scalar.cmpi eq, %tb_n1_e2_zi, %tb_n1_e2_zj : i32
           %tb_n1_e2_gt = index.cmp ugt, %tb_n1_e2_row, %tb_n1_col : index
-          %tb_n1_e2_diff = scalar.subf %tb_n1_e2_gi, %tb_n1_e2_gj : f32
+          %tb_n1_e2_keep = scalar.andi %tb_n1_e2_gt, %tb_n1_e2_same : i1
+          %tb_n1_e2_diff64 = scalar.subf %tb_n1_e2_gi, %tb_n1_e2_gj : f64
+          %tb_n1_e2_diff = scalar.fptrunc %tb_n1_e2_diff64 : f64 to f32
           %tb_n1_e2_fac = scalar.expf<afn> %tb_n1_e2_diff : f32
           %tb_n1_e2_prod = scalar.mulf %tb_n1_e2_dot, %tb_n1_e2_bi : f32
           %tb_n1_e2_scaled = scalar.mulf %tb_n1_e2_prod, %tb_n1_e2_fac : f32
-          %tb_n1_e2_val = scf.select %tb_n1_e2_gt, %tb_n1_e2_scaled, %zero_f : f32
+          %tb_n1_e2_val = scf.select %tb_n1_e2_keep, %tb_n1_e2_scaled, %zero_f : f32
           %tb_n1_e2_neg = scalar.negf %tb_n1_e2_val : f32
           %tb_n1_e3_row0 = index.add %tb_rbase, %three : index
           %tb_n1_e3_row = index.assume %tb_n1_e3_row0 [range(%tb_n1_e3_row0, 0, 63)] : index
           %tb_n1_e3_dot = vector.extract %tb1_acc_35[3] : vector<4xf32> -> f32
           %tb_n1_e3_bi = view.load %bv[%tb_n1_e3_row] : view<64xf32> -> f32
-          %tb_n1_e3_gi = view.load %gv[%tb_n1_e3_row] : view<64xf32> -> f32
-          %tb_n1_e3_gj = view.load %gv[%tb_n1_col] : view<64xf32> -> f32
+          %tb_n1_e3_gi = view.load %gv[%tb_n1_e3_row] : view<64xf64> -> f64
+          %tb_n1_e3_gj = view.load %gv[%tb_n1_col] : view<64xf64> -> f64
+          %tb_n1_e3_zi = view.load %zc[%tb_n1_e3_row] : view<64xi32> -> i32
+          %tb_n1_e3_zj = view.load %zc[%tb_n1_col] : view<64xi32> -> i32
+          %tb_n1_e3_same = scalar.cmpi eq, %tb_n1_e3_zi, %tb_n1_e3_zj : i32
           %tb_n1_e3_gt = index.cmp ugt, %tb_n1_e3_row, %tb_n1_col : index
-          %tb_n1_e3_diff = scalar.subf %tb_n1_e3_gi, %tb_n1_e3_gj : f32
+          %tb_n1_e3_keep = scalar.andi %tb_n1_e3_gt, %tb_n1_e3_same : i1
+          %tb_n1_e3_diff64 = scalar.subf %tb_n1_e3_gi, %tb_n1_e3_gj : f64
+          %tb_n1_e3_diff = scalar.fptrunc %tb_n1_e3_diff64 : f64 to f32
           %tb_n1_e3_fac = scalar.expf<afn> %tb_n1_e3_diff : f32
           %tb_n1_e3_prod = scalar.mulf %tb_n1_e3_dot, %tb_n1_e3_bi : f32
           %tb_n1_e3_scaled = scalar.mulf %tb_n1_e3_prod, %tb_n1_e3_fac : f32
-          %tb_n1_e3_val = scf.select %tb_n1_e3_gt, %tb_n1_e3_scaled, %zero_f : f32
+          %tb_n1_e3_val = scf.select %tb_n1_e3_keep, %tb_n1_e3_scaled, %zero_f : f32
           %tb_n1_e3_neg = scalar.negf %tb_n1_e3_val : f32
           %tb_n1_vec = vector.from_elements %tb_n1_e0_neg, %tb_n1_e1_neg, %tb_n1_e2_neg, %tb_n1_e3_neg : vector<4xf32>
           %tb_n1_diag = index.cmp eq, %wave, %one : index
@@ -660,53 +797,73 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
           %tb_n2_e0_row = index.assume %tb_n2_e0_row0 [range(%tb_n2_e0_row0, 0, 63)] : index
           %tb_n2_e0_dot = vector.extract %tb2_acc_66[0] : vector<4xf32> -> f32
           %tb_n2_e0_bi = view.load %bv[%tb_n2_e0_row] : view<64xf32> -> f32
-          %tb_n2_e0_gi = view.load %gv[%tb_n2_e0_row] : view<64xf32> -> f32
-          %tb_n2_e0_gj = view.load %gv[%tb_n2_col] : view<64xf32> -> f32
+          %tb_n2_e0_gi = view.load %gv[%tb_n2_e0_row] : view<64xf64> -> f64
+          %tb_n2_e0_gj = view.load %gv[%tb_n2_col] : view<64xf64> -> f64
+          %tb_n2_e0_zi = view.load %zc[%tb_n2_e0_row] : view<64xi32> -> i32
+          %tb_n2_e0_zj = view.load %zc[%tb_n2_col] : view<64xi32> -> i32
+          %tb_n2_e0_same = scalar.cmpi eq, %tb_n2_e0_zi, %tb_n2_e0_zj : i32
           %tb_n2_e0_gt = index.cmp ugt, %tb_n2_e0_row, %tb_n2_col : index
-          %tb_n2_e0_diff = scalar.subf %tb_n2_e0_gi, %tb_n2_e0_gj : f32
+          %tb_n2_e0_keep = scalar.andi %tb_n2_e0_gt, %tb_n2_e0_same : i1
+          %tb_n2_e0_diff64 = scalar.subf %tb_n2_e0_gi, %tb_n2_e0_gj : f64
+          %tb_n2_e0_diff = scalar.fptrunc %tb_n2_e0_diff64 : f64 to f32
           %tb_n2_e0_fac = scalar.expf<afn> %tb_n2_e0_diff : f32
           %tb_n2_e0_prod = scalar.mulf %tb_n2_e0_dot, %tb_n2_e0_bi : f32
           %tb_n2_e0_scaled = scalar.mulf %tb_n2_e0_prod, %tb_n2_e0_fac : f32
-          %tb_n2_e0_val = scf.select %tb_n2_e0_gt, %tb_n2_e0_scaled, %zero_f : f32
+          %tb_n2_e0_val = scf.select %tb_n2_e0_keep, %tb_n2_e0_scaled, %zero_f : f32
           %tb_n2_e0_neg = scalar.negf %tb_n2_e0_val : f32
           %tb_n2_e1_row0 = index.add %tb_rbase, %one : index
           %tb_n2_e1_row = index.assume %tb_n2_e1_row0 [range(%tb_n2_e1_row0, 0, 63)] : index
           %tb_n2_e1_dot = vector.extract %tb2_acc_66[1] : vector<4xf32> -> f32
           %tb_n2_e1_bi = view.load %bv[%tb_n2_e1_row] : view<64xf32> -> f32
-          %tb_n2_e1_gi = view.load %gv[%tb_n2_e1_row] : view<64xf32> -> f32
-          %tb_n2_e1_gj = view.load %gv[%tb_n2_col] : view<64xf32> -> f32
+          %tb_n2_e1_gi = view.load %gv[%tb_n2_e1_row] : view<64xf64> -> f64
+          %tb_n2_e1_gj = view.load %gv[%tb_n2_col] : view<64xf64> -> f64
+          %tb_n2_e1_zi = view.load %zc[%tb_n2_e1_row] : view<64xi32> -> i32
+          %tb_n2_e1_zj = view.load %zc[%tb_n2_col] : view<64xi32> -> i32
+          %tb_n2_e1_same = scalar.cmpi eq, %tb_n2_e1_zi, %tb_n2_e1_zj : i32
           %tb_n2_e1_gt = index.cmp ugt, %tb_n2_e1_row, %tb_n2_col : index
-          %tb_n2_e1_diff = scalar.subf %tb_n2_e1_gi, %tb_n2_e1_gj : f32
+          %tb_n2_e1_keep = scalar.andi %tb_n2_e1_gt, %tb_n2_e1_same : i1
+          %tb_n2_e1_diff64 = scalar.subf %tb_n2_e1_gi, %tb_n2_e1_gj : f64
+          %tb_n2_e1_diff = scalar.fptrunc %tb_n2_e1_diff64 : f64 to f32
           %tb_n2_e1_fac = scalar.expf<afn> %tb_n2_e1_diff : f32
           %tb_n2_e1_prod = scalar.mulf %tb_n2_e1_dot, %tb_n2_e1_bi : f32
           %tb_n2_e1_scaled = scalar.mulf %tb_n2_e1_prod, %tb_n2_e1_fac : f32
-          %tb_n2_e1_val = scf.select %tb_n2_e1_gt, %tb_n2_e1_scaled, %zero_f : f32
+          %tb_n2_e1_val = scf.select %tb_n2_e1_keep, %tb_n2_e1_scaled, %zero_f : f32
           %tb_n2_e1_neg = scalar.negf %tb_n2_e1_val : f32
           %tb_n2_e2_row0 = index.add %tb_rbase, %two : index
           %tb_n2_e2_row = index.assume %tb_n2_e2_row0 [range(%tb_n2_e2_row0, 0, 63)] : index
           %tb_n2_e2_dot = vector.extract %tb2_acc_66[2] : vector<4xf32> -> f32
           %tb_n2_e2_bi = view.load %bv[%tb_n2_e2_row] : view<64xf32> -> f32
-          %tb_n2_e2_gi = view.load %gv[%tb_n2_e2_row] : view<64xf32> -> f32
-          %tb_n2_e2_gj = view.load %gv[%tb_n2_col] : view<64xf32> -> f32
+          %tb_n2_e2_gi = view.load %gv[%tb_n2_e2_row] : view<64xf64> -> f64
+          %tb_n2_e2_gj = view.load %gv[%tb_n2_col] : view<64xf64> -> f64
+          %tb_n2_e2_zi = view.load %zc[%tb_n2_e2_row] : view<64xi32> -> i32
+          %tb_n2_e2_zj = view.load %zc[%tb_n2_col] : view<64xi32> -> i32
+          %tb_n2_e2_same = scalar.cmpi eq, %tb_n2_e2_zi, %tb_n2_e2_zj : i32
           %tb_n2_e2_gt = index.cmp ugt, %tb_n2_e2_row, %tb_n2_col : index
-          %tb_n2_e2_diff = scalar.subf %tb_n2_e2_gi, %tb_n2_e2_gj : f32
+          %tb_n2_e2_keep = scalar.andi %tb_n2_e2_gt, %tb_n2_e2_same : i1
+          %tb_n2_e2_diff64 = scalar.subf %tb_n2_e2_gi, %tb_n2_e2_gj : f64
+          %tb_n2_e2_diff = scalar.fptrunc %tb_n2_e2_diff64 : f64 to f32
           %tb_n2_e2_fac = scalar.expf<afn> %tb_n2_e2_diff : f32
           %tb_n2_e2_prod = scalar.mulf %tb_n2_e2_dot, %tb_n2_e2_bi : f32
           %tb_n2_e2_scaled = scalar.mulf %tb_n2_e2_prod, %tb_n2_e2_fac : f32
-          %tb_n2_e2_val = scf.select %tb_n2_e2_gt, %tb_n2_e2_scaled, %zero_f : f32
+          %tb_n2_e2_val = scf.select %tb_n2_e2_keep, %tb_n2_e2_scaled, %zero_f : f32
           %tb_n2_e2_neg = scalar.negf %tb_n2_e2_val : f32
           %tb_n2_e3_row0 = index.add %tb_rbase, %three : index
           %tb_n2_e3_row = index.assume %tb_n2_e3_row0 [range(%tb_n2_e3_row0, 0, 63)] : index
           %tb_n2_e3_dot = vector.extract %tb2_acc_66[3] : vector<4xf32> -> f32
           %tb_n2_e3_bi = view.load %bv[%tb_n2_e3_row] : view<64xf32> -> f32
-          %tb_n2_e3_gi = view.load %gv[%tb_n2_e3_row] : view<64xf32> -> f32
-          %tb_n2_e3_gj = view.load %gv[%tb_n2_col] : view<64xf32> -> f32
+          %tb_n2_e3_gi = view.load %gv[%tb_n2_e3_row] : view<64xf64> -> f64
+          %tb_n2_e3_gj = view.load %gv[%tb_n2_col] : view<64xf64> -> f64
+          %tb_n2_e3_zi = view.load %zc[%tb_n2_e3_row] : view<64xi32> -> i32
+          %tb_n2_e3_zj = view.load %zc[%tb_n2_col] : view<64xi32> -> i32
+          %tb_n2_e3_same = scalar.cmpi eq, %tb_n2_e3_zi, %tb_n2_e3_zj : i32
           %tb_n2_e3_gt = index.cmp ugt, %tb_n2_e3_row, %tb_n2_col : index
-          %tb_n2_e3_diff = scalar.subf %tb_n2_e3_gi, %tb_n2_e3_gj : f32
+          %tb_n2_e3_keep = scalar.andi %tb_n2_e3_gt, %tb_n2_e3_same : i1
+          %tb_n2_e3_diff64 = scalar.subf %tb_n2_e3_gi, %tb_n2_e3_gj : f64
+          %tb_n2_e3_diff = scalar.fptrunc %tb_n2_e3_diff64 : f64 to f32
           %tb_n2_e3_fac = scalar.expf<afn> %tb_n2_e3_diff : f32
           %tb_n2_e3_prod = scalar.mulf %tb_n2_e3_dot, %tb_n2_e3_bi : f32
           %tb_n2_e3_scaled = scalar.mulf %tb_n2_e3_prod, %tb_n2_e3_fac : f32
-          %tb_n2_e3_val = scf.select %tb_n2_e3_gt, %tb_n2_e3_scaled, %zero_f : f32
+          %tb_n2_e3_val = scf.select %tb_n2_e3_keep, %tb_n2_e3_scaled, %zero_f : f32
           %tb_n2_e3_neg = scalar.negf %tb_n2_e3_val : f32
           %tb_n2_vec = vector.from_elements %tb_n2_e0_neg, %tb_n2_e1_neg, %tb_n2_e2_neg, %tb_n2_e3_neg : vector<4xf32>
           %tb_n2_diag = index.cmp eq, %wave, %two : index
@@ -764,53 +921,73 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
           %tb_n3_e0_row = index.assume %tb_n3_e0_row0 [range(%tb_n3_e0_row0, 0, 63)] : index
           %tb_n3_e0_dot = vector.extract %tb3_acc_97[0] : vector<4xf32> -> f32
           %tb_n3_e0_bi = view.load %bv[%tb_n3_e0_row] : view<64xf32> -> f32
-          %tb_n3_e0_gi = view.load %gv[%tb_n3_e0_row] : view<64xf32> -> f32
-          %tb_n3_e0_gj = view.load %gv[%tb_n3_col] : view<64xf32> -> f32
+          %tb_n3_e0_gi = view.load %gv[%tb_n3_e0_row] : view<64xf64> -> f64
+          %tb_n3_e0_gj = view.load %gv[%tb_n3_col] : view<64xf64> -> f64
+          %tb_n3_e0_zi = view.load %zc[%tb_n3_e0_row] : view<64xi32> -> i32
+          %tb_n3_e0_zj = view.load %zc[%tb_n3_col] : view<64xi32> -> i32
+          %tb_n3_e0_same = scalar.cmpi eq, %tb_n3_e0_zi, %tb_n3_e0_zj : i32
           %tb_n3_e0_gt = index.cmp ugt, %tb_n3_e0_row, %tb_n3_col : index
-          %tb_n3_e0_diff = scalar.subf %tb_n3_e0_gi, %tb_n3_e0_gj : f32
+          %tb_n3_e0_keep = scalar.andi %tb_n3_e0_gt, %tb_n3_e0_same : i1
+          %tb_n3_e0_diff64 = scalar.subf %tb_n3_e0_gi, %tb_n3_e0_gj : f64
+          %tb_n3_e0_diff = scalar.fptrunc %tb_n3_e0_diff64 : f64 to f32
           %tb_n3_e0_fac = scalar.expf<afn> %tb_n3_e0_diff : f32
           %tb_n3_e0_prod = scalar.mulf %tb_n3_e0_dot, %tb_n3_e0_bi : f32
           %tb_n3_e0_scaled = scalar.mulf %tb_n3_e0_prod, %tb_n3_e0_fac : f32
-          %tb_n3_e0_val = scf.select %tb_n3_e0_gt, %tb_n3_e0_scaled, %zero_f : f32
+          %tb_n3_e0_val = scf.select %tb_n3_e0_keep, %tb_n3_e0_scaled, %zero_f : f32
           %tb_n3_e0_neg = scalar.negf %tb_n3_e0_val : f32
           %tb_n3_e1_row0 = index.add %tb_rbase, %one : index
           %tb_n3_e1_row = index.assume %tb_n3_e1_row0 [range(%tb_n3_e1_row0, 0, 63)] : index
           %tb_n3_e1_dot = vector.extract %tb3_acc_97[1] : vector<4xf32> -> f32
           %tb_n3_e1_bi = view.load %bv[%tb_n3_e1_row] : view<64xf32> -> f32
-          %tb_n3_e1_gi = view.load %gv[%tb_n3_e1_row] : view<64xf32> -> f32
-          %tb_n3_e1_gj = view.load %gv[%tb_n3_col] : view<64xf32> -> f32
+          %tb_n3_e1_gi = view.load %gv[%tb_n3_e1_row] : view<64xf64> -> f64
+          %tb_n3_e1_gj = view.load %gv[%tb_n3_col] : view<64xf64> -> f64
+          %tb_n3_e1_zi = view.load %zc[%tb_n3_e1_row] : view<64xi32> -> i32
+          %tb_n3_e1_zj = view.load %zc[%tb_n3_col] : view<64xi32> -> i32
+          %tb_n3_e1_same = scalar.cmpi eq, %tb_n3_e1_zi, %tb_n3_e1_zj : i32
           %tb_n3_e1_gt = index.cmp ugt, %tb_n3_e1_row, %tb_n3_col : index
-          %tb_n3_e1_diff = scalar.subf %tb_n3_e1_gi, %tb_n3_e1_gj : f32
+          %tb_n3_e1_keep = scalar.andi %tb_n3_e1_gt, %tb_n3_e1_same : i1
+          %tb_n3_e1_diff64 = scalar.subf %tb_n3_e1_gi, %tb_n3_e1_gj : f64
+          %tb_n3_e1_diff = scalar.fptrunc %tb_n3_e1_diff64 : f64 to f32
           %tb_n3_e1_fac = scalar.expf<afn> %tb_n3_e1_diff : f32
           %tb_n3_e1_prod = scalar.mulf %tb_n3_e1_dot, %tb_n3_e1_bi : f32
           %tb_n3_e1_scaled = scalar.mulf %tb_n3_e1_prod, %tb_n3_e1_fac : f32
-          %tb_n3_e1_val = scf.select %tb_n3_e1_gt, %tb_n3_e1_scaled, %zero_f : f32
+          %tb_n3_e1_val = scf.select %tb_n3_e1_keep, %tb_n3_e1_scaled, %zero_f : f32
           %tb_n3_e1_neg = scalar.negf %tb_n3_e1_val : f32
           %tb_n3_e2_row0 = index.add %tb_rbase, %two : index
           %tb_n3_e2_row = index.assume %tb_n3_e2_row0 [range(%tb_n3_e2_row0, 0, 63)] : index
           %tb_n3_e2_dot = vector.extract %tb3_acc_97[2] : vector<4xf32> -> f32
           %tb_n3_e2_bi = view.load %bv[%tb_n3_e2_row] : view<64xf32> -> f32
-          %tb_n3_e2_gi = view.load %gv[%tb_n3_e2_row] : view<64xf32> -> f32
-          %tb_n3_e2_gj = view.load %gv[%tb_n3_col] : view<64xf32> -> f32
+          %tb_n3_e2_gi = view.load %gv[%tb_n3_e2_row] : view<64xf64> -> f64
+          %tb_n3_e2_gj = view.load %gv[%tb_n3_col] : view<64xf64> -> f64
+          %tb_n3_e2_zi = view.load %zc[%tb_n3_e2_row] : view<64xi32> -> i32
+          %tb_n3_e2_zj = view.load %zc[%tb_n3_col] : view<64xi32> -> i32
+          %tb_n3_e2_same = scalar.cmpi eq, %tb_n3_e2_zi, %tb_n3_e2_zj : i32
           %tb_n3_e2_gt = index.cmp ugt, %tb_n3_e2_row, %tb_n3_col : index
-          %tb_n3_e2_diff = scalar.subf %tb_n3_e2_gi, %tb_n3_e2_gj : f32
+          %tb_n3_e2_keep = scalar.andi %tb_n3_e2_gt, %tb_n3_e2_same : i1
+          %tb_n3_e2_diff64 = scalar.subf %tb_n3_e2_gi, %tb_n3_e2_gj : f64
+          %tb_n3_e2_diff = scalar.fptrunc %tb_n3_e2_diff64 : f64 to f32
           %tb_n3_e2_fac = scalar.expf<afn> %tb_n3_e2_diff : f32
           %tb_n3_e2_prod = scalar.mulf %tb_n3_e2_dot, %tb_n3_e2_bi : f32
           %tb_n3_e2_scaled = scalar.mulf %tb_n3_e2_prod, %tb_n3_e2_fac : f32
-          %tb_n3_e2_val = scf.select %tb_n3_e2_gt, %tb_n3_e2_scaled, %zero_f : f32
+          %tb_n3_e2_val = scf.select %tb_n3_e2_keep, %tb_n3_e2_scaled, %zero_f : f32
           %tb_n3_e2_neg = scalar.negf %tb_n3_e2_val : f32
           %tb_n3_e3_row0 = index.add %tb_rbase, %three : index
           %tb_n3_e3_row = index.assume %tb_n3_e3_row0 [range(%tb_n3_e3_row0, 0, 63)] : index
           %tb_n3_e3_dot = vector.extract %tb3_acc_97[3] : vector<4xf32> -> f32
           %tb_n3_e3_bi = view.load %bv[%tb_n3_e3_row] : view<64xf32> -> f32
-          %tb_n3_e3_gi = view.load %gv[%tb_n3_e3_row] : view<64xf32> -> f32
-          %tb_n3_e3_gj = view.load %gv[%tb_n3_col] : view<64xf32> -> f32
+          %tb_n3_e3_gi = view.load %gv[%tb_n3_e3_row] : view<64xf64> -> f64
+          %tb_n3_e3_gj = view.load %gv[%tb_n3_col] : view<64xf64> -> f64
+          %tb_n3_e3_zi = view.load %zc[%tb_n3_e3_row] : view<64xi32> -> i32
+          %tb_n3_e3_zj = view.load %zc[%tb_n3_col] : view<64xi32> -> i32
+          %tb_n3_e3_same = scalar.cmpi eq, %tb_n3_e3_zi, %tb_n3_e3_zj : i32
           %tb_n3_e3_gt = index.cmp ugt, %tb_n3_e3_row, %tb_n3_col : index
-          %tb_n3_e3_diff = scalar.subf %tb_n3_e3_gi, %tb_n3_e3_gj : f32
+          %tb_n3_e3_keep = scalar.andi %tb_n3_e3_gt, %tb_n3_e3_same : i1
+          %tb_n3_e3_diff64 = scalar.subf %tb_n3_e3_gi, %tb_n3_e3_gj : f64
+          %tb_n3_e3_diff = scalar.fptrunc %tb_n3_e3_diff64 : f64 to f32
           %tb_n3_e3_fac = scalar.expf<afn> %tb_n3_e3_diff : f32
           %tb_n3_e3_prod = scalar.mulf %tb_n3_e3_dot, %tb_n3_e3_bi : f32
           %tb_n3_e3_scaled = scalar.mulf %tb_n3_e3_prod, %tb_n3_e3_fac : f32
-          %tb_n3_e3_val = scf.select %tb_n3_e3_gt, %tb_n3_e3_scaled, %zero_f : f32
+          %tb_n3_e3_val = scf.select %tb_n3_e3_keep, %tb_n3_e3_scaled, %zero_f : f32
           %tb_n3_e3_neg = scalar.negf %tb_n3_e3_val : f32
           %tb_n3_vec = vector.from_elements %tb_n3_e0_neg, %tb_n3_e1_neg, %tb_n3_e2_neg, %tb_n3_e3_neg : vector<4xf32>
           %tb_n3_diag = index.cmp eq, %wave, %three : index
@@ -1473,7 +1650,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
           }
           %qk_j0 = index.add %tb_m, %lc : index
           %qk_j = index.assume %qk_j0 [range(%qk_j0, 0, 63)] : index
-          %qk_gj = view.load %gv[%qk_j] : view<64xf32> -> f32
+          %qk_gj = view.load %gv[%qk_j] : view<64xf64> -> f64
+          %qk_zj = view.load %zc[%qk_j] : view<64xi32> -> i32
           %qk_e0_rl0 = index.add %tb_rb0, %zero : index
           %qk_e0_rl = index.assume %qk_e0_rl0 [range(%qk_e0_rl0, 0, 15)] : index
           %qk_e0_rr0 = index.madd %rba, %sixteen, %qk_e0_rl : index
@@ -1484,12 +1662,16 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
           %qk_e0_ok = scalar.andi %qk_e0_in, %qk_e0_le : i1
           %qk_e0_jta = index.assume %qk_e0_jt0 [range(%qk_e0_jt0, 0, 191)] : index
           %qk_e0_jt = index.rem %qk_e0_jta, %sixty_four : index
-          %qk_e0_gjt = view.load %gv[%qk_e0_jt] : view<64xf32> -> f32
-          %qk_e0_diff = scalar.subf %qk_e0_gjt, %qk_gj : f32
+          %qk_e0_gjt = view.load %gv[%qk_e0_jt] : view<64xf64> -> f64
+          %qk_e0_zjt = view.load %zc[%qk_e0_jt] : view<64xi32> -> i32
+          %qk_e0_seg = scalar.cmpi eq, %qk_e0_zjt, %qk_zj : i32
+          %qk_e0_keep = scalar.andi %qk_e0_ok, %qk_e0_seg : i1
+          %qk_e0_diff64 = scalar.subf %qk_e0_gjt, %qk_gj : f64
+          %qk_e0_diff = scalar.fptrunc %qk_e0_diff64 : f64 to f32
           %qk_e0_fac = scalar.expf<afn> %qk_e0_diff : f32
           %qk_e0_dot = vector.extract %qk_acc_581[0] : vector<4xf32> -> f32
           %qk_e0_d = scalar.mulf %qk_e0_dot, %qk_e0_fac : f32
-          %qk_e0_val = scf.select %qk_e0_ok, %qk_e0_d, %zero_f : f32
+          %qk_e0_val = scf.select %qk_e0_keep, %qk_e0_d, %zero_f : f32
           view.store %qk_e0_val, %dblock[%qk_e0_rl, %qk_j] : f32, view<16x65xf32>
           %qk_e1_rl0 = index.add %tb_rb0, %one : index
           %qk_e1_rl = index.assume %qk_e1_rl0 [range(%qk_e1_rl0, 0, 15)] : index
@@ -1501,12 +1683,16 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
           %qk_e1_ok = scalar.andi %qk_e1_in, %qk_e1_le : i1
           %qk_e1_jta = index.assume %qk_e1_jt0 [range(%qk_e1_jt0, 0, 191)] : index
           %qk_e1_jt = index.rem %qk_e1_jta, %sixty_four : index
-          %qk_e1_gjt = view.load %gv[%qk_e1_jt] : view<64xf32> -> f32
-          %qk_e1_diff = scalar.subf %qk_e1_gjt, %qk_gj : f32
+          %qk_e1_gjt = view.load %gv[%qk_e1_jt] : view<64xf64> -> f64
+          %qk_e1_zjt = view.load %zc[%qk_e1_jt] : view<64xi32> -> i32
+          %qk_e1_seg = scalar.cmpi eq, %qk_e1_zjt, %qk_zj : i32
+          %qk_e1_keep = scalar.andi %qk_e1_ok, %qk_e1_seg : i1
+          %qk_e1_diff64 = scalar.subf %qk_e1_gjt, %qk_gj : f64
+          %qk_e1_diff = scalar.fptrunc %qk_e1_diff64 : f64 to f32
           %qk_e1_fac = scalar.expf<afn> %qk_e1_diff : f32
           %qk_e1_dot = vector.extract %qk_acc_581[1] : vector<4xf32> -> f32
           %qk_e1_d = scalar.mulf %qk_e1_dot, %qk_e1_fac : f32
-          %qk_e1_val = scf.select %qk_e1_ok, %qk_e1_d, %zero_f : f32
+          %qk_e1_val = scf.select %qk_e1_keep, %qk_e1_d, %zero_f : f32
           view.store %qk_e1_val, %dblock[%qk_e1_rl, %qk_j] : f32, view<16x65xf32>
           %qk_e2_rl0 = index.add %tb_rb0, %two : index
           %qk_e2_rl = index.assume %qk_e2_rl0 [range(%qk_e2_rl0, 0, 15)] : index
@@ -1518,12 +1704,16 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
           %qk_e2_ok = scalar.andi %qk_e2_in, %qk_e2_le : i1
           %qk_e2_jta = index.assume %qk_e2_jt0 [range(%qk_e2_jt0, 0, 191)] : index
           %qk_e2_jt = index.rem %qk_e2_jta, %sixty_four : index
-          %qk_e2_gjt = view.load %gv[%qk_e2_jt] : view<64xf32> -> f32
-          %qk_e2_diff = scalar.subf %qk_e2_gjt, %qk_gj : f32
+          %qk_e2_gjt = view.load %gv[%qk_e2_jt] : view<64xf64> -> f64
+          %qk_e2_zjt = view.load %zc[%qk_e2_jt] : view<64xi32> -> i32
+          %qk_e2_seg = scalar.cmpi eq, %qk_e2_zjt, %qk_zj : i32
+          %qk_e2_keep = scalar.andi %qk_e2_ok, %qk_e2_seg : i1
+          %qk_e2_diff64 = scalar.subf %qk_e2_gjt, %qk_gj : f64
+          %qk_e2_diff = scalar.fptrunc %qk_e2_diff64 : f64 to f32
           %qk_e2_fac = scalar.expf<afn> %qk_e2_diff : f32
           %qk_e2_dot = vector.extract %qk_acc_581[2] : vector<4xf32> -> f32
           %qk_e2_d = scalar.mulf %qk_e2_dot, %qk_e2_fac : f32
-          %qk_e2_val = scf.select %qk_e2_ok, %qk_e2_d, %zero_f : f32
+          %qk_e2_val = scf.select %qk_e2_keep, %qk_e2_d, %zero_f : f32
           view.store %qk_e2_val, %dblock[%qk_e2_rl, %qk_j] : f32, view<16x65xf32>
           %qk_e3_rl0 = index.add %tb_rb0, %three : index
           %qk_e3_rl = index.assume %qk_e3_rl0 [range(%qk_e3_rl0, 0, 15)] : index
@@ -1535,12 +1725,16 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.recurrent_chunk
           %qk_e3_ok = scalar.andi %qk_e3_in, %qk_e3_le : i1
           %qk_e3_jta = index.assume %qk_e3_jt0 [range(%qk_e3_jt0, 0, 191)] : index
           %qk_e3_jt = index.rem %qk_e3_jta, %sixty_four : index
-          %qk_e3_gjt = view.load %gv[%qk_e3_jt] : view<64xf32> -> f32
-          %qk_e3_diff = scalar.subf %qk_e3_gjt, %qk_gj : f32
+          %qk_e3_gjt = view.load %gv[%qk_e3_jt] : view<64xf64> -> f64
+          %qk_e3_zjt = view.load %zc[%qk_e3_jt] : view<64xi32> -> i32
+          %qk_e3_seg = scalar.cmpi eq, %qk_e3_zjt, %qk_zj : i32
+          %qk_e3_keep = scalar.andi %qk_e3_ok, %qk_e3_seg : i1
+          %qk_e3_diff64 = scalar.subf %qk_e3_gjt, %qk_gj : f64
+          %qk_e3_diff = scalar.fptrunc %qk_e3_diff64 : f64 to f32
           %qk_e3_fac = scalar.expf<afn> %qk_e3_diff : f32
           %qk_e3_dot = vector.extract %qk_acc_581[3] : vector<4xf32> -> f32
           %qk_e3_d = scalar.mulf %qk_e3_dot, %qk_e3_fac : f32
-          %qk_e3_val = scf.select %qk_e3_ok, %qk_e3_d, %zero_f : f32
+          %qk_e3_val = scf.select %qk_e3_keep, %qk_e3_d, %zero_f : f32
           view.store %qk_e3_val, %dblock[%qk_e3_rl, %qk_j] : f32, view<16x65xf32>
           kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
           scf.if %is_wave0 {

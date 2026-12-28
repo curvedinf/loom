@@ -9,12 +9,14 @@ and checks the chunked outputs and final matrices against the serial kernel.
 Output errors use the serial relative gate with a per-span floor of
 max(1e-3, 1e-3 * max|serial output|), so small outputs stay on the fixed
 1e-3 floor while large dynamic-range witnesses absorb cancellation noise.
-State errors are normalized by the maximum serial state magnitude. A
-repeated chunk launch must match byte-for-byte under the access sanitizer.
+State errors are normalized by the maximum serial state magnitude. Non-finite
+actual or expected values fail immediately. A repeated chunk launch must match
+byte-for-byte under the access sanitizer.
 """
 
 import array
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -40,15 +42,25 @@ def relative(actual, expected, count, offset=0, floor=FLOOR):
     worst = 0.0
     total = 0.0
     for i in range(offset, offset + count):
-        scale = max(abs(expected[i]), floor)
-        error = abs(actual[i] - expected[i]) / scale
+        a = actual[i]
+        e = expected[i]
+        if not (math.isfinite(a) and math.isfinite(e)):
+            return math.inf, math.inf
+        scale = max(abs(e), floor)
+        error = abs(a - e) / scale
         worst = max(worst, error)
         total += error * error
     return worst, (total / count) ** 0.5 if count else 0.0
 
 
 def max_magnitude(values, count, offset=0):
-    return max(abs(values[i]) for i in range(offset, offset + count))
+    peak = 0.0
+    for i in range(offset, offset + count):
+        value = values[i]
+        if not math.isfinite(value):
+            return math.inf
+        peak = max(peak, abs(value))
+    return peak
 
 
 def normalized(actual, expected, count, offset=0):
@@ -56,10 +68,14 @@ def normalized(actual, expected, count, offset=0):
     total = 0.0
     peak = 0.0
     for i in range(offset, offset + count):
-        error = abs(actual[i] - expected[i])
+        a = actual[i]
+        e = expected[i]
+        if not (math.isfinite(a) and math.isfinite(e)):
+            return math.inf, math.inf
+        error = abs(a - e)
         worst = max(worst, error)
         total += error * error
-        peak = max(peak, abs(expected[i]))
+        peak = max(peak, abs(e))
     scale = max(peak, FLOOR)
     return worst / scale, (total / count) ** 0.5 / scale if count else 0.0
 

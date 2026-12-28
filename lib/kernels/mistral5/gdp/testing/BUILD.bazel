@@ -118,6 +118,10 @@ _CHUNK_CASES = [
     "harsh_qk",
     "overflow_state",
     "overflow_v",
+    "zero_decay",
+    "zero_decay_edges",
+    "zero_decay_all",
+    "underflow_decay",
 ]
 
 _CHUNK_ROLES = [
