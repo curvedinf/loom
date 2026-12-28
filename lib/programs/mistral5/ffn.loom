@@ -28,13 +28,40 @@ template.decl @llm.mistral5.allreduce_rows(%rows: index, %hidden: index, %world:
 template.def<@llm.mistral5.allreduce_rows> @llm_mistral5_allreduce_rows(%rows: index, %hidden: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %buffer: buffer) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
+  %two = index.constant 2 : index
   %eight = index.constant 8 : index
-  %chunk_rows = index.constant 64 : index
+  %control = index.constant 64 : index
+  %word_bytes = index.constant 4 : index
   %word = index.constant 4 : offset
   %large_elements = index.constant 16384 : index
-  // Fixed unrolled row chunks cover the maximum 512-row prefill with eight
-  // launches per layer. Root specialization folds unused chunks away, so
-  // decode and short prefill issue one launch and two barriers per chunk.
+  // Pick the largest row block that fits the double-buffered peer arena and
+  // split the rows evenly across it. Element sums still fold ranks in
+  // ascending order, so results are independent of the block size. A larger
+  // arena turns the 512-row mixer reduce into one launch (one barrier pair)
+  // instead of eight, and a 16 MiB arena uses four 128-row blocks. The loop
+  // stays statically bounded and unrolled so the portable command schedule
+  // only carries conditional launches.
+  %arena_bytes = index.cast %collective_bytes : offset to index
+  %arena_words = index.div %arena_bytes, %word_bytes : index
+  %data_words = index.sub %arena_words, %control : index
+  %data_words_safe = index.max %data_words, %zero : index
+  %half_words = index.div %data_words_safe, %two : index
+  %max_elements = index.div %half_words, %world : index
+  %max_rows_raw = index.div %max_elements, %hidden : index
+  %max_rows = index.max %max_rows_raw, %one : index
+  %limit = index.min %rows, %max_rows : index
+  %limit_safe = index.max %limit, %one : index
+  %limit_span = index.sub %limit_safe, %one : index
+  %chunk_num = index.add %rows, %limit_span : index
+  %chunks = index.div %chunk_num, %limit_safe : index
+  %chunks_span = index.sub %chunks, %one : index
+  %balanced_num = index.add %rows, %chunks_span : index
+  %balanced = index.div %balanced_num, %chunks : index
+  %min_span = index.sub %eight, %one : index
+  %min_num = index.add %rows, %min_span : index
+  %min_rows = index.div %min_num, %eight : index
+  %chunk_rows_raw = index.max %balanced, %min_rows : index
+  %chunk_rows = index.max %chunk_rows_raw, %one : index
   scf.for %chunk = [%zero to %eight step %one] unroll {
     %row_begin = index.mul %chunk, %chunk_rows : index
     %present = index.cmp ult, %row_begin, %rows : index
