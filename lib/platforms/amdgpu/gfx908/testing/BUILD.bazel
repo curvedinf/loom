@@ -131,7 +131,7 @@ py_test(
     args = [
         "$(rootpath %s)" % _LOOM_TEST,
         "$(rootpath :gemv_q8_checks_bc)",
-        "8",
+        "31",
     ],
     data = [
         _LOOM_TEST,

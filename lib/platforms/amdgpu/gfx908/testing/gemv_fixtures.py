@@ -4,12 +4,14 @@
 """Independent gfx908 Q8_0 decode GEMV witnesses.
 
 Every scenario goes through @llm.projection.matrix with rows=1 and tag=8 so the
-linked library selects the coalesced staged provider for K in {1024, 2048,
-3072} (K=1024/2048 are multiples of 32 but not 96) and exercises output-column
-tails, inactive rows (count=0), and mixed active/inactive coverage across
-workgroups. Inputs and Q8_0 wire bytes are constructed so every product and
-partial sum is an exact dyadic value in binary32; the expected outputs are
-computed independently in Python integer arithmetic and compared bitwise.
+linked library selects shape-keyed staged providers for aligned K in {768,
+1024, 1536, 2048, 3072, 4096}, falls back to the generic Q8_0 GEMV for other
+K multiples of 32 (288, 1056, 3104), and exercises output-column tails,
+inactive rows (count=0), active multi-row counts (count>1), N<=256 one-row and
+N>256 four-row/tiled dispatch, and guard regions around the output. Inputs and
+Q8_0 wire bytes are constructed so every product and partial sum is an exact
+dyadic value in binary32; the expected outputs are computed independently in
+Python integer arithmetic and compared bitwise.
 """
 
 import struct
@@ -25,6 +27,29 @@ SCENARIOS = [
     ("k3072_n17", 3072, 17, 1, 16),
     ("k1024_n5_inactive", 1024, 5, 0, 17),
     ("k3072_n3_inactive", 3072, 3, 0, 18),
+    ("k768_n5_c1", 768, 5, 1, 21),
+    ("k768_n13_c2", 768, 13, 2, 22),
+    ("k768_n3_c0", 768, 3, 0, 23),
+    ("k1536_n7_c1", 1536, 7, 1, 24),
+    ("k1536_n17_c2", 1536, 17, 2, 25),
+    ("k1536_n3_c0", 1536, 3, 0, 26),
+    ("k4096_n5_c1", 4096, 5, 1, 27),
+    ("k4096_n11_c2", 4096, 11, 2, 28),
+    ("k4096_n3_c0", 4096, 3, 0, 29),
+    ("k288_n5_c1", 288, 5, 1, 30),
+    ("k1056_n7_c1", 1056, 7, 1, 31),
+    ("k3104_n3_c1", 3104, 3, 1, 32),
+    ("k1024_n5_c2", 1024, 5, 2, 33),
+    ("k2048_n7_c2", 2048, 7, 2, 34),
+    ("k3072_n17_c2", 3072, 17, 2, 35),
+    ("k3072_n6_c1", 3072, 6, 1, 36),
+    ("k3072_n18_c1", 3072, 18, 1, 37),
+    ("k768_n257_c1", 768, 257, 1, 41),
+    ("k1024_n257_c1", 1024, 257, 1, 42),
+    ("k1536_n257_c1", 1536, 257, 1, 43),
+    ("k2048_n257_c1", 2048, 257, 1, 44),
+    ("k3072_n257_c1", 3072, 257, 1, 45),
+    ("k4096_n257_c1", 4096, 257, 1, 46),
 ]
 
 PREFIX = """// Copyright 2026 AMD ROCm™ Software
@@ -37,8 +62,8 @@ def pack(fmt, values):
     return struct.pack(f"<{len(values)}{fmt}", *values)
 
 
-def build(k, n, active, seed):
-    assert k % 1024 == 0 and k in (1024, 2048, 3072)
+def build(k, n, count, seed):
+    assert k % 32 == 0
     blocks = k // 32
     x_int = [((i * 7 + 5) % 65) - 32 for i in range(k)]
     weights = bytearray()
@@ -57,16 +82,16 @@ def build(k, n, active, seed):
         assert abs(numerator) < (1 << 24)
         outputs.append(numerator / 1024.0)
     inputs = pack("f", [value / 8.0 for value in x_int])
-    control = pack("i", [active, 0, 0])
-    if active:
+    control = pack("i", [count, 0, 0])
+    if count > 0:
         gold = outputs
     else:
         gold = [-99.0] * n
     return inputs, bytes(weights), control, pack("f", gold)
 
 
-def scenario(name, k, n, active, seed):
-    inputs, weights, control, gold = build(k, n, active, seed)
+def scenario(name, k, n, count, seed):
+    inputs, weights, control, gold = build(k, n, count, seed)
     output_size = n + 8
     return f"""
 global.rodata.def @gemv_q8.{name}.control = bytes("{control.hex()}")
@@ -132,8 +157,8 @@ check.scenario @gemv_q8.{name}.golden {{
 def main():
     out = Path(sys.argv[1])
     parts = [PREFIX]
-    for name, k, n, active, seed in SCENARIOS:
-        parts.append(scenario(name, k, n, active, seed))
+    for name, k, n, count, seed in SCENARIOS:
+        parts.append(scenario(name, k, n, count, seed))
     out.write_text("".join(parts))
     print(f"wrote {out} ({len(SCENARIOS)} scenarios)")
 
