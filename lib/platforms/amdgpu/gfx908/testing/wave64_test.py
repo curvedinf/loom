@@ -24,7 +24,7 @@ def main():
     summary = json.loads(result.stdout)
     if (
         summary["scenario_count"] != expected
-        or summary["trial_count"] != expected
+        or summary["trial_count"] < expected
         or summary["failed_trial_count"]
         or summary["skipped_scenario_count"]
     ):

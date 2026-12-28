@@ -570,7 +570,7 @@ def macro_plan(m, k, n):
     return tile, splits, staged
 
 
-def staged_witness(m, k, n, active):
+def staged_witness(m, k, n, active, *, trials=1):
     """Dispatch-path witness for shapes that stage f16 activations.
 
     Each Q8_0 column keeps one nonzero 32-value K block and zeroes the rest,
@@ -645,7 +645,7 @@ command.def public @{name}.dispatch() launch(%count: buffer, %a: buffer, %w: buf
 }}
 
 check.scenario @{name} {{
-  check.trial[1](%trial: index, %entropy: check.entropy) {{
+  check.trial[{trials}](%trial: index, %entropy: check.entropy) {{
     %count = check.generate.fill value({active}) : tensor<1xi32>
     %a = check.generate.fill value(127) : {at}
     %w = check.generate.fill value(127) : {wt}
@@ -728,12 +728,16 @@ def wave64_witnesses():
         sources.append(body)
     # Launches that re-read enough activation bytes stage f16 first. The
     # first keeps its direct grid; the others combine staging with a split.
-    for m, k, n, active, splits in (
-        (512, 512, 1536, 500, 1),
-        (64, 4096, 1024, 60, 12),
+    # The 512-column split case repeats four trials against one fixed
+    # reference: with a partial width whose tail is under 33 columns, a
+    # mismatched partial stride makes adjacent split tiles alias and race.
+    for m, k, n, active, splits, trials in (
+        (512, 512, 1536, 500, 1, 1),
+        (64, 4096, 1024, 60, 12, 1),
+        (512, 1024, 512, 500, 3, 4),
     ):
         assert macro_plan(m, k, n)[1] == splits, (m, k, n, macro_plan(m, k, n))
-        sources.append(staged_witness(m, k, n, active))
+        sources.append(staged_witness(m, k, n, active, trials=trials))
     return "\n".join([*sorted(declarations), *sources, ""])
 
 

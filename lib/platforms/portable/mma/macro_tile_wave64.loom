@@ -1667,7 +1667,7 @@ template.def<@llm.portable.mma.wide.body_split> device @llm_portable_mma_wide_bo
   %tile = index.constant 16 : index
   %panel = index.constant 32 : index
   %panel_tail = index.constant 31 : index
-  %n_tail = index.constant 127 : index
+  %n_tail = index.sub %tn, %one : index
   %orig = index.constant 0 : offset
   %row_bytes = index.constant 72 : offset
   %two_bytes = index.constant 2 : offset
