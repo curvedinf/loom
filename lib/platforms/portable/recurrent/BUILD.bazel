@@ -28,6 +28,7 @@ loom_merge(
         "gdn.loom",
         "kda.loom",
         "mamba.loom",
+        "aiter_gdp_recurrent.loom",
         "shortconv.loom",
     ],
 )
