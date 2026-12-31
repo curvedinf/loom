@@ -174,6 +174,12 @@ template.decl @llm.mistral5.latent_relu2_moe(%C: index, %H: index, %L: index, %F
 
 template.decl @llm.mistral5.allreduce_rows(%rows: index, %hidden: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %buffer: buffer)
 
+template.decl @mistral5.wide_residual_fused_int8_g128(%rows: index, %width: index, %encoding: index, %baked_read: i1, %epsilon: f32, %count: buffer, %update: buffer, %read_weights: buffer, %write_weights: buffer, %retention: buffer, %gamma: buffer, %state: buffer, %rank: index, %world: index, %collective_base: i64, %collective_bytes: offset) -> (buffer, buffer)
+
+template.decl @llm.mistral5.dense_relu2_int8(%C: index, %D: index, %F: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: buffer, %codes: buffer, %scales: buffer, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: buffer)
+
+template.decl @llm.mistral5.latent_relu2_moe_int8(%C: index, %H: index, %L: index, %F: index, %X: index, %X_local: index, %expert_offset: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %codes: buffer, %scales: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer)
+
 template.decl @mistral5.weight.output(%parameters: buffer) -> (buffer)
 
 config.decl @mistral5.gdp_tp : index
@@ -513,6 +519,10 @@ command.def @mistral5.sparse_mixer(%layer: index, %ordinal: index, %rows: index)
 command.def @mistral5.block(%layer: index, %rows: index) launch(%parameters: buffer, %streams: buffer, %epoch: buffer, %row_table: buffer, %state: buffer) {
   %hidden = config.get @loom_port.model.hidden_size : index
   %epsilon = config.get @loom_port.model.rms_epsilon : f32
+  %fused_world = config.get @loom_port.serving.world_size : index
+  %fused_rank = config.get @loom_port.serving.rank : index
+  %fused_collective_base = config.get @loom_port.serving.collective_base : i64
+  %fused_collective_bytes = config.get @loom_port.serving.collective_bytes : offset
   %raw_baked = config.get @mistral5.baked_residual : index
   %zero = index.constant 0 : index
   %zero_offset = index.constant 0 : offset
@@ -570,7 +580,7 @@ command.def @mistral5.block(%layer: index, %rows: index) launch(%parameters: buf
       %logits = template.apply<@mistral5.weight.ffn_retention>(%layer, %parameters) : (index, buffer) -> (buffer)
       scf.yield %logits : buffer
     }
-    template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %four, %mixer_encoding, %baked, %epsilon, %epoch, %update, %ffn_read, %mixer_write, %mixer_retention, %ffn_norm, %streams, %input) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    %codes, %scales = template.apply<@mistral5.wide_residual_fused_int8_g128>(%rows, %hidden, %mixer_encoding, %baked, %epsilon, %epoch, %update, %ffn_read, %mixer_write, %mixer_retention, %ffn_norm, %streams, %fused_rank, %fused_world, %fused_collective_base, %fused_collective_bytes) : (index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, index, index, i64, offset) -> (buffer, buffer)
     scf.if %is_moe {
       %latent = index.constant 768 : index
       %expert_width = index.constant 4096 : index
@@ -612,7 +622,7 @@ command.def @mistral5.block(%layer: index, %rows: index) launch(%parameters: buf
       %expert_latent_norm = template.apply<@mistral5.weight.expert_latent_norm>(%layer, %parameters) : (index, buffer) -> (buffer)
       %router = buffer.view %expert_router[%zero_offset] : buffer -> view<[%experts]x[%hidden]xf32>
       %correction = buffer.view %expert_correction_bias[%zero_offset] : buffer -> view<[%experts]xf32>
-      template.apply<@llm.mistral5.latent_relu2_moe>(%rows, %hidden, %latent, %expert_width, %experts, %local_experts, %expert_offset, %world, %rank, %collective_base, %collective_bytes, %top, %h2l_tag, %l2h_tag, %eu_tag, %ed_tag, %su_tag, %sd_tag, %h2l_bytes, %l2h_bytes, %eu_bytes, %ed_bytes, %su_bytes, %sd_bytes, %epoch, %input, %shortcut, %router, %correction, %h2l_w, %expert_latent_norm, %l2h_w, %eu_w, %ed_w, %su_w, %sd_w, %update) : (index, index, index, index, index, index, index, index, index, i64, offset, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%experts]x[%hidden]xf32>, view<[%experts]xf32>, view<[%h2l_bytes]xi8>, buffer, view<[%l2h_bytes]xi8>, view<[%eu_bytes]xi8>, view<[%ed_bytes]xi8>, view<[%su_bytes]xi8>, view<[%sd_bytes]xi8>, buffer)
+      template.apply<@llm.mistral5.latent_relu2_moe_int8>(%rows, %hidden, %latent, %expert_width, %experts, %local_experts, %expert_offset, %world, %rank, %collective_base, %collective_bytes, %top, %h2l_tag, %l2h_tag, %eu_tag, %ed_tag, %su_tag, %sd_tag, %h2l_bytes, %l2h_bytes, %eu_bytes, %ed_bytes, %su_bytes, %sd_bytes, %epoch, %codes, %scales, %shortcut, %router, %correction, %h2l_w, %expert_latent_norm, %l2h_w, %eu_w, %ed_w, %su_w, %sd_w, %update) : (index, index, index, index, index, index, index, index, index, i64, offset, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, view<[%experts]x[%hidden]xf32>, view<[%experts]xf32>, view<[%h2l_bytes]xi8>, buffer, view<[%l2h_bytes]xi8>, view<[%eu_bytes]xi8>, view<[%ed_bytes]xi8>, view<[%su_bytes]xi8>, view<[%sd_bytes]xi8>, buffer)
     } else {
       %width = index.constant 12288 : index
       %up_tag, %up_bytes = func.call pure @mistral5.shape.ffn_up(%layer) : (index) -> (index, index)
@@ -621,7 +631,7 @@ command.def @mistral5.block(%layer: index, %rows: index) launch(%parameters: buf
       %down_tag, %down_bytes = func.call pure @mistral5.shape.ffn_down(%layer) : (index) -> (index, index)
       %down_raw = template.apply<@mistral5.weight.ffn_down>(%layer, %parameters) : (index, buffer) -> (buffer)
       %down_w = buffer.view %down_raw[%zero_offset] : buffer -> view<[%down_bytes]xi8>
-      template.apply<@llm.mistral5.dense_relu2>(%rows, %hidden, %width, %up_tag, %down_tag, %up_bytes, %down_bytes, %epoch, %input, %up_w, %down_w, %update) : (index, index, index, index, index, index, index, buffer, buffer, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer)
+      template.apply<@llm.mistral5.dense_relu2_int8>(%rows, %hidden, %width, %up_tag, %down_tag, %up_bytes, %down_bytes, %epoch, %codes, %scales, %up_w, %down_w, %update) : (index, index, index, index, index, index, index, buffer, buffer, buffer, view<[%up_bytes]xi8>, view<[%down_bytes]xi8>, buffer)
     }
     template.apply<@llm.mistral5.wide_residual>(%rows, %hidden, %one, %ffn_encoding, %baked, %epsilon, %epoch, %update, %ffn_read, %ffn_write, %ffn_retention, %ffn_norm, %streams, %input) : (index, index, index, index, i1, f32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   } else {

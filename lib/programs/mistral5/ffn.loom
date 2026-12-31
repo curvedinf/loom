@@ -5,6 +5,8 @@
 
 template.decl @llm.projection.matrix(%rows: index, %input_width: index, %output_width: index, %tag: index, %weight_bytes: index, %count: buffer, %input: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
 
+template.decl @llm.projection.matrix_int8_g128(%rows: index, %K: index, %N: index, %weight_bytes: index, %input_codes: buffer, %input_scales: buffer, %weight: view<[%weight_bytes]xi8>, %output: buffer)
+
 template.decl @llm.routing.wide_topk(%tokens: index, %experts: index, %width: index, %top: index, %scale: f32, %biased: i1, %softmax: i1, %normalization: index, %groups: index, %selected: index, %input: view<[%tokens]x[%width]xf32>, %router: view<[%experts]x[%width]xf32>, %count: view<3xi32>, %bias: view<[%experts]xf32>, %ids: view<[%tokens]x[%top]xi32>, %weights: view<[%tokens]x[%top]xf32>)
 
 template.decl @llm.ffn.latent_relu2_selected(%C: index, %D: index, %F: index, %X: index, %expert_offset: index, %T: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: view<3xi32>, %input: view<[%C]x[%D]xf32>, %ids: view<[%C]x[%T]xi32>, %weights: view<[%C]x[%T]xf32>, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: view<[%C]x[%D]xf32>)
@@ -156,6 +158,22 @@ template.def<@llm.mistral5.dense_relu2> @llm_mistral5_dense_relu2(%C: index, %D:
   template.return
 }
 
+// FFN variant consuming the INT8 G128 codes/scales emitted by the fused
+// all-reduce/RMSNorm/quant provider for the up projection.
+template.decl @llm.mistral5.dense_relu2_int8(%C: index, %D: index, %F: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: buffer, %codes: buffer, %scales: buffer, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: buffer)
+
+template.def<@llm.mistral5.dense_relu2_int8> @llm_mistral5_dense_relu2_int8(%C: index, %D: index, %F: index, %up_tag: index, %down_tag: index, %UB: index, %DB: index, %count: buffer, %codes: buffer, %scales: buffer, %up: view<[%UB]xi8>, %down: view<[%DB]xi8>, %output: buffer) where [range(%C, 1, 512), eq(%D, 3072), eq(%F, 12288)] {
+  %word = index.constant 4 : offset
+  %one = index.constant 1 : index
+  %elements = index.mul %C, %F : index
+  %bytes = index.scale %elements, %word : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %bytes : buffer
+  template.apply<@llm.projection.matrix_int8_g128>(%C, %D, %F, %UB, %codes, %scales, %up, %hidden) : (index, index, index, index, buffer, buffer, view<[%UB]xi8>, buffer)
+  kernel.launch @llm.ffn.relu2_bf16_rows[%C, %F, %one](%C, %F, %one, %count, %hidden) : [index, index, index](index, index, index, buffer, buffer)
+  template.apply<@llm.projection.matrix>(%C, %F, %D, %down_tag, %DB, %count, %hidden, %down, %output) : (index, index, index, index, index, buffer, buffer, view<[%DB]xi8>, buffer)
+  template.return
+}
+
 template.decl @llm.mistral5.latent_relu2_moe(%C: index, %H: index, %L: index, %F: index, %X: index, %X_local: index, %expert_offset: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %input: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer)
 
 template.def<@llm.mistral5.latent_relu2_moe> @llm_mistral5_latent_relu2_moe(%C: index, %H: index, %L: index, %F: index, %X: index, %X_local: index, %expert_offset: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %input: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer) where [range(%C, 1, 512), eq(%H, 3072), eq(%L, 768), eq(%F, 4096), eq(%X, 512), range(%X_local, 16, 512), eq(%T, 10)] {
@@ -209,6 +227,65 @@ template.def<@llm.mistral5.latent_relu2_moe> @llm_mistral5_latent_relu2_moe(%C: 
   %shared_hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
   %one = index.constant 1 : index
   template.apply<@llm.projection.matrix>(%C, %H, %F, %shared_up_tag, %SUB, %count, %input, %shared_up, %shared_up_buffer) : (index, index, index, index, index, buffer, buffer, view<[%SUB]xi8>, buffer)
+  kernel.launch @llm.ffn.relu2_bf16_rows[%C, %F, %one](%C, %F, %one, %count, %shared_up_buffer) : [index, index, index](index, index, index, buffer, buffer)
+  template.apply<@llm.projection.matrix>(%C, %F, %H, %shared_down_tag, %SDB, %count, %shared_up_buffer, %shared_down, %shared_hidden) : (index, index, index, index, index, buffer, buffer, view<[%SDB]xi8>, buffer)
+  kernel.launch @llm.mistral5.add_rows[%C, %H](%C, %H, %count, %routed_hidden, %shared_hidden, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.decl @llm.mistral5.latent_relu2_moe_int8(%C: index, %H: index, %L: index, %F: index, %X: index, %X_local: index, %expert_offset: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %codes: buffer, %scales: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer)
+
+template.def<@llm.mistral5.latent_relu2_moe_int8> @llm_mistral5_latent_relu2_moe_int8(%C: index, %H: index, %L: index, %F: index, %X: index, %X_local: index, %expert_offset: index, %world: index, %rank: index, %collective_base: i64, %collective_bytes: offset, %T: index, %h2l_tag: index, %l2h_tag: index, %expert_up_tag: index, %expert_down_tag: index, %shared_up_tag: index, %shared_down_tag: index, %H2LB: index, %L2HB: index, %EUB: index, %EDB: index, %SUB: index, %SDB: index, %count: buffer, %codes: buffer, %scales: buffer, %shortcut: buffer, %router: view<[%X]x[%H]xf32>, %bias: view<[%X]xf32>, %h2l: view<[%H2LB]xi8>, %latent_gamma: buffer, %l2h: view<[%L2HB]xi8>, %expert_up: view<[%EUB]xi8>, %expert_down: view<[%EDB]xi8>, %shared_up: view<[%SUB]xi8>, %shared_down: view<[%SDB]xi8>, %output: buffer) where [range(%C, 1, 512), eq(%H, 3072), eq(%L, 768), eq(%F, 4096), eq(%X, 512), range(%X_local, 16, 512), eq(%T, 10)] {
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %selection_elements = index.mul %C, %T : index
+  %selection_bytes = index.scale %selection_elements, %word : index, offset -> offset
+  %ids_buffer = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %weights_buffer = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %ids = buffer.view %ids_buffer[%origin] : buffer -> view<[%C]x[%T]xi32>
+  %weights = buffer.view %weights_buffer[%origin] : buffer -> view<[%C]x[%T]xf32>
+  %count_view = buffer.view %count[%origin] : buffer -> view<3xi32>
+  %input_view = buffer.view %shortcut[%origin] : buffer -> view<[%C]x[%H]xf32>
+  %scale = scalar.constant 3.1600000000000001 : f32
+  %biased = scalar.constant true : i1
+  %softmax = scalar.constant false : i1
+  %ungrouped = index.constant 0 : index
+  template.apply<@llm.routing.wide_topk>(%C, %X, %H, %T, %scale, %biased, %softmax, %ungrouped, %ungrouped, %ungrouped, %input_view, %router, %count_view, %bias, %ids, %weights) : (index, index, index, index, f32, i1, i1, index, index, index, view<[%C]x[%H]xf32>, view<[%X]x[%H]xf32>, view<3xi32>, view<[%X]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>)
+  %latent_elements = index.mul %C, %L : index
+  %latent_bytes = index.scale %latent_elements, %word : index, offset -> offset
+  %latent_buffer = buffer.alloca<global> align(256) %latent_bytes : buffer
+  %routed_buffer = buffer.alloca<global> align(256) %latent_bytes : buffer
+  %normalized_buffer = buffer.alloca<global> align(256) %latent_bytes : buffer
+  %latent = buffer.view %latent_buffer[%origin] : buffer -> view<[%C]x[%L]xf32>
+  %routed = buffer.view %routed_buffer[%origin] : buffer -> view<[%C]x[%L]xf32>
+  template.apply<@llm.projection.matrix>(%C, %H, %L, %h2l_tag, %H2LB, %count, %shortcut, %h2l, %latent_buffer) : (index, index, index, index, index, buffer, buffer, view<[%H2LB]xi8>, buffer)
+  template.apply<@llm.ffn.latent_relu2_selected>(%C, %L, %F, %X_local, %expert_offset, %T, %expert_up_tag, %expert_down_tag, %EUB, %EDB, %count_view, %latent, %ids, %weights, %expert_up, %expert_down, %routed) : (index, index, index, index, index, index, index, index, index, index, view<3xi32>, view<[%C]x[%L]xf32>, view<[%C]x[%T]xi32>, view<[%C]x[%T]xf32>, view<[%EUB]xi8>, view<[%EDB]xi8>, view<[%C]x[%L]xf32>)
+  %c1 = index.constant 1 : index
+  %zero_offset = index.constant 0 : offset
+  %multi_rank = index.cmp ugt, %world, %c1 : index
+  scf.if %multi_rank {
+    %collective_elements = index.mul %C, %L : index
+    %large_collective = index.constant 16384 : index
+    %use_large = index.cmp uge, %collective_elements, %large_collective : index
+    scf.if %use_large {
+      kernel.launch @llm.collective.allreduce_large(%collective_elements, %rank, %world, %routed_buffer, %routed_buffer, %collective_base, %collective_bytes, %zero_offset, %zero_offset) : (index, index, index, buffer, buffer, i64, offset, offset, offset)
+    } else {
+      kernel.launch @llm.collective.allreduce(%collective_elements, %rank, %world, %routed_buffer, %routed_buffer, %collective_base, %collective_bytes, %zero_offset, %zero_offset) : (index, index, index, buffer, buffer, i64, offset, offset, offset)
+    }
+  }
+  %epsilon = scalar.constant 9.9999997473787516e-06 : f32
+  kernel.launch @llm.mistral5.rms_rows[%C, %L](%C, %L, %epsilon, %count, %routed_buffer, %latent_gamma, %normalized_buffer) : [index, index](index, index, f32, buffer, buffer, buffer, buffer)
+  %hidden_elements = index.mul %C, %H : index
+  %hidden_bytes = index.scale %hidden_elements, %word : index, offset -> offset
+  %routed_hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  template.apply<@llm.projection.matrix>(%C, %L, %H, %l2h_tag, %L2HB, %count, %normalized_buffer, %l2h, %routed_hidden) : (index, index, index, index, index, buffer, buffer, view<[%L2HB]xi8>, buffer)
+  // Shared width is 4096, so allocate its exact separate staging extent.
+  %shared_elements = index.mul %C, %F : index
+  %shared_bytes = index.scale %shared_elements, %word : index, offset -> offset
+  %shared_up_buffer = buffer.alloca<global> align(256) %shared_bytes : buffer
+  %shared_hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %one = index.constant 1 : index
+  template.apply<@llm.projection.matrix_int8_g128>(%C, %H, %F, %SUB, %codes, %scales, %shared_up, %shared_up_buffer) : (index, index, index, index, buffer, buffer, view<[%SUB]xi8>, buffer)
   kernel.launch @llm.ffn.relu2_bf16_rows[%C, %F, %one](%C, %F, %one, %count, %shared_up_buffer) : [index, index, index](index, index, index, buffer, buffer)
   template.apply<@llm.projection.matrix>(%C, %F, %H, %shared_down_tag, %SDB, %count, %shared_up_buffer, %shared_down, %shared_hidden) : (index, index, index, index, index, buffer, buffer, view<[%SDB]xi8>, buffer)
   kernel.launch @llm.mistral5.add_rows[%C, %H](%C, %H, %count, %routed_hidden, %shared_hidden, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
