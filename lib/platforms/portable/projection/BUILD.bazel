@@ -36,6 +36,7 @@ loom_merge(
         "aiter_q8_dense.loom",
         "aiter_q8_k384.loom",
         "aiter_q8_tiled.loom",
+        "zz_aiter_packed_projection.loom",
     ],
     visibility = ["//lib/platforms/portable:__pkg__"],
 )
