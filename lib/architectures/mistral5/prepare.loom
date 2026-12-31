@@ -27,6 +27,7 @@ func.decl @loom_port.config.weight_source(%primary: buffer) -> (i32)
 global.rodata.def @mistral5.mtp_weight_policy = bytes("776569676874732e6c6f6f6d")
 
 template.decl @ordinary.bind_options(%stage: i32, %options: buffer)
+template.decl @ordinary.bind_decode_options(%stage: i32, %options: buffer)
 
 func.def @mistral5.option_key_equal(%json: buffer, %begin: i64, %length: i64, %key: buffer) -> (i1) {
   %bounded_begin = scalar.assume %begin [range(%begin, 0, 9223372036854775807)] : i64
@@ -83,12 +84,14 @@ func.def @mistral5.option_span(%options: buffer, %fields: buffer, %count: i64, %
   func.return %begin, %length, %kind, %found : i64, i64, i64, i1
 }
 
-template.def<@ordinary.bind_options> priority(10) @mistral5.bind_options(%stage: i32, %options: buffer) {
+func.def @mistral5.bind_phase_options(%stage: i32, %options: buffer, %decode: i32) {
   %object_type = scalar.constant 2 : i32
   %number_type = scalar.constant 1 : i64
   %zero64 = scalar.constant 0 : i64
   %one64 = scalar.constant 1 : i64
   %four64 = scalar.constant 4 : i64
+  %five64 = scalar.constant 5 : i64
+  %zero32 = scalar.constant 0 : i32
   %rank_config_key = buffer.constant utf8("loom_port.serving.rank") : buffer
   %world_config_key = buffer.constant utf8("loom_port.serving.world_size") : buffer
   %base_config_key = buffer.constant utf8("loom_port.serving.collective_base") : buffer
@@ -105,14 +108,17 @@ template.def<@ordinary.bind_options> priority(10) @mistral5.bind_options(%stage:
     func.call @config_i64(%stage, %base_config_key, %zero64) : (i32, buffer, i64)
     func.call @config_i64(%stage, %bytes_config_key, %zero64) : (i32, buffer, i64)
   } else {
-    %count_matches = scalar.cmpi eq, %field_count, %four64 : i64
+    %is_four = scalar.cmpi eq, %field_count, %four64 : i64
+    %is_five = scalar.cmpi eq, %field_count, %five64 : i64
+    %count_matches = scalar.ori %is_four, %is_five : i1
     %count32 = scalar.extui %count_matches : i1 to i32
-    %count_error = buffer.constant utf8("Mistral5 model options must contain exactly loom_rank, loom_world_size, loom_collective_base and loom_collective_bytes") : buffer
+    %count_error = buffer.constant utf8("Mistral5 model options must contain four or five recognized JSON integer fields") : buffer
     func.call @require(%count32, %count_error) : (i32, buffer)
     %rank_key = buffer.constant utf8("loom_rank") : buffer
     %world_key = buffer.constant utf8("loom_world_size") : buffer
     %base_key = buffer.constant utf8("loom_collective_base") : buffer
     %bytes_key = buffer.constant utf8("loom_collective_bytes") : buffer
+    %decode_base_key = buffer.constant utf8("loom_collective_decode_base") : buffer
     %rank_begin, %rank_length, %rank_kind, %rank_found = func.call @mistral5.option_span(%options, %fields, %field_count, %rank_key) : (buffer, buffer, i64, buffer) -> (i64, i64, i64, i1)
     %world_begin, %world_length, %world_kind, %world_found = func.call @mistral5.option_span(%options, %fields, %field_count, %world_key) : (buffer, buffer, i64, buffer) -> (i64, i64, i64, i1)
     %base_begin, %base_length, %base_kind, %base_found = func.call @mistral5.option_span(%options, %fields, %field_count, %base_key) : (buffer, buffer, i64, buffer) -> (i64, i64, i64, i1)
@@ -129,20 +135,40 @@ template.def<@ordinary.bind_options> priority(10) @mistral5.bind_options(%stage:
     %number_all = scalar.andi %number0, %number1 : i1
     %keys_ok = scalar.andi %found_all, %number_all : i1
     %keys_ok32 = scalar.extui %keys_ok : i1 to i32
-    %keys_error = buffer.constant utf8("Mistral5 exclusivity options must be four recognized JSON integer fields") : buffer
+    %keys_error = buffer.constant utf8("Mistral5 collective options must be recognized JSON integer fields") : buffer
     func.call @require(%keys_ok32, %keys_error) : (i32, buffer)
     %rank = func.call @parse_i64(%options, %rank_begin, %rank_length) : (buffer, i64, i64) -> (i64)
     %world = func.call @parse_i64(%options, %world_begin, %world_length) : (buffer, i64, i64) -> (i64)
     %base = func.call @parse_i64(%options, %base_begin, %base_length) : (buffer, i64, i64) -> (i64)
     %bytes = func.call @parse_i64(%options, %bytes_begin, %bytes_length) : (buffer, i64, i64) -> (i64)
+    %decode_base = scf.if %is_five -> (i64) {
+      %db_begin, %db_length, %db_kind, %db_found = func.call @mistral5.option_span(%options, %fields, %field_count, %decode_base_key) : (buffer, buffer, i64, buffer) -> (i64, i64, i64, i1)
+      %db_number = scalar.cmpi eq, %db_kind, %number_type : i64
+      %db_ok = scalar.andi %db_found, %db_number : i1
+      %db_ok32 = scalar.extui %db_ok : i1 to i32
+      %db_error = buffer.constant utf8("phase-selected options require an integer loom_collective_decode_base") : buffer
+      func.call @require(%db_ok32, %db_error) : (i32, buffer)
+      %parsed = func.call @parse_i64(%options, %db_begin, %db_length) : (buffer, i64, i64) -> (i64)
+      scf.yield %parsed : i64
+    } else {
+      scf.yield %base : i64
+    }
+    %decode_nonzero = scalar.cmpi ne, %decode, %zero32 : i32
+    %selected_base = scf.if %decode_nonzero -> (i64) {
+      scf.yield %decode_base : i64
+    } else {
+      scf.yield %base : i64
+    }
     %rank_nonnegative = scalar.cmpi sge, %rank, %zero64 : i64
     %world_positive = scalar.cmpi sgt, %world, %zero64 : i64
     %rank_below_world = scalar.cmpi slt, %rank, %world : i64
     %base_nonnegative = scalar.cmpi sge, %base, %zero64 : i64
     %bytes_nonnegative = scalar.cmpi sge, %bytes, %zero64 : i64
+    %decode_nonneg = scalar.cmpi sge, %decode_base, %zero64 : i64
     %multi_rank = scalar.cmpi sgt, %world, %one64 : i64
     %base_positive = scalar.cmpi sgt, %base, %zero64 : i64
     %bytes_positive = scalar.cmpi sgt, %bytes, %zero64 : i64
+    %decode_positive = scalar.cmpi sgt, %decode_base, %zero64 : i64
     %multi_base = scf.if %multi_rank -> (i1) {
       scf.yield %base_positive : i1
     } else {
@@ -153,18 +179,36 @@ template.def<@ordinary.bind_options> priority(10) @mistral5.bind_options(%stage:
     } else {
       scf.yield %bytes_nonnegative : i1
     }
+    %multi_decode = scf.if %multi_rank -> (i1) {
+      scf.yield %decode_positive : i1
+    } else {
+      scf.yield %decode_nonneg : i1
+    }
     %valid0 = scalar.andi %rank_nonnegative, %world_positive : i1
     %valid1 = scalar.andi %rank_below_world, %multi_base : i1
     %valid2 = scalar.andi %multi_bytes, %valid0 : i1
-    %valid = scalar.andi %valid2, %valid1 : i1
+    %valid3 = scalar.andi %valid1, %valid2 : i1
+    %valid = scalar.andi %valid3, %multi_decode : i1
     %valid32 = scalar.extui %valid : i1 to i32
-    %valid_error = buffer.constant utf8("Mistral5 exclusivity options require 0 <= rank < world_size and a nonzero collective arena for multiple ranks") : buffer
+    %valid_error = buffer.constant utf8("Mistral5 collective options require 0 <= rank < world_size and nonzero collective arenas for multiple ranks") : buffer
     func.call @require(%valid32, %valid_error) : (i32, buffer)
     func.call @config_i64(%stage, %rank_config_key, %rank) : (i32, buffer, i64)
     func.call @config_i64(%stage, %world_config_key, %world) : (i32, buffer, i64)
-    func.call @config_i64(%stage, %base_config_key, %base) : (i32, buffer, i64)
+    func.call @config_i64(%stage, %base_config_key, %selected_base) : (i32, buffer, i64)
     func.call @config_i64(%stage, %bytes_config_key, %bytes) : (i32, buffer, i64)
   }
+  func.return
+}
+
+template.def<@ordinary.bind_options> priority(10) @mistral5.bind_options(%stage: i32, %options: buffer) {
+  %zero = scalar.constant 0 : i32
+  func.call @mistral5.bind_phase_options(%stage, %options, %zero) : (i32, buffer, i32)
+  template.return
+}
+
+template.def<@ordinary.bind_decode_options> priority(10) @mistral5.bind_decode_options(%stage: i32, %options: buffer) {
+  %one = scalar.constant 1 : i32
+  func.call @mistral5.bind_phase_options(%stage, %options, %one) : (i32, buffer, i32)
   template.return
 }
 
