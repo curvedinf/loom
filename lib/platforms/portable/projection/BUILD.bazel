@@ -33,6 +33,9 @@ loom_merge(
         "wide_head.loom",
         "//lib/platforms/portable/mma:gate_up.loom",
         "//lib/platforms/portable/mma:macro_tile_wave64.loom",
+        "aiter_q8_dense.loom",
+        "aiter_q8_k384.loom",
+        "aiter_q8_tiled.loom",
     ],
     visibility = ["//lib/platforms/portable:__pkg__"],
 )
