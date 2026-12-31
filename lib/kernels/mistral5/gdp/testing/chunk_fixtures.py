@@ -244,9 +244,9 @@ def case(
         for role, v in tensors.items()
     )
     launch = (
-        f"kernel.launch @llm.mistral5.gdp.{{kernel}}[%heads, %vd, %spans](%tokens, %heads, %kd, %vd, %updates, "
+        f"kernel.launch @llm.mistral5.gdp.{{kernel}}[%heads, %vd](%tokens, %heads, %kd, %vd, %updates, "
         "%layer, %epoch, %rows, %query, %key, %value, %decays, %betas, %state, %output) : "
-        "[index, index, index](index, index, index, index, index, offset, buffer, buffer, buffer, buffer, "
+        "[index, index](index, index, index, index, index, offset, buffer, buffer, buffer, buffer, "
         "buffer, buffer, buffer, buffer, buffer)"
     )
     constants = (
@@ -313,9 +313,9 @@ check.scenario @{name}.serial_run {{
 """
 
 
-DECLARATIONS = """kernel.decl @llm.mistral5.gdp.recurrent_chunk(%heads: index, %vd: index, %spans: index) launch(%tokens: index, %state_heads: index, %kd: index, %value_width: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer)
+DECLARATIONS = """kernel.decl @llm.mistral5.gdp.recurrent_chunk(%heads: index, %vd: index) launch(%tokens: index, %state_heads: index, %kd: index, %value_width: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer)
 
-kernel.decl @llm.mistral5.gdp.recurrent_register(%heads: index, %vd: index, %spans: index) launch(%tokens: index, %state_heads: index, %kd: index, %value_width: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer)
+kernel.decl @llm.mistral5.gdp.recurrent_register(%heads: index, %vd: index) launch(%tokens: index, %state_heads: index, %kd: index, %value_width: index, %updates: index, %layer: offset, %epoch: buffer, %rows: buffer, %query: buffer, %key: buffer, %value: buffer, %decays: buffer, %betas: buffer, %state: buffer, %output: buffer)
 """
 
 

@@ -234,7 +234,7 @@ def fixture(name, capacity, count, position, fork, *, handoff=False, baked=False
         f"command.def @{root}.actual() launch({args}) {{",
     ]
     parameters = dict(
-        tokens=capacity, spans=1, heads=HEADS, kd=KEY, vd=VALUE, updates=UPDATES
+        tokens=capacity, heads=HEADS, kd=KEY, vd=VALUE, updates=UPDATES
     )
     lines.extend(
         f"  %{arg} = index.constant {n} : index" for arg, n in parameters.items()
@@ -254,7 +254,7 @@ def fixture(name, capacity, count, position, fork, *, handoff=False, baked=False
             f"%{control if arg == 'epoch' else arg}" for arg in launch_args
         )
         lines.append(
-            f"  command.launch @mistral5.gdp[%tokens, %spans, %heads, %kd, %vd, %updates, %zero, %zero, %zero, %zero, %eps, %baked, %world, %rank]({operands}) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1, index, index]("
+            f"  command.launch @mistral5.gdp[%tokens, %heads, %kd, %vd, %updates, %zero, %zero, %zero, %zero, %eps, %baked, %world, %rank]({operands}) : [index, index, index, index, index, offset, offset, offset, offset, f32, i1, index, index]("
             + ", ".join(["buffer"] * len(launch_args))
             + ")"
         )
@@ -307,7 +307,6 @@ def production_root(name, key_width):
     types = ", ".join("buffer" for _ in names)
     return f"""command.def @mistral5.gdp.{name}.actual() launch({args}) {{
   %tokens = index.constant 512 : index
-  %spans = index.constant 1 : index
   %heads = index.constant 24 : index
   %kd = index.constant {key_width} : index
   %vd = index.constant 64 : index
@@ -317,7 +316,7 @@ def production_root(name, key_width):
   %baked = scalar.constant true : i1
   %world = index.constant 1 : index
   %rank = index.constant 0 : index
-  command.launch @mistral5.gdp[%tokens, %spans, %heads, %kd, %vd, %updates, %origin, %origin, %origin, %origin, %eps, %baked, %world, %rank]({arguments}) : [index, index, index, index, index, index, offset, offset, offset, offset, f32, i1, index, index]({types})
+  command.launch @mistral5.gdp[%tokens, %heads, %kd, %vd, %updates, %origin, %origin, %origin, %origin, %eps, %baked, %world, %rank]({arguments}) : [index, index, index, index, index, offset, offset, offset, offset, f32, i1, index, index]({types})
   command.return
 }}"""
 

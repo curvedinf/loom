@@ -7,6 +7,8 @@ func.decl pure @llm.portable.recurrent.conv4(%x0: f32, %x1: f32, %x2: f32, %x3: 
 
 func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
 
+func.decl readonly @llm.mistral5.gdp.span_count(%epoch: buffer) -> (index)
+
 func.decl @llm.mistral5.gdp.span(%epoch: buffer, %rows: buffer, %span: index, %layer: offset) -> (index, index, offset, offset, i1)
 
 func.decl @llm.mistral5.gdp.silu(%x: f32) -> (f32)
@@ -78,13 +80,17 @@ func.def inline @llm.mistral5.gdp.convolve_channel(%tokens: index, %channels: in
   func.return
 }
 
-kernel.def @llm.mistral5.gdp.convolution(%channels: index, %spans: index) {
+kernel.def @llm.mistral5.gdp.convolution(%channels: index) {
   %one = index.constant 1 : index
-  kernel.launch.config workgroups(%channels, %spans, %one) workgroup_size(%one, %one, %one) : index
+  kernel.launch.config workgroups(%channels, %one, %one) workgroup_size(%one, %one, %one) : index
 } launch(%tokens: index, %channels: index, %layer: offset, %weight_origin: offset, %weight_channels: index, %full_group: index, %local_group: index, %head_base: index, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer) {
-  %span = kernel.workgroup.id<y> : index
+  %span_zero = index.constant 0 : index
+  %span_one = index.constant 1 : index
   %channel = kernel.workgroup.id<x> : index
-  func.call @llm.mistral5.gdp.convolve_channel(%tokens, %channels, %channel, %span, %layer, %weight_origin, %weight_channels, %full_group, %local_group, %head_base, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  %span_count = func.call readonly @llm.mistral5.gdp.span_count(%epoch) : (buffer) -> (index)
+  scf.for %span = [%span_zero to %span_count step %span_one] {
+    func.call @llm.mistral5.gdp.convolve_channel(%tokens, %channels, %channel, %span, %layer, %weight_origin, %weight_channels, %full_group, %local_group, %head_base, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
   kernel.return
 }
 
@@ -193,7 +199,7 @@ func.def inline @llm.mistral5.gdp.convolve_tile(%tokens: index, %channels: index
   func.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_tiled(%channels: index, %spans: index, %tokens: index) {
+kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_tiled(%channels: index, %tokens: index) {
   %one = index.constant 1 : index
   %threads = target.subgroup.size : index
   %padding = index.sub %threads, %one : index
@@ -203,20 +209,24 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_til
   %tile_tail = index.constant 15 : index
   %tile_rounded = index.add %tokens, %tile_tail : index
   %tiles = index.div %tile_rounded, %tile : index
-  kernel.launch.config workgroups(%groups, %spans, %tiles) workgroup_size(%threads, %one, %one) : index
+  kernel.launch.config workgroups(%groups, %one, %tiles) workgroup_size(%threads, %one, %one) : index
 } launch(%tokens: index, %channels: index, %layer: offset, %weight_origin: offset, %weight_channels: index, %full_group: index, %local_group: index, %head_base: index, %epoch: buffer, %rows: buffer, %input: buffer, %weights: buffer, %state: buffer, %output: buffer) {
-  %span = kernel.workgroup.id<y> : index
-  %group = kernel.workgroup.id<x> : index
-  %tile = kernel.workgroup.id<z> : index
-  %lane = kernel.workitem.id<x> : index
-  %threads = target.subgroup.size : index
-  %sixteen = index.constant 16 : index
-  %channel = index.madd %group, %threads, %lane : index
-  %small = index.cmp ule, %tokens, %sixteen : index
-  scf.if %small {
-    func.call @llm.mistral5.gdp.convolve_channel(%tokens, %channels, %channel, %span, %layer, %weight_origin, %weight_channels, %full_group, %local_group, %head_base, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
-  } else {
-    func.call @llm.mistral5.gdp.convolve_tile(%tokens, %channels, %channel, %span, %tile, %layer, %weight_origin, %weight_channels, %full_group, %local_group, %head_base, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  %span_zero = index.constant 0 : index
+  %span_one = index.constant 1 : index
+  %span_count = func.call readonly @llm.mistral5.gdp.span_count(%epoch) : (buffer) -> (index)
+  scf.for %span = [%span_zero to %span_count step %span_one] {
+    %group = kernel.workgroup.id<x> : index
+    %tile = kernel.workgroup.id<z> : index
+    %lane = kernel.workitem.id<x> : index
+    %threads = target.subgroup.size : index
+    %sixteen = index.constant 16 : index
+    %channel = index.madd %group, %threads, %lane : index
+    %small = index.cmp ule, %tokens, %sixteen : index
+    scf.if %small {
+      func.call @llm.mistral5.gdp.convolve_channel(%tokens, %channels, %channel, %span, %layer, %weight_origin, %weight_channels, %full_group, %local_group, %head_base, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+    } else {
+      func.call @llm.mistral5.gdp.convolve_tile(%tokens, %channels, %channel, %span, %tile, %layer, %weight_origin, %weight_channels, %full_group, %local_group, %head_base, %epoch, %rows, %input, %weights, %state, %output) : (index, index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+    }
   }
   kernel.return
 }
@@ -233,7 +243,7 @@ func.def inline @llm.mistral5.gdp.convolution_cell(%tokens: index, %channels: in
   func.return
 }
 
-kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv_tiled(%q_channels_c: index, %k_channels_c: index, %v_channels_c: index, %spans_c: index, %tokens_c: index) {
+kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv_tiled(%q_channels_c: index, %k_channels_c: index, %v_channels_c: index, %tokens_c: index) {
   %one = index.constant 1 : index
   %threads = target.subgroup.size : index
   %padding = index.sub %threads, %one : index
@@ -249,7 +259,7 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv
   %tile_tail = index.constant 15 : index
   %tile_rounded = index.add %tokens_c, %tile_tail : index
   %tiles = index.div %tile_rounded, %tile : index
-  kernel.launch.config workgroups(%groups, %spans_c, %tiles) workgroup_size(%threads, %one, %one) : index
+  kernel.launch.config workgroups(%groups, %one, %tiles) workgroup_size(%threads, %one, %one) : index
 } launch(%tokens: index, %q_channels: index, %k_channels: index, %v_channels: index, %q_layer: offset, %q_origin: offset, %q_weight_channels: index, %q_full_group: index, %q_local_group: index, %q_head_base: index, %k_layer: offset, %k_origin: offset, %k_weight_channels: index, %k_full_group: index, %k_local_group: index, %k_head_base: index, %v_layer: offset, %v_origin: offset, %v_weight_channels: index, %v_full_group: index, %v_local_group: index, %v_head_base: index, %epoch: buffer, %rows: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %q_weights: buffer, %k_weights: buffer, %v_weights: buffer, %state: buffer, %q_output: buffer, %k_output: buffer, %v_output: buffer) {
   %one = index.constant 1 : index
   %threads = target.subgroup.size : index
@@ -260,26 +270,30 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv
   %q_groups = index.div %q_rounded, %threads : index
   %k_groups = index.div %k_rounded, %threads : index
   %qk_groups = index.add %q_groups, %k_groups : index
-  %span = kernel.workgroup.id<y> : index
-  %group = kernel.workgroup.id<x> : index
-  %tile = kernel.workgroup.id<z> : index
-  %lane = kernel.workitem.id<x> : index
-  %sixteen = index.constant 16 : index
-  %small = index.cmp ule, %tokens, %sixteen : index
-  %is_q = index.cmp ult, %group, %q_groups : index
-  %is_k = index.cmp ult, %group, %qk_groups : index
-  scf.if %is_q {
-    %channel = index.madd %group, %threads, %lane : index
-    func.call @llm.mistral5.gdp.convolution_cell(%tokens, %q_channels, %channel, %span, %tile, %small, %q_layer, %q_origin, %q_weight_channels, %q_full_group, %q_local_group, %q_head_base, %epoch, %rows, %q_input, %q_weights, %state, %q_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
-  } else {
-    scf.if %is_k {
-      %kg = index.sub %group, %q_groups : index
-      %channel = index.madd %kg, %threads, %lane : index
-      func.call @llm.mistral5.gdp.convolution_cell(%tokens, %k_channels, %channel, %span, %tile, %small, %k_layer, %k_origin, %k_weight_channels, %k_full_group, %k_local_group, %k_head_base, %epoch, %rows, %k_input, %k_weights, %state, %k_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  %span_zero = index.constant 0 : index
+  %span_one = index.constant 1 : index
+  %span_count = func.call readonly @llm.mistral5.gdp.span_count(%epoch) : (buffer) -> (index)
+  scf.for %span = [%span_zero to %span_count step %span_one] {
+    %group = kernel.workgroup.id<x> : index
+    %tile = kernel.workgroup.id<z> : index
+    %lane = kernel.workitem.id<x> : index
+    %sixteen = index.constant 16 : index
+    %small = index.cmp ule, %tokens, %sixteen : index
+    %is_q = index.cmp ult, %group, %q_groups : index
+    %is_k = index.cmp ult, %group, %qk_groups : index
+    scf.if %is_q {
+      %channel = index.madd %group, %threads, %lane : index
+      func.call @llm.mistral5.gdp.convolution_cell(%tokens, %q_channels, %channel, %span, %tile, %small, %q_layer, %q_origin, %q_weight_channels, %q_full_group, %q_local_group, %q_head_base, %epoch, %rows, %q_input, %q_weights, %state, %q_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
     } else {
-      %vg = index.sub %group, %qk_groups : index
-      %channel = index.madd %vg, %threads, %lane : index
-      func.call @llm.mistral5.gdp.convolution_cell(%tokens, %v_channels, %channel, %span, %tile, %small, %v_layer, %v_origin, %v_weight_channels, %v_full_group, %v_local_group, %v_head_base, %epoch, %rows, %v_input, %v_weights, %state, %v_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+      scf.if %is_k {
+        %kg = index.sub %group, %q_groups : index
+        %channel = index.madd %kg, %threads, %lane : index
+        func.call @llm.mistral5.gdp.convolution_cell(%tokens, %k_channels, %channel, %span, %tile, %small, %k_layer, %k_origin, %k_weight_channels, %k_full_group, %k_local_group, %k_head_base, %epoch, %rows, %k_input, %k_weights, %state, %k_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+      } else {
+        %vg = index.sub %group, %qk_groups : index
+        %channel = index.madd %vg, %threads, %lane : index
+        func.call @llm.mistral5.gdp.convolution_cell(%tokens, %v_channels, %channel, %span, %tile, %small, %v_layer, %v_origin, %v_weight_channels, %v_full_group, %v_local_group, %v_head_base, %epoch, %rows, %v_input, %v_weights, %state, %v_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+      }
     }
   }
   kernel.return
@@ -287,9 +301,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv
 
 // Decode-sized fused Q/K/V convolution plus decay. The first workgroups cover
 // the three convolution widths; the final workgroup covers token/head decay
-// pairs. This is selected only for a single short span, so the grid has one
-// tile and one span and the decay work is not replicated.
-kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv_decay_tiled(%q_channels_c: index, %k_channels_c: index, %v_channels_c: index, %heads_c: index, %spans_c: index, %tokens_c: index) {
+// pairs. This is selected only for short token counts; each convolution
+// workgroup loops over the active spans while decay runs once per token/head.
+kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv_decay_tiled(%q_channels_c: index, %k_channels_c: index, %v_channels_c: index, %heads_c: index, %tokens_c: index) {
   %one = index.constant 1 : index
   %threads = target.subgroup.size : index
   %padding = index.sub %threads, %one : index
@@ -302,7 +316,7 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv
   %qk_groups = index.add %q_groups, %k_groups : index
   %conv_groups = index.add %qk_groups, %v_groups : index
   %groups = index.add %conv_groups, %heads_c : index
-  kernel.launch.config workgroups(%groups, %spans_c, %one) workgroup_size(%threads, %one, %one) : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%tokens: index, %q_channels: index, %k_channels: index, %v_channels: index, %q_layer: offset, %q_origin: offset, %q_weight_channels: index, %q_full_group: index, %q_local_group: index, %q_head_base: index, %k_layer: offset, %k_origin: offset, %k_weight_channels: index, %k_full_group: index, %k_local_group: index, %k_head_base: index, %v_layer: offset, %v_origin: offset, %v_weight_channels: index, %v_full_group: index, %v_local_group: index, %v_head_base: index, %epoch: buffer, %rows: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %q_weights: buffer, %k_weights: buffer, %v_weights: buffer, %state: buffer, %q_output: buffer, %k_output: buffer, %v_output: buffer, %heads: index, %baked_decay: i1, %decay_count: buffer, %decays: buffer, %a: buffer, %bias: buffer, %decay_output: buffer) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
@@ -317,7 +331,8 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv
   %qk_groups = index.add %q_groups, %k_groups : index
   %conv_groups = index.add %qk_groups, %v_groups : index
   %heads_safe = index.assume %heads [range(%heads, 1, 1048576)] : index
-  %span = kernel.workgroup.id<y> : index
+  %span_zero = index.constant 0 : index
+  %span_one = index.constant 1 : index
   %group = kernel.workgroup.id<x> : index
   %lane = kernel.workitem.id<x> : index
   %sixteen = index.constant 16 : index
@@ -325,28 +340,31 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv
   %is_q = index.cmp ult, %group, %q_groups : index
   %is_k = index.cmp ult, %group, %qk_groups : index
   %is_conv = index.cmp ult, %group, %conv_groups : index
+  %span_count = func.call readonly @llm.mistral5.gdp.span_count(%epoch) : (buffer) -> (index)
   scf.if %is_conv {
-    scf.if %is_q {
-      %channel = index.madd %group, %threads, %lane : index
-      func.call @llm.mistral5.gdp.convolution_cell(%tokens, %q_channels, %channel, %span, %zero, %small, %q_layer, %q_origin, %q_weight_channels, %q_full_group, %q_local_group, %q_head_base, %epoch, %rows, %q_input, %q_weights, %state, %q_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
-    } else {
-      scf.if %is_k {
-        %kg = index.sub %group, %q_groups : index
-        %channel = index.madd %kg, %threads, %lane : index
-        func.call @llm.mistral5.gdp.convolution_cell(%tokens, %k_channels, %channel, %span, %zero, %small, %k_layer, %k_origin, %k_weight_channels, %k_full_group, %k_local_group, %k_head_base, %epoch, %rows, %k_input, %k_weights, %state, %k_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+    scf.for %span = [%span_zero to %span_count step %span_one] {
+      scf.if %is_q {
+        %channel = index.madd %group, %threads, %lane : index
+        func.call @llm.mistral5.gdp.convolution_cell(%tokens, %q_channels, %channel, %span, %zero, %small, %q_layer, %q_origin, %q_weight_channels, %q_full_group, %q_local_group, %q_head_base, %epoch, %rows, %q_input, %q_weights, %state, %q_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
       } else {
-        %vg = index.sub %group, %qk_groups : index
-        %channel = index.madd %vg, %threads, %lane : index
-        func.call @llm.mistral5.gdp.convolution_cell(%tokens, %v_channels, %channel, %span, %zero, %small, %v_layer, %v_origin, %v_weight_channels, %v_full_group, %v_local_group, %v_head_base, %epoch, %rows, %v_input, %v_weights, %state, %v_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+        scf.if %is_k {
+          %kg = index.sub %group, %q_groups : index
+          %channel = index.madd %kg, %threads, %lane : index
+          func.call @llm.mistral5.gdp.convolution_cell(%tokens, %k_channels, %channel, %span, %zero, %small, %k_layer, %k_origin, %k_weight_channels, %k_full_group, %k_local_group, %k_head_base, %epoch, %rows, %k_input, %k_weights, %state, %k_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+        } else {
+          %vg = index.sub %group, %qk_groups : index
+          %channel = index.madd %vg, %threads, %lane : index
+          func.call @llm.mistral5.gdp.convolution_cell(%tokens, %v_channels, %channel, %span, %zero, %small, %v_layer, %v_origin, %v_weight_channels, %v_full_group, %v_local_group, %v_head_base, %epoch, %rows, %v_input, %v_weights, %state, %v_output) : (index, index, index, index, index, i1, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+        }
       }
     }
   } else {
     %dg = index.sub %group, %conv_groups : index
     %head_ok = index.cmp ult, %dg, %heads_safe : index
     %token_ok = index.cmp ult, %lane, %tokens : index
-    %first_span = index.cmp eq, %span, %zero : index
+    %has_spans = index.cmp ugt, %span_count, %zero : index
     %pair0 = scalar.andi %head_ok, %token_ok : i1
-    %pair_ok = scalar.andi %pair0, %first_span : i1
+    %pair_ok = scalar.andi %pair0, %has_spans : i1
     scf.if %pair_ok {
       %head = index.assume %dg [ge(%dg, 0), lt(%dg, %heads_safe)] : index
       %row = index.assume %lane [ge(%lane, 0), lt(%lane, %tokens)] : index

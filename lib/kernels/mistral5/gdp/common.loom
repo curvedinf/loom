@@ -3,6 +3,18 @@
 
 func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
 
+// The packed epoch header carries the active span count in its second word.
+// Kernels read it at entry so their launch grids stay fixed.
+func.def public readonly inline @llm.mistral5.gdp.span_count(%epoch: buffer) -> (index) {
+  %origin = index.constant 0 : offset
+  %span_count_index = index.constant 1 : index
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %span_word = view.load %header[%span_count_index] : view<3xi32> -> i32
+  %span_value = index.cast %span_word : i32 to index
+  %span_count = index.assume %span_value [range(%span_value, 0, 2147483647)] : index
+  func.return %span_count : index
+}
+
 func.decl @qwen38_span_binding(%epoch: buffer, %span: index) -> (offset, index, index)
 
 func.decl @qwen38_row_gdn_binding(%epoch: buffer, %control_origin: offset, %rows: buffer, %row: index, %layer_origin: offset) -> (offset, offset, i1)
