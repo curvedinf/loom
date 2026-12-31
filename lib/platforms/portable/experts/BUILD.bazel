@@ -6,6 +6,7 @@ load("//build_tools:loom_merge.bzl", "loom_merge")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "aiter_mxfp4_experts.loom",
     "compressed_mma.loom",
     "decode.loom",
     "grouped_generic.loom",
@@ -54,6 +55,7 @@ loom_merge(
     name = "cooperative_wave64",
     srcs = [
         ":implementation",
+        "aiter_mxfp4_experts.loom",
         "mma_body.loom",
         "mma_wave64.loom",
         "relu2_wave64.loom",
