@@ -139,13 +139,10 @@ command.def @mistral5.gdp(%tokens: index, %spans: index, %heads: index, %kd: ind
   %aligned = index.cmp eq, %tail, %empty : index
   %in_range = scalar.andi %enough_keys, %fits_wave : i1
   %use_registers = scalar.andi %in_range, %aligned : i1
-  %one_conv = index.constant 1 : index
   %sixteen_conv = index.constant 16 : index
   %short_tokens = index.cmp ule, %tokens, %sixteen_conv : index
-  %single_span = index.cmp eq, %spans, %one_conv : index
-  %fuse_decay = scalar.andi %short_tokens, %single_span : i1
   scf.if %use_registers {
-    scf.if %fuse_decay {
+    scf.if %short_tokens {
       kernel.launch @llm.mistral5.gdp.convolution_qkv_decay_tiled[%q_width, %k_width, %v_width, %heads, %spans, %tokens](%tokens, %q_width, %k_width, %v_width, %q_state, %q_weight_at, %q_full_channels, %q_full_channels, %q_width, %q_head_base, %k_state, %k_weight_at, %k_full_channels, %k_full_group, %q_width, %k_head_base, %v_state, %v_weight_at, %v_full_channels, %v_full_group, %out_width, %v_head_base, %epoch, %rows, %query, %key, %value, %q_weight, %k_weight, %v_weight, %state, %q, %k, %v, %heads, %baked_decay, %epoch, %decays, %a, %bias, %retention) : [index, index, index, index, index, index](index, index, index, index, offset, offset, index, index, index, index, offset, offset, index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, index, i1, buffer, buffer, buffer, buffer, buffer)
     } else {
       kernel.launch @llm.mistral5.gdp.convolution_qkv_tiled[%q_width, %k_width, %v_width, %spans, %tokens](%tokens, %q_width, %k_width, %v_width, %q_state, %q_weight_at, %q_full_channels, %q_full_channels, %q_width, %q_head_base, %k_state, %k_weight_at, %k_full_channels, %k_full_group, %q_width, %k_head_base, %v_state, %v_weight_at, %v_full_channels, %v_full_group, %out_width, %v_head_base, %epoch, %rows, %query, %key, %value, %q_weight, %k_weight, %v_weight, %state, %q, %k, %v) : [index, index, index, index, index](index, index, index, index, offset, offset, index, index, index, index, offset, offset, index, index, index, index, offset, offset, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)

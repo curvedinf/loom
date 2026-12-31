@@ -344,7 +344,9 @@ kernel.def target(@llm.platform.target.wave32) @llm.mistral5.gdp.convolution_qkv
     %dg = index.sub %group, %conv_groups : index
     %head_ok = index.cmp ult, %dg, %heads_safe : index
     %token_ok = index.cmp ult, %lane, %tokens : index
-    %pair_ok = scalar.andi %head_ok, %token_ok : i1
+    %first_span = index.cmp eq, %span, %zero : index
+    %pair0 = scalar.andi %head_ok, %token_ok : i1
+    %pair_ok = scalar.andi %pair0, %first_span : i1
     scf.if %pair_ok {
       %head = index.assume %dg [ge(%dg, 0), lt(%dg, %heads_safe)] : index
       %row = index.assume %lane [ge(%lane, 0), lt(%lane, %tokens)] : index
