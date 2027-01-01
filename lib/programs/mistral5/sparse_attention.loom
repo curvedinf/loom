@@ -1,11 +1,15 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+template.decl @llm.attention.kv_cache_write_g128(%tokens: index, %heads: index, %head_dim: index, %block_size: index, %half: index, %stride_key_tok: index, %stride_key_head: index, %stride_val_tok: index, %stride_val_head: index, %cache_origin: offset, %cache_bytes: index, %cache: buffer, %key: buffer, %value: buffer, %slots: buffer)
+
 func.decl pure @llm.attention.score_tile_rows(%end: index, %begin: index, %capacity: index) -> (index)
 
 kernel.decl @mistral5.index_layernorm(%grid_rows: index) launch(%rows: index, %width: index, %control_origin: offset, %control: buffer, %input: buffer, %gamma: buffer, %bias: buffer, %output: buffer)
 
 kernel.decl @mistral5.publish_bf16(%grid_rows: index) launch(%rows: index, %width: index, %stride: index, %capacity: index, %pool: index, %control_origin: offset, %map_origin: offset, %cache_origin: offset, %control: buffer, %map: buffer, %input: buffer, %arena: buffer)
+
+kernel.decl @mistral5.publish_g128(%grid_rows: index) launch(%rows: index, %capacity: index, %pool: index, %control_origin: offset, %map_origin: offset, %control: buffer, %map: buffer, %key: buffer, %value: buffer, %staged_key: buffer, %staged_value: buffer, %slots: buffer)
 
 kernel.decl @mistral5.index_scores(%grid_rows: index, %grid_history: index) launch(%rows: index, %tile: index, %first: index, %capacity: index, %pool: index, %index_stride: index, %control_origin: offset, %map_origin: offset, %index_origin: offset, %control: buffer, %map: buffer, %query: buffer, %weights: buffer, %arena: buffer, %scores: buffer)
 
@@ -52,8 +56,22 @@ command.def public @mistral5.sparse_attention(%rows: index, %capacity: index, %p
   %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
   kernel.launch @mistral5.index_layernorm[%rows](%rows, %index_width, %control_origin, %control, %index_k, %index_gamma, %index_bias, %normalized) : [index](index, index, offset, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @mistral5.publish_bf16[%rows](%rows, %index_width, %index_stride, %capacity, %pool, %control_origin, %map_origin, %index_origin, %control, %map, %normalized, %arena) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
-  kernel.launch @mistral5.publish_bf16[%rows](%rows, %head_width, %head_width, %capacity, %pool, %control_origin, %map_origin, %key_origin, %control, %map, %key, %arena) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
-  kernel.launch @mistral5.publish_bf16[%rows](%rows, %head_width, %head_width, %capacity, %pool, %control_origin, %map_origin, %value_origin, %control, %map, %value, %arena) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
+  %one = index.constant 1 : index
+  %block_size = index.constant 64 : index
+  %half = index.constant 272 : index
+  %staged_row = index.constant 512 : offset
+  %staged_bytes = index.scale %rows, %staged_row : index, offset -> offset
+  %staged_key = buffer.alloca<global> align(16) %staged_bytes : buffer
+  %staged_value = buffer.alloca<global> align(16) %staged_bytes : buffer
+  %slot_row = index.constant 8 : offset
+  %slot_bytes = index.scale %rows, %slot_row : index, offset -> offset
+  %slots = buffer.alloca<global> align(16) %slot_bytes : buffer
+  kernel.launch @mistral5.publish_g128[%rows](%rows, %capacity, %pool, %control_origin, %map_origin, %control, %map, %key, %value, %staged_key, %staged_value, %slots) : [index](index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %paged = index.cmp ne, %pool, %zero : index
+  %physical_capacity = scf.select %paged, %pool, %capacity : index
+  %packed_row = index.constant 544 : index
+  %packed_bytes = index.mul %physical_capacity, %packed_row : index
+  template.apply<@llm.attention.kv_cache_write_g128>(%rows, %one, %head_width, %block_size, %half, %head_width, %head_width, %head_width, %head_width, %key_origin, %packed_bytes, %arena, %staged_key, %staged_value, %slots) : (index, index, index, index, index, index, index, index, index, offset, index, buffer, buffer, buffer, buffer)
   // Fixed tile stride lets the linked model unroll the score/select/attend
   // sequence even when its row count comes from an outer stage selector.
   %tile = index.constant 32 : index
@@ -101,8 +119,22 @@ command.def public @mistral5.sparse_attention_tp(%rows: index, %capacity: index,
   %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
   kernel.launch @mistral5.index_layernorm[%rows](%rows, %index_width, %control_origin, %control, %index_k, %index_gamma, %index_bias, %normalized) : [index](index, index, offset, buffer, buffer, buffer, buffer, buffer)
   kernel.launch @mistral5.publish_bf16[%rows](%rows, %index_width, %index_stride, %capacity, %pool, %control_origin, %map_origin, %index_origin, %control, %map, %normalized, %arena) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
-  kernel.launch @mistral5.publish_bf16[%rows](%rows, %head_width, %head_width, %capacity, %pool, %control_origin, %map_origin, %key_origin, %control, %map, %key, %arena) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
-  kernel.launch @mistral5.publish_bf16[%rows](%rows, %head_width, %head_width, %capacity, %pool, %control_origin, %map_origin, %value_origin, %control, %map, %value, %arena) : [index](index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer)
+  %one = index.constant 1 : index
+  %block_size = index.constant 64 : index
+  %half = index.constant 272 : index
+  %staged_row = index.constant 512 : offset
+  %staged_bytes = index.scale %rows, %staged_row : index, offset -> offset
+  %staged_key = buffer.alloca<global> align(16) %staged_bytes : buffer
+  %staged_value = buffer.alloca<global> align(16) %staged_bytes : buffer
+  %slot_row = index.constant 8 : offset
+  %slot_bytes = index.scale %rows, %slot_row : index, offset -> offset
+  %slots = buffer.alloca<global> align(16) %slot_bytes : buffer
+  kernel.launch @mistral5.publish_g128[%rows](%rows, %capacity, %pool, %control_origin, %map_origin, %control, %map, %key, %value, %staged_key, %staged_value, %slots) : [index](index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %paged = index.cmp ne, %pool, %zero : index
+  %physical_capacity = scf.select %paged, %pool, %capacity : index
+  %packed_row = index.constant 544 : index
+  %packed_bytes = index.mul %physical_capacity, %packed_row : index
+  template.apply<@llm.attention.kv_cache_write_g128>(%rows, %one, %head_width, %block_size, %half, %head_width, %head_width, %head_width, %head_width, %key_origin, %packed_bytes, %arena, %staged_key, %staged_value, %slots) : (index, index, index, index, index, index, index, index, index, offset, index, buffer, buffer, buffer, buffer)
   %tile = index.constant 32 : index
   %limit = index.constant 512 : index
   %scratch_rows = index.min %rows, %tile : index

@@ -28,6 +28,26 @@ def bf16_bits(x):
     return (b + 0x7FFF + ((b >> 16) & 1)) >> 16
 
 
+def pack_g128_rows(keys, values, scale=0.25):
+    """Pack exact 0.25-scaled rows into the int8 G128 KV row format."""
+    scale_bits = struct.unpack("<H", struct.pack("<e", scale))[0]
+    out = bytearray()
+    for key, value in zip(keys, values):
+        row = bytearray(544)
+        for c in range(256):
+            qk = int(round(key[c] / scale))
+            qv = int(round(value[c] / scale))
+            assert -128 <= qk <= 127 and -128 <= qv <= 127
+            row[c] = qk & 0xFF
+            row[272 + c] = qv & 0xFF
+        struct.pack_into("<H", row, 256, scale_bits)
+        struct.pack_into("<H", row, 258, scale_bits)
+        struct.pack_into("<H", row, 528, scale_bits)
+        struct.pack_into("<H", row, 530, scale_bits)
+        out += row
+    return bytes(out)
+
+
 def key_of(score):
     bits = struct.unpack("<i", struct.pack("<f", score))[0]
     u = bits & 0xFFFFFFFF
@@ -101,7 +121,7 @@ class Out:
     def fill(self, dst, size, typ, value):
         u = self.uid()
         v = f"{float(value)!r}" if typ in ("f32", "f16") else str(int(value))
-        widths = {"i16": 2, "i32": 4, "f32": 4}
+        widths = {"i8": 1, "i16": 2, "i32": 4, "f32": 4}
         self.add(
             f"  %fillv{u} = scalar.constant {v} : {typ}\n  %fillb{u} = index.constant {size * widths[typ]} : offset\n  buffer.fill %fillv{u}, %{dst}[%origin], %fillb{u} : {typ}"
         )
@@ -305,12 +325,9 @@ out.scenario(
 # ---------------------------------------------------------------------------
 # 3. sparse_qk golden: full MQA fast path and partial slow path.
 def emit_sparse_qk(name, n_valid, base, tile=8, rows=8):
-    # arena keys: pool rows x 256 bf16 at key_origin=0
-    keys_bits = []
-    for p in range(POOL):
-        for c in range(256):
-            keys_bits.append(bf16_bits(dyadic(17, p * 256 + c)))
-    arena = BUILD(f"<{len(keys_bits)}H", *keys_bits)
+    # arena: packed int8 G128 K/V rows at key/value origin zero.
+    key_rows = [[dyadic(17, p * 256 + c) for c in range(256)] for p in range(POOL)]
+    arena = pack_g128_rows(key_rows, key_rows)
     # query row 0..n_valid-1 dyadic
     q = []
     for r in range(n_valid):
@@ -334,8 +351,7 @@ def emit_sparse_qk(name, n_valid, base, tile=8, rows=8):
                 phys = ids[slot] % POOL
                 dot = 0.0
                 for c in range(256):
-                    kb = int(keys_bits[phys * 256 + c])
-                    key = struct.unpack("<f", struct.pack("<I", kb << 16))[0]
+                    key = key_rows[phys][c]
                     qv = q[r * 4096 + h * 256 + c]
                     dot += qv * key
                 vals.append(f32(f32(dot) * 0.0625))
@@ -347,7 +363,7 @@ def emit_sparse_qk(name, n_valid, base, tile=8, rows=8):
         "tensor<16xi32>",
         f"tensor<{(CAP+63)//64}xi32>",
         f"tensor<{rows*4096}xf32>",
-        f"tensor<{POOL*256}xi16>",
+        f"tensor<{POOL*544}xi8>",
         f"tensor<{rows*2048}xi32>",
         f"tensor<{tile*16*2048}xf32>",
     ]
@@ -356,7 +372,7 @@ def emit_sparse_qk(name, n_valid, base, tile=8, rows=8):
     out.copy_ro("control", 0, f"{name}.ctrl", control)
     out.fill("query", rows * 4096, "f32", 0.0)
     out.copy_ro("query", 0, f"{name}.q", BUILD(f"<{len(q)}f", *q))
-    out.fill("arena", POOL * 256, "i16", 0)
+    out.fill("arena", len(arena), "i8", 0)
     out.copy_ro("arena", 0, f"{name}.keys", arena)
     out.fill("selected", rows * 2048, "i32", -1)
     out.copy_ro(
@@ -402,11 +418,8 @@ def emit_attend(name, rows, tile, base):
     count = min(visible, 2048)
     ids = list(range(count))
     selected = ids + [-1] * (2048 - count)
-    vals_bits = []
-    for p in range(POOL):
-        for c in range(256):
-            vals_bits.append(bf16_bits(dyadic(31, p * 256 + c)))
-    arena = BUILD(f"<{len(vals_bits)}H", *vals_bits)
+    value_rows = [[dyadic(31, p * 256 + c) for c in range(256)] for p in range(POOL)]
+    arena = pack_g128_rows(value_rows, value_rows)
     weights = []
     for h in range(16):
         for s in range(2048):
@@ -418,8 +431,7 @@ def emit_attend(name, rows, tile, base):
             total = 0.0
             for s in range(count):
                 phys = ids[s] % POOL
-                vb = int(vals_bits[phys * 256 + d])
-                val = struct.unpack("<f", struct.pack("<I", vb << 16))[0]
+                val = value_rows[phys][d]
                 total += weights[h * 2048 + s] * val
             expected.append(f32(total))
     map_bytes = BUILD(f"<{(CAP+63)//64}i", *([0] * ((CAP + 63) // 64)))
@@ -428,7 +440,7 @@ def emit_attend(name, rows, tile, base):
     types = [
         "tensor<16xi32>",
         f"tensor<{(CAP+63)//64}xi32>",
-        f"tensor<{POOL*256}xi16>",
+        f"tensor<{POOL*544}xi8>",
         f"tensor<{rows*2048}xi32>",
         f"tensor<{tile*16*2048}xf32>",
         f"tensor<{rows*4096}xf32>",
@@ -437,7 +449,7 @@ def emit_attend(name, rows, tile, base):
     out.func(name + ".init", args)
     out.fill("map", (CAP + 63) // 64, "i32", 0)
     out.copy_ro("control", 0, f"{name}.ctrl", control)
-    out.fill("arena", POOL * 256, "i16", 0)
+    out.fill("arena", len(arena), "i8", 0)
     out.copy_ro("arena", 0, f"{name}.arena", arena)
     out.fill("selected", rows * 2048, "i32", -1)
     out.copy_ro("selected", 0, f"{name}.sel", BUILD(f"<{len(selected)}i", *selected))
@@ -480,11 +492,8 @@ def emit_attend_split(name, base):
     count = min(visible, 2048)
     ids = list(range(count))
     selected = ids + [-1] * (2048 - count)
-    vals_bits = []
-    for p in range(POOL):
-        for c in range(256):
-            vals_bits.append(bf16_bits(dyadic(31, p * 256 + c)))
-    arena = BUILD(f"<{len(vals_bits)}H", *vals_bits)
+    value_rows = [[dyadic(31, p * 256 + c) for c in range(256)] for p in range(POOL)]
+    arena = pack_g128_rows(value_rows, value_rows)
     weights = []
     for h in range(16):
         for s in range(2048):
@@ -495,8 +504,7 @@ def emit_attend_split(name, base):
             total = 0.0
             for s in range(count):
                 phys = ids[s] % POOL
-                vb = int(vals_bits[phys * 256 + d])
-                val = struct.unpack("<f", struct.pack("<I", vb << 16))[0]
+                val = value_rows[phys][d]
                 total += weights[h * 2048 + s] * val
             expected.append(f32(total))
     map_bytes = BUILD(f"<{(CAP+63)//64}i", *([0] * ((CAP + 63) // 64)))
@@ -505,7 +513,7 @@ def emit_attend_split(name, base):
     types = [
         "tensor<16xi32>",
         f"tensor<{(CAP+63)//64}xi32>",
-        f"tensor<{POOL*256}xi16>",
+        f"tensor<{POOL*544}xi8>",
         f"tensor<{8*2048}xi32>",
         f"tensor<{1*16*2048}xf32>",
         f"tensor<{32*1*16*256}xf32>",
@@ -514,7 +522,7 @@ def emit_attend_split(name, base):
     out.func(name + ".init", args)
     out.fill("map", (CAP + 63) // 64, "i32", 0)
     out.copy_ro("control", 0, f"{name}.ctrl", control)
-    out.fill("arena", POOL * 256, "i16", 0)
+    out.fill("arena", len(arena), "i8", 0)
     out.copy_ro("arena", 0, f"{name}.arena", arena)
     out.fill("selected", 8 * 2048, "i32", -1)
     out.copy_ro("selected", 0, f"{name}.sel", BUILD(f"<{len(selected)}i", *selected))

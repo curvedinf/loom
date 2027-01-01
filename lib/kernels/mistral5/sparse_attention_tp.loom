@@ -13,6 +13,10 @@ func.decl @mistral5.row_map_origin(%map_origin: offset, %capacity: index, %row: 
 
 func.decl @qwen38_kv_position(%capacity: index, %map: buffer, %origin: offset, %position: index, %pool: index) -> (index)
 
+func.decl @mistral5.g128.decode8(%raw: vector<8xi8>, %scale: f32) -> (vector<8xf32>)
+
+func.decl @mistral5.g128.decode4(%raw: vector<4xi8>, %scale: f32) -> (vector<4xf32>)
+
 func.def inline @mistral5.tp4.decode_bf16_packet(%raw: vector<8xi16>) -> (vector<8xf32>) {
   %wide = vector.extui %raw : vector<8xi16> to vector<8xi32>
   %shift = vector.splati 16 : vector<8xi32>
@@ -29,16 +33,24 @@ func.def inline @mistral5.tp4.decode_bf16_packet4(%raw: vector<4xi16>) -> (vecto
   func.return %value : vector<4xf32>
 }
 
-func.def inline @mistral5.tp4.dot(%rows: index, %physical_capacity: index, %queries: view<[%rows]x4x256xf32>, %keys: view<[%physical_capacity]x256xi16>, %row: index, %head: index, %physical: index) -> (f32) {
+func.def inline @mistral5.tp4.dot(%rows: index, %physical_capacity: index, %queries: view<[%rows]x4x256xf32>, %keys: view<[%physical_capacity]x544xi8>, %kscales: view<[%physical_capacity]x272xf16>, %row: index, %head: index, %physical: index) -> (f32) {
   %zero = index.constant 0 : index
   %eight = index.constant 8 : index
   %width = index.constant 256 : index
+  %c128 = index.constant 128 : index
+  %c129 = index.constant 129 : index
   %fzero = scalar.constant 0.0 : f32
   %empty = vector.splatf 0.0 : vector<8xf32>
+  %scale0_h = view.load %kscales[%physical, %c128] : view<[%physical_capacity]x272xf16> -> f16
+  %scale1_h = view.load %kscales[%physical, %c129] : view<[%physical_capacity]x272xf16> -> f16
+  %scale0 = scalar.extf %scale0_h : f16 to f32
+  %scale1 = scalar.extf %scale1_h : f16 to f32
   %lanes = scf.for %column = [%zero to %width step %eight](%acc = %empty : vector<8xf32>) -> (vector<8xf32>) {
     %q = vector.load %queries[%row, %head, %column] : view<[%rows]x4x256xf32> -> vector<8xf32>
-    %raw_key = vector.load %keys[%physical, %column] : view<[%physical_capacity]x256xi16> -> vector<8xi16>
-    %key = func.call @mistral5.tp4.decode_bf16_packet(%raw_key) : (vector<8xi16>) -> (vector<8xf32>)
+    %raw_key = vector.load %keys[%physical, %column] : view<[%physical_capacity]x544xi8> -> vector<8xi8>
+    %high = index.cmp uge, %column, %c128 : index
+    %scale = scf.select %high, %scale1, %scale0 : f32
+    %key = func.call @mistral5.g128.decode8(%raw_key, %scale) : (vector<8xi8>, f32) -> (vector<8xf32>)
     %products = vector.mulf %q, %key : vector<8xf32>
     %next = vector.addf %products, %acc : vector<8xf32>
     scf.yield %next : vector<8xf32>
@@ -102,7 +114,8 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.sparse_qk4(%tile: index
     %paged = index.cmp ne, %pool, %zero : index
     %physical_capacity = scf.select %paged, %pool, %capacity : index
     %queries = buffer.view %query[%origin] : buffer -> view<[%rows]x4x256xf32>
-    %keys = buffer.view %arena[%key_origin] : buffer -> view<[%physical_capacity]x256xi16>
+    %keys = buffer.view %arena[%key_origin] : buffer -> view<[%physical_capacity]x544xi8>
+    %kscales = buffer.view %arena[%key_origin] : buffer -> view<[%physical_capacity]x272xf16>
     %ids = buffer.view %selected[%origin] : buffer -> view<[%rows]x2048xi32>
     %scratch = buffer.view %weights[%origin] : buffer -> view<[%tile]x4x2048xf32>
     scf.if %mqa {
@@ -120,7 +133,7 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.sparse_qk4(%tile: index
         %live = index.cmp ult, %slot_live, %count : index
         scf.if %live {
           %physical = func.call @mistral5.tp4.slot_physical(%rows, %capacity, %physical_capacity, %pool, %map, %row_map_origin, %ids, %row, %slot_live) : (index, index, index, index, buffer, offset, view<[%rows]x2048xi32>, index, index) -> (index)
-          %dot = func.call @mistral5.tp4.dot(%rows, %physical_capacity, %queries, %keys, %row, %head, %physical) : (index, index, view<[%rows]x4x256xf32>, view<[%physical_capacity]x256xi16>, index, index, index) -> (f32)
+          %dot = func.call @mistral5.tp4.dot(%rows, %physical_capacity, %queries, %keys, %kscales, %row, %head, %physical) : (index, index, view<[%rows]x4x256xf32>, view<[%physical_capacity]x544xi8>, view<[%physical_capacity]x272xf16>, index, index, index) -> (f32)
           %score = scalar.mulf %dot, %scale : f32
           %safe_slot = index.assume %slot_live [range(%slot_live, 0, 2047)] : index
           view.store %score, %scratch[%tile_row, %head, %safe_slot] : f32, view<[%tile]x4x2048xf32>
@@ -149,7 +162,7 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.sparse_qk4(%tile: index
         %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
         %physical0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
         %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
-        %dot = func.call @mistral5.tp4.dot(%rows, %physical_capacity, %queries, %keys, %row, %head, %physical) : (index, index, view<[%rows]x4x256xf32>, view<[%physical_capacity]x256xi16>, index, index, index) -> (f32)
+        %dot = func.call @mistral5.tp4.dot(%rows, %physical_capacity, %queries, %keys, %kscales, %row, %head, %physical) : (index, index, view<[%rows]x4x256xf32>, view<[%physical_capacity]x544xi8>, view<[%physical_capacity]x272xf16>, index, index, index) -> (f32)
         %score = scalar.mulf %dot, %scale : f32
         view.store %score, %scratch[%tile_row, %head, %safe_slot] : f32, view<[%tile]x4x2048xf32>
       }
@@ -250,6 +263,10 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected4(%tile:
   %parallel = index.cmp ugt, %subgroup, %one : index
   %partitions = scf.select %parallel, %slices, %one : index
   %lane_width = index.constant 4 : index
+  %c128 = index.constant 128 : index
+  %c264 = index.constant 264 : index
+  %c265 = index.constant 265 : index
+  %c272 = index.constant 272 : index
   %packets = index.constant 64 : index
   %top = index.constant 2048 : index
   %origin = index.constant 0 : offset
@@ -263,6 +280,9 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected4(%tile:
   %partials = buffer.view %storage[%origin] : buffer -> view<8x1x256xf32>
   scf.for %packet = [%lane to %packets step %subgroup] {
     %column = index.mul %packet, %lane_width : index
+    %vcolumn = index.add %column, %c272 : index
+    %vscale_high = index.cmp uge, %column, %c128 : index
+    %vscale_index = scf.select %vscale_high, %c265, %c264 : index
     %v0 = scf.if %valid -> (vector<4xf32>) {
       %visible = index.add %last, %one : index
       %count = index.min %visible, %top : index
@@ -277,7 +297,8 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected4(%tile:
       %end = index.cast %scalar_end : i32 to index
       %paged = index.cmp ne, %pool, %zero : index
       %physical_capacity = scf.select %paged, %pool, %capacity : index
-      %values = buffer.view %arena[%value_origin] : buffer -> view<[%physical_capacity]x256xi16>
+      %values = buffer.view %arena[%value_origin] : buffer -> view<[%physical_capacity]x544xi8>
+      %vscales = buffer.view %arena[%value_origin] : buffer -> view<[%physical_capacity]x272xf16>
       %ids = buffer.view %selected[%origin] : buffer -> view<[%rows]x2048xi32>
       %probabilities = buffer.view %weights[%origin] : buffer -> view<[%tile]x4x2048xf32>
       %a0 = scf.for %slot0 = [%begin to %end step %one](%acc0 = %empty : vector<4xf32>) -> (vector<4xf32>) {
@@ -287,8 +308,10 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected4(%tile:
         %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
         %physical0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
         %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
-        %raw = vector.load %values[%physical, %column] : view<[%physical_capacity]x256xi16> -> vector<4xi16>
-        %cached = func.call @mistral5.tp4.decode_bf16_packet4(%raw) : (vector<4xi16>) -> (vector<4xf32>)
+        %raw = vector.load %values[%physical, %vcolumn] : view<[%physical_capacity]x544xi8> -> vector<4xi8>
+        %vscale_h = view.load %vscales[%physical, %vscale_index] : view<[%physical_capacity]x272xf16> -> f16
+        %vscale = scalar.extf %vscale_h : f16 to f32
+        %cached = func.call @mistral5.g128.decode4(%raw, %vscale) : (vector<4xi8>, f32) -> (vector<4xf32>)
         %w0 = view.load %probabilities[%tile_row, %head, %slot] : view<[%tile]x4x2048xf32> -> f32
         %ws0 = vector.splat %w0 : vector<4xf32>
         %wd0 = vector.mulf %cached, %ws0 : vector<4xf32>
@@ -344,6 +367,10 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected_split4(
   %one = index.constant 1 : index
   %splits = index.constant 32 : index
   %lane_width = index.constant 4 : index
+  %c128 = index.constant 128 : index
+  %c264 = index.constant 264 : index
+  %c265 = index.constant 265 : index
+  %c272 = index.constant 272 : index
   %packets = index.constant 64 : index
   %top = index.constant 2048 : index
   %origin = index.constant 0 : offset
@@ -370,12 +397,16 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected_split4(
   %end = index.cast %scalar_end : i32 to index
   %paged = index.cmp ne, %pool, %zero : index
   %physical_capacity = scf.select %paged, %pool, %capacity : index
-  %values = buffer.view %arena[%value_origin] : buffer -> view<[%physical_capacity]x256xi16>
+  %values = buffer.view %arena[%value_origin] : buffer -> view<[%physical_capacity]x544xi8>
+  %vscales = buffer.view %arena[%value_origin] : buffer -> view<[%physical_capacity]x272xf16>
   %ids = buffer.view %selected[%origin] : buffer -> view<[%rows]x2048xi32>
   %probabilities = buffer.view %weights[%origin] : buffer -> view<[%tile]x4x2048xf32>
   %partial_view = buffer.view %partials[%origin] : buffer -> view<32x[%tile]x4x256xf32>
   scf.for %packet = [%lane to %packets step %subgroup] {
     %column = index.mul %packet, %lane_width : index
+    %vcolumn = index.add %column, %c272 : index
+    %vscale_high = index.cmp uge, %column, %c128 : index
+    %vscale_index = scf.select %vscale_high, %c265, %c264 : index
     %o0, %o1, %o2, %o3 = scf.for %slot0 = [%begin to %end step %one](%acc0 = %empty : vector<4xf32>, %acc1 = %empty : vector<4xf32>, %acc2 = %empty : vector<4xf32>, %acc3 = %empty : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
       %slot = index.assume %slot0 [range(%slot0, 0, 2047)] : index
       %id = view.load %ids[%row, %slot] : view<[%rows]x2048xi32> -> i32
@@ -383,8 +414,10 @@ kernel.def target(@llm.platform.target.wave32) @mistral5.attend_selected_split4(
       %logical = index.assume %token [range(%token, 0, 1048575), lt(%token, %capacity)] : index
       %physical0 = func.call @qwen38_kv_position(%capacity, %map, %row_map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
       %physical = index.assume %physical0 [range(%physical0, 0, 8388607), lt(%physical0, %physical_capacity)] : index
-      %raw = vector.load %values[%physical, %column] : view<[%physical_capacity]x256xi16> -> vector<4xi16>
-      %cached = func.call @mistral5.tp4.decode_bf16_packet4(%raw) : (vector<4xi16>) -> (vector<4xf32>)
+      %raw = vector.load %values[%physical, %vcolumn] : view<[%physical_capacity]x544xi8> -> vector<4xi8>
+      %vscale_h = view.load %vscales[%physical, %vscale_index] : view<[%physical_capacity]x272xf16> -> f16
+      %vscale = scalar.extf %vscale_h : f16 to f32
+      %cached = func.call @mistral5.g128.decode4(%raw, %vscale) : (vector<4xi8>, f32) -> (vector<4xf32>)
       %w0 = view.load %probabilities[%tile_row, %c0, %slot] : view<[%tile]x4x2048xf32> -> f32
       %ws0 = vector.splat %w0 : vector<4xf32>
       %w1 = view.load %probabilities[%tile_row, %c1, %slot] : view<[%tile]x4x2048xf32> -> f32

@@ -400,7 +400,6 @@ command.def @mistral5.sparse_mixer(%layer: index, %ordinal: index, %rows: index)
   %layer_at = index.scale %ordinal, %layer_stride : index, offset -> offset
   %index_at = index.add %cache_origin, %layer_at : offset
   %key_at = index.add %index_at, %plane : offset
-  %value_at = index.add %key_at, %plane : offset
   %kvw = index.constant 256 : index
   %kv_stride = index.constant 1024 : offset
   %selected_stride = index.constant 8192 : offset
@@ -450,7 +449,7 @@ command.def @mistral5.sparse_mixer(%layer: index, %ordinal: index, %rows: index)
     %iw_tag, %iw_bytes = func.call pure @mistral5.shape.index_weights(%layer) : (index) -> (index, index)
     %iw_raw = template.apply<@mistral5.weight.index_weights>(%layer, %parameters) : (index, buffer) -> (buffer)
     %iw_w = buffer.view %iw_raw[%zero_offset] : buffer -> view<[%iw_bytes]xi8>
-    template.apply<@mistral5.projected_sparse_attention_tp>(%rows, %hidden, %capacity, %pool, %kvw, %control_origin, %map_origin, %index_at, %key_at, %value_at, %iq_tag, %iq_bytes, %ik_tag, %ik_bytes, %iw_tag, %iw_bytes, %epoch, %epoch, %row_table, %input, %index_query_norm, %index_query_norm_bias, %index_key_norm, %index_key_norm_bias, %iq_w, %ik_w, %iw_w, %q, %k, %v, %state, %selected, %mixed) : (index, index, index, index, index, offset, offset, offset, offset, offset, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%iq_bytes]xi8>, view<[%ik_bytes]xi8>, view<[%iw_bytes]xi8>, buffer, buffer, buffer, buffer, buffer, buffer)
+    template.apply<@mistral5.projected_sparse_attention_tp>(%rows, %hidden, %capacity, %pool, %kvw, %control_origin, %map_origin, %index_at, %key_at, %key_at, %iq_tag, %iq_bytes, %ik_tag, %ik_bytes, %iw_tag, %iw_bytes, %epoch, %epoch, %row_table, %input, %index_query_norm, %index_query_norm_bias, %index_key_norm, %index_key_norm_bias, %iq_w, %ik_w, %iw_w, %q, %k, %v, %state, %selected, %mixed) : (index, index, index, index, index, offset, offset, offset, offset, offset, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%iq_bytes]xi8>, view<[%ik_bytes]xi8>, view<[%iw_bytes]xi8>, buffer, buffer, buffer, buffer, buffer, buffer)
     %out_tag, %out_total_bytes = func.call pure @mistral5.shape.attention_output(%layer) : (index) -> (index, index)
     %out_bytes = index.div %out_total_bytes, %world : index
     %out_raw = template.apply<@mistral5.weight.attention_output>(%layer, %parameters) : (index, buffer) -> (buffer)
@@ -497,7 +496,7 @@ command.def @mistral5.sparse_mixer(%layer: index, %ordinal: index, %rows: index)
     %iw_tag, %iw_bytes = func.call pure @mistral5.shape.index_weights(%layer) : (index) -> (index, index)
     %iw_raw = template.apply<@mistral5.weight.index_weights>(%layer, %parameters) : (index, buffer) -> (buffer)
     %iw_w = buffer.view %iw_raw[%zero_offset] : buffer -> view<[%iw_bytes]xi8>
-    template.apply<@mistral5.projected_sparse_attention>(%rows, %hidden, %capacity, %pool, %kvw, %control_origin, %map_origin, %index_at, %key_at, %value_at, %iq_tag, %iq_bytes, %ik_tag, %ik_bytes, %iw_tag, %iw_bytes, %epoch, %epoch, %row_table, %input, %index_query_norm, %index_query_norm_bias, %index_key_norm, %index_key_norm_bias, %iq_w, %ik_w, %iw_w, %q, %k, %v, %state, %selected, %mixed) : (index, index, index, index, index, offset, offset, offset, offset, offset, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%iq_bytes]xi8>, view<[%ik_bytes]xi8>, view<[%iw_bytes]xi8>, buffer, buffer, buffer, buffer, buffer, buffer)
+    template.apply<@mistral5.projected_sparse_attention>(%rows, %hidden, %capacity, %pool, %kvw, %control_origin, %map_origin, %index_at, %key_at, %key_at, %iq_tag, %iq_bytes, %ik_tag, %ik_bytes, %iw_tag, %iw_bytes, %epoch, %epoch, %row_table, %input, %index_query_norm, %index_query_norm_bias, %index_key_norm, %index_key_norm_bias, %iq_w, %ik_w, %iw_w, %q, %k, %v, %state, %selected, %mixed) : (index, index, index, index, index, offset, offset, offset, offset, offset, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<[%iq_bytes]xi8>, view<[%ik_bytes]xi8>, view<[%iw_bytes]xi8>, buffer, buffer, buffer, buffer, buffer, buffer)
     %out_tag, %out_bytes = func.call pure @mistral5.shape.attention_output(%layer) : (index) -> (index, index)
     %out_raw = template.apply<@mistral5.weight.attention_output>(%layer, %parameters) : (index, buffer) -> (buffer)
     %out_w = buffer.view %out_raw[%zero_offset] : buffer -> view<[%out_bytes]xi8>

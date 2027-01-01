@@ -34,6 +34,26 @@ def bf16(x):
     return struct.unpack("<f", struct.pack("<I", bf16_bits(x) << 16))[0]
 
 
+def pack_g128_rows(keys, values, scale=0.25):
+    """Pack exact 0.25-scaled rows into the int8 G128 KV row format."""
+    scale_bits = struct.unpack("<H", struct.pack("<e", scale))[0]
+    out = bytearray()
+    for key, value in zip(keys, values):
+        row = bytearray(544)
+        for c in range(256):
+            qk = int(round(key[c] / scale))
+            qv = int(round(value[c] / scale))
+            assert -128 <= qk <= 127 and -128 <= qv <= 127
+            row[c] = qk & 0xFF
+            row[272 + c] = qv & 0xFF
+        struct.pack_into("<H", row, 256, scale_bits)
+        struct.pack_into("<H", row, 258, scale_bits)
+        struct.pack_into("<H", row, 528, scale_bits)
+        struct.pack_into("<H", row, 530, scale_bits)
+        out += row
+    return bytes(out)
+
+
 def dyadic(seed, idx):
     return (((idx * 37 + seed * 101) % 9) - 4) / 4.0
 
@@ -679,15 +699,10 @@ def emit_tp4(name, rows, tile, base, split):
     capacity = 2600
     pool = 64
     capacity = 2600
-    keys_bits = [
-        bf16_bits(dyadic(17, p * 256 + c)) for p in range(pool) for c in range(256)
-    ]
-    vals = [
-        bf16(dyadic(31, p * 256 + c)) for p in range(pool) for c in range(256)
-    ]
-    arena_plane = pool * 256
-    arena_bytes = BUILD(f"<{2 * arena_plane}H", *(keys_bits + [bf16_bits(v) for v in vals]))
-    value_origin = arena_plane * 2
+    key_rows = [[dyadic(17, p * 256 + c) for c in range(256)] for p in range(pool)]
+    value_rows = [[dyadic(31, p * 256 + c) for c in range(256)] for p in range(pool)]
+    arena_bytes = pack_g128_rows(key_rows, value_rows)
+    value_origin = 0
     query = []
     for r in range(rows):
         for h in range(4):
@@ -709,7 +724,7 @@ def emit_tp4(name, rows, tile, base, split):
                 phys = slot % pool
                 dot = 0.0
                 for c in range(256):
-                    key = bf16(dyadic(17, phys * 256 + c))
+                    key = key_rows[phys][c]
                     dot += query[r * 1024 + h * 256 + c] * key
                 scores.append(f32(f32(dot) * 0.0625))
             maximum = max(scores)
@@ -720,14 +735,14 @@ def emit_tp4(name, rows, tile, base, split):
                 total = 0.0
                 for slot in range(count):
                     phys = slot % pool
-                    total += weights[slot] * vals[phys * 256 + d]
+                    total += weights[slot] * value_rows[phys][d]
                 expected.append(f32(total))
     args = ["control", "map", "query", "arena", "selected", "weights", "partials", "output"]
     types = [
         "tensor<16xi32>",
         f"tensor<{map_words}xi32>",
         f"tensor<{rows * 1024}xf32>",
-        f"tensor<{2 * arena_plane}xi16>",
+        f"tensor<{pool * 544}xi8>",
         f"tensor<{rows * 2048}xi32>",
         f"tensor<{tile * 4 * 2048}xf32>",
         f"tensor<{32 * tile * 4 * 256}xf32>",
@@ -738,7 +753,7 @@ def emit_tp4(name, rows, tile, base, split):
     out.copy_ro("control", 0, name + ".ctrl", control)
     out.fill("query", rows * 1024, "f32", 0.0)
     out.copy_ro("query", 0, name + ".query", BUILD(f"<{len(query)}f", *query))
-    out.fill("arena", 2 * arena_plane, "i16", 0)
+    out.fill("arena", len(arena_bytes), "i8", 0)
     out.copy_ro("arena", 0, name + ".arena", arena_bytes)
     out.fill("selected", rows * 2048, "i32", -1)
     out.copy_ro("selected", 0, name + ".selected", BUILD(f"<{len(selected_rows)}i", *selected_rows))

@@ -55,6 +55,7 @@ filegroup(
     srcs = [
         "sparse_attention.loom",
         "//lib/kernels/attention:descriptor.loom",
+        "//lib/kernels/attention/qsa:aiter_kv_cache_g128.loom",
         "//lib/kernels/mistral5:rows.loom",
         "//lib/kernels/attention:kv_position.loom",
         "//lib/kernels/attention:sparse_tiles.loom",
